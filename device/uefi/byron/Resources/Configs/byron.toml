@@ -1,0 +1,35 @@
+#
+# Device Status
+#
+[status]
+model_count = 2
+
+#
+# Boot Shim Configs
+#
+[boot_shim]
+requires_kernel_header = true
+
+#
+# UEFI FD Configs
+#
+[uefi_fd]
+base = 0xA7100000
+size = 0x300000
+
+#
+# Android Boot Image Kernel Configs
+#
+[boot_image_kernel]
+kernel_compression = "gzip"
+append_dtb         = true
+
+#
+# Android Boot Image Configs
+#
+[boot_image]
+# Xiaomi 17 Max stock boot images are header v4; if its ABL rejects the
+# HakiOS boot image, fall back to 0 (the K90 Pro Max package uses 0).
+header_version = 4
+os_version = "16.0.0"
+os_patch_level = "2026-06"

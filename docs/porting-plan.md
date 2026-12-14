@@ -1,0 +1,175 @@
+# Byron porting plan
+
+First milestone: **RAM-only UEFI + loader boot**. Nothing is written to the
+phone. Only after that works do we build the kernel and the Darwin image.
+
+## 0. Environment
+
+The Windows machine has `Microsoft-Windows-Subsystem-Linux` and
+`VirtualMachinePlatform` enabled by DISM (exit code 3010: **reboot pending**).
+After the reboot:
+
+```powershell
+wsl --install -d Ubuntu-24.04 --no-launch
+wsl -d Ubuntu-24.04 -u root
+```
+
+Inside Ubuntu 24.04, install the build dependencies:
+
+```sh
+apt-get update
+apt-get install -y build-essential git curl python3 python3-venv python3-pip \
+  clang lld llvm clang-19 lld-19 llvm-19 \
+  flex bison m4 autoconf automake gawk perl xz-utils \
+  device-tree-compiler nasm acpica-tools uuid-dev libfuse3-dev \
+  qemu-system-arm qemu-efi-aarch64 qemu-user shellcheck zlib1g-dev libssl-dev \
+  7zip python3-cryptography
+```
+
+`clang-19` / `lld-19` / `llvm-19` are needed because XNU 12377 uses
+`__builtin_clzg` / `__builtin_ctzg`; use `/usr/lib/llvm-19/bin` (or 20) as
+`XNU_CLANG_DIR` if the system clang is older.
+
+theos + SDK:
+
+```sh
+export THEOS=/root/theos
+git clone --recursive https://github.com/theos/theos.git "$THEOS"
+git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks
+git -C sdks sparse-checkout set iPhoneOS16.5.sdk
+# theos' Linux toolchain: follow theos.dev/docs/installation-linux
+```
+
+The HakiOS tree is the build base. Keep it in the gitignored `upstream/`
+directory:
+
+```sh
+cd /mnt/d/AI/hackios-17max/upstream
+git clone --depth 1 https://github.com/SiLeDeAnSha/hakios-xnu-kernel-pudding.git hakios-pudding
+```
+
+Only `byron` is a board package in that checkout; move the reference `pudding`
+package out of `arch/arm64/boot/dts/` so the loader has one framebuffer
+identity:
+
+```sh
+mv hakios-pudding/arch/arm64/boot/dts/pudding /tmp/pudding-package
+cp -r /mnt/d/AI/hackios-17max/device/hakios/byron hakios-pudding/arch/arm64/boot/dts/byron
+python3 hakios-pudding/tools/boards.py check
+```
+
+## 1. UEFI
+
+Build the byron Mu-Silicium package on Ubuntu. The package source is in
+`device/uefi/byron`; the phone's own DTB is private and must be supplied
+locally (never committed):
+
+```sh
+mkdir -p /root/work && cd /root/work
+git clone --recursive --depth 1 https://github.com/Project-Silicium/Mu-Silicium.git
+cp -r /mnt/d/AI/hackios-17max/device/uefi/byron/Platforms/Xiaomi/byronPkg Mu-Silicium/Platforms/Xiaomi/byronPkg
+cp /mnt/d/AI/hackios-17max/device/uefi/byron/Resources/Configs/byron.toml Mu-Silicium/Resources/Configs/byron.toml
+mkdir -p Mu-Silicium/Resources/DTBs
+cp /mnt/d/AI/hackios-17max/device-dump/byron_live.dtb Mu-Silicium/Resources/DTBs/byron.dtb
+
+# Mu-Silicium's nasm shim, as its CI does
+D=Mu-Silicium/Mu_Basecore/BaseTools/Bin/mu_nasm_extdep
+mkdir -p "$D/Linux-x86-64"
+echo 'version: 20016.1.1' > "$D/extdep_state.yaml"
+ln -sf /usr/bin/nasm /usr/bin/ndisasm "$D/Linux-x86-64/" 2>/dev/null || true
+
+python3 -m venv venv
+venv/bin/pip install -r Mu-Silicium/pip-requirements.txt
+cd Mu-Silicium
+source ../venv/bin/activate
+python3 build_uefi.py -d byron -r RELEASE
+```
+
+Expected output:
+
+```
+Build/byronPkg/RELEASE_CLANGPDB/FV/SILICIUM_UEFI.fd   (0x300000 bytes)
+```
+
+The build also needs a `BootShim.bin` for the same FD base. It is produced by
+Mu-Silicium's BootShim build; place it next to the FD. The HakiOS loader is
+built with its default `PAYLOAD_BASE=0xF0000000`, which matches the BootShim.
+
+Place the three UEFI files where `mkboot.py` finds them:
+
+```sh
+mkdir -p hakios-pudding/firmware/byron/uefi
+cp /root/work/Mu-Silicium/Build/byronPkg/RELEASE_CLANGPDB/FV/SILICIUM_UEFI.fd \
+   hakios-pudding/firmware/byron/uefi/
+cp /root/work/Mu-Silicium/Build/byronPkg/RELEASE_CLANGPDB/AARCH64/BootShim.bin \
+   hakios-pudding/firmware/byron/uefi/       # exact path: check the build tree
+cp /mnt/d/AI/hackios-17max/device-dump/byron_live.dtb \
+   hakios-pudding/firmware/byron/uefi/device-tree.dtb
+```
+
+## 2. Loader
+
+For the UEFI-only test the loader can use a placeholder identity; it does not
+need the IPSW yet:
+
+```sh
+cd hakios-pudding
+arch/arm64/boot/build.sh
+python3 arch/arm64/boot/mkpayload.py --usb -o byron-usb.payload \
+  loader.efi=arch/arm64/boot/loader.efi
+python3 arch/arm64/boot/mkboot.py --board byron -p byron-usb.payload -o byron-usb.img
+```
+
+`byron-usb.img` contains `BootShim + SILICIUM_UEFI.fd + loader`; it is an
+Android boot image with byron's `header-version` (4). If the ABL rejects it,
+change `header-version` to `0` in `device/hakios/byron/board.dts` and repack.
+
+## 3. First boot (no writes)
+
+From Windows, with the phone in Android and USB debugging authorised:
+
+```powershell
+adb reboot bootloader
+fastboot devices
+fastboot boot D:\AI\hackios-17max\upstream\hakios-pudding\byron-usb.img
+```
+
+Expected: the UEFI/loader banner and menu on the 1200×2608 panel. Nothing is
+written; a reboot returns to Android.
+
+If the screen stays black, do not write any partition. Collect the loader log
+(the loader's USB/log partition path is documented in
+`arch/arm64/boot/README.md`), and compare the reported framebuffer geometry and
+base with `0xFC800000 + 0x02B00000`.
+
+## 4. Kernel (after the loader works)
+
+```sh
+cd hakios-pudding
+XNU_CLANG_DIR=/usr/lib/llvm-19/bin DARWIN_SDK=/root/theos/sdks/iPhoneOS16.5.sdk \
+  kernel/build.sh
+```
+
+The byron board package keeps every subsystem off except buttons and touch in
+`boot { bootargs }`; enable one feature at a time and follow
+`Documentation/porting.md` step 5. `backlight { type = "soft"; }` is deliberate
+until the `canoe` gcc/dispcc offsets are filled in.
+
+## 5. Darwin / iOS 26.6.2
+
+Target: **iOS 26.6.2 (23G90)**, arm64e, iPhone 17-series identity, matching the
+K90 reference port. The IPSW is downloaded from Apple and unpacked locally; the
+identity comes from the IPSW's `DeviceTree.bin`, not from a physical iPhone.
+The userland image and injection libraries are built from the HakiOS
+`darwin/userland` scripts; the kernel is the same `xnu-12377` base.
+
+Do this only after the kernel reaches launchd with the display and touch.
+
+## Privacy
+
+- `device-dump/` is ignored and contains the live DTB, serial/MAC-bearing
+  dumps, panel calibration and firmware.
+- `upstream/` and `notes/` are ignored.
+- Run `python3 scripts/check-privacy.py` before every commit; the local
+  pre-commit hook does it automatically.
+- Never `git add -f` anything from `device-dump/`.

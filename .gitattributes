@@ -1,0 +1,15 @@
+* text=auto
+*.sh   text eol=lf
+*.py   text eol=lf
+*.dts  text eol=lf
+*.dtsi text eol=lf
+*.c    text eol=lf
+*.h    text eol=lf
+*.inc  text eol=lf
+*.dsc  text eol=lf
+*.fdf  text eol=lf
+*.dec  text eol=lf
+*.toml text eol=lf
+*.md   text eol=lf
+*.yml  text eol=lf
+*.yaml text eol=lf

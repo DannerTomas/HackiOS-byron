@@ -1,0 +1,145 @@
+/dts-v1/;
+
+// Xiaomi 17 Max (byron). Started from pudding; every value checked against byron's live FDT
+// (device-dump/byron_live.dts, 2026-12-14) and the byron TWRP/boot images.
+/ {
+	name = "byron";                        // what the loader puts in /chosen/darwin-board
+	description = "Xiaomi 17 Max (byron)";
+	soc = "sm8850";
+
+	features = "buttons-pmic", "touch-synaptics-tcm", "gpu-gen8", "cpufreq-scmi", "ddr-rpmh", "display-scan",
+	    "haptic-qcom-hv", "bluetooth-wcn-uart", "adsp", "modem-sm8850", "speaker-cs35l43", "mic-wcd939x",
+	    "pcie-wifi-wcn786x", "camera-sm8850";
+
+	// Physical buttons: PMK8850 PON Gen3 HLOS (power + volume down) and SoC TLMM GPIO 101 (volume up, active low).
+	// byron live DT: gpio_keys/vol_up = <&tlmm 0x65 0x1>.
+	buttons {
+		pon = <0x013>;
+		volume-up-gpio = <101>;
+		pon-name = "PMK8850 PON";
+		volume-up-name = "TLMM GPIO 101";
+	};
+
+	// Synaptics S3910P TouchComm over QUPv3 wrapper 4 SE0 SPI (GPI DMA).
+	// byron live DT: synaptics_tcm@0 on spi@1a80000, irq GPIO 158, reset GPIO 66,
+	// rx 18 / tx 39, max-x 1200 / max-y 2608.
+	touch-tcm {
+		serial-engine = <0x01a80000>;
+		gpi = <0x01a00000>;
+		gpi-ee-offset = <0x10000>;
+		gpii = <1>;
+		streams = <0x536 0x523>;
+		ufs-stream = <0x60>;
+		clocks = <0x23548 0x2354c 0x23550 0x23564 0xa9004 0xa9014>;
+		vote-register = <0x52018>;
+		votes = <22 23 24 25 26>;
+		bus-pins = <48 49 50 51>;
+		bus-function = <1>;
+		interrupt = <158>;
+		reset = <66>;
+		analog-enable = <117>;
+		io-supply = "L4I_E0";
+		coordinates = <1200 2608>;
+		image = <18 39>;
+	};
+
+	// The panel: qcom,mdss_dsi_byron_42_0d_0a_dsc_cmd ("xiaomi byron 42 0d 0a cmd mode dsc dsi panel"),
+	// 1200x2608, 120 Hz, DSC command mode. DSI reset GPIO 98, TE GPIO 86, ESD GPIO 97.
+	// Keep "soft" until the SM8850 canoe gcc/dispcc clock offsets are filled in soc.dtsi; DCS values saved below.
+	backlight {
+		type = "soft";
+		// type = "dcs";
+		// panel-mode = "cmd";
+		// min = <7>;
+		// max = <0x3fff>;
+		// restore = <608>;
+		// bytes = <2>;
+		// byte-order = "msb-first";
+	};
+
+	// The PMIC's real-time clock, read once at boot (rtc=0 leaves it alone): SPMI slave << 8 | the high byte
+	// of its RTC_RW block's registers.
+	rtc {
+		peripheral = <0x061>;
+		name = "the PMK8850's RTC";
+	};
+
+	// Qualcomm PMIH010x HV-Haptics (HAP530_HV) on SPMI bus 1 slave 7.
+	// byron live DT: qcom,hv-haptics@f000 under spmi@c437000, vmax 2150 mV, LRA period 5555 us.
+	haptic-hv {
+		bus = <1>;
+		cfg = <0x7f0>;
+		pattern = <0x7f1>;
+		hboost = <0x7f2>;
+		vmax-mv = <2150>;
+		lra-period-us = <5555>;
+		lra-f0-default = <170>;
+		brake-mode = <1>;
+		drv-sig-shape = <1>;
+	};
+
+	// Qualcomm WCN7860 ("Ganges") Bluetooth over QUPv3 wrapper 3 SE5 (qupv3_se18_4uart @ 0x1994000).
+	// byron live DT: hsuart0 = /soc/qcom,qupv3_3_geni_se@19c0000/qcom,qup_uart@1994000,
+	// BT enable on PMH0104 GPIO 5, sw-ctrl TLMM GPIO 18. Android reports persist.vendor.qcom.bluetooth.soc=ganges.
+	bluetooth {
+		serial-engine = <0x01994000>;           // qupv3_se18_4uart (wrapper 3 SE5)
+		wrapper = <0x019c0000>;                 // qupv3_3_geni_se common regs (HW_VER at +4)
+		clocks = <0x233f0 0x233f4 0xa8630>;     // GCC halt_reg: wrap_3_m_ahb, wrap_3_s_ahb, wrap3_s5
+		clock-source = <0xa8640>;               // GCC cmd_rcgr: gcc_qupv3_wrap3_s5_clk_src (DFS-capable)
+		vote-register = <0x52018>;              // GCC APCS clock branch vote register
+		votes = <11 10 8 9 17>;                 // core_2x, core, m_ahb, s_ahb, wrap3_s5 bit numbers
+		uart-pins = <24 25 26 27>;              // TLMM CTS, RTS, TX, RX (qup3_se5_l0..l3)
+		uart-function = <1>;                    // pinctrl-canoe.c: qup3_se5 = func 1
+		enable-spmi-bus = <1>;                  // spmi-1 (arbiter@c400000/spmi@c437000, chnl_owner 0x0c43b000)
+		enable-ppid = <0x98c>;                  // pmh0104@9 pinctrl@8800 GPIO 5 (bt_en: 0x8800 + 4*0x100)
+		sw-ctrl = <18>;                         // TLMM GPIO 18 (qcom,bt-sw-ctrl-gpio)
+		supplies = "L2G_E0", "L3G_E0", "S1J_E1", "S2J_E1", "S7F_E0", "S8F_E0", "L6K_E1";
+		supply-mv = <1800 1200 892 892 1328 1876 1800>;
+		rf-clock = "C1A_E0";                    // rpmhcc RPMH_RF_CLK1 (bt_rf_clk1)
+		firmware = "fw";
+		rampatch = "gngbtfw20.tlv";
+		nvm = "gngbtnv20.bin";
+	};
+
+	// The audio DSP (SM8850 dual-image PAS: adsp_dtb PAS 0x24 @ 0xa1380000 512 KB + adsp PAS 1 @ 0xa1400000 85.5 MB).
+	// byron live DT: q6_adsp_dtb_region@a1380000 (0x80000) + adspslpi_region@a1400000 (0x5580000).
+	adsp {
+		firmware = "fw";
+		memory = <0xa1400000>;
+		memory-size = <0x05580000>;
+		charge-counter-divisor = <1>;
+	};
+
+	// The microphones' codec, for the feature "mic-wcd939x": its reset pin is from the tree.
+	// byron live DT: wcd939x_reset_active/sleep on TLMM GPIO 161.
+	mic {
+		codec-reset = <161>;
+	};
+
+	// Mu-Silicium UEFI for byron, built from the myron (SM8850) package: FD at 0xA7100000,
+	// BootShim copies the HakiOS loader to its default PAYLOAD_BASE 0xF0000000.
+	// header-version 4 matches byron's stock boot image; if the ABL rejects the boot image,
+	// try 0 (the K90 Pro Max package uses 0 for the same reason).
+	uefi {
+		fd-base = <0xA7100000>;
+		fd-size = <0x300000>;
+		header-version = <4>;
+	};
+
+	// Framebuffer verified from byron's live DT: splash_region 0xFC800000 + 0x2B00000.
+	// The running Android mode is 1200x2608 at 120 Hz (dmesg 2026-12-14); the loader/UEFI may report
+	// the same or a larger stride, so this address is the starting point, not a measured GOP stride.
+	loader {
+		fb-base = <0xFC800000>;
+	};
+
+	boot {
+		fastboot-product = "byron";
+		cpus = <8>;
+		bootargs = "launchd_unsecure_cache=1", "small_cores_after=0", "fb_hz=120", "scmi_perf=2", "ddr=2", "gpu=1",
+		    "metal=1", "metal_profile=1", "metal_procs=backboardd", "vm_compression_limit=65536",
+		    "wifi=0", "pcie_wifi=0", "bt=0", "cpufreq=0", "adsp=0", "modem=0", "sound=0", "mic=0",
+		    "speaker_probe=0", "cam=0", "cam8850=0", "haptic=0", "sensors=0",
+		    "backlight=0", "battery=0", "buttons=1", "touchscreen=1";
+	};
+};

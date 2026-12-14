@@ -1,0 +1,96 @@
+# =============================================================================
+# Private device data: never commit
+# =============================================================================
+# Everything pulled from the actual phone lives here.  It contains the serial
+# number, Wi-Fi/Bluetooth MAC addresses, panel cell ID, OLED write protection
+# data, build fingerprint and vendor firmware.  Treat the whole directory as
+# secret; it is not part of the public port.
+device-dump/
+notes/
+private/
+local/
+
+# Live / merged device trees and boot artifacts
+*.dtb
+*.dtbo
+*.img
+*.bin
+*.mbn
+*.elf
+*.fw
+*.tlv
+*.msc
+*.apfs
+*.ipsw
+*.aea
+*.dmg
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+*.7z
+
+# Vendor firmware and extracted firmware trees
+firmware/
+fw-*/
+**/fw-*/
+**/Resources/DTBs/*.dtb
+
+# Device-identifying text dumps
+cmdline.txt
+getprop.txt
+props*.txt
+dmesg*.txt
+by-name.txt
+df.txt
+mount.txt
+*-node.txt
+*-firmware.txt
+odm-*.txt
+vendor-*.txt
+
+# Keys, tokens, signing material
+*.pem
+*.key
+*.p12
+*.pfx
+*.mobileprovision
+id_rsa
+id_ed25519
+authorized_keys
+known_hosts
+wifi-mac
+*.mac
+
+# Build trees and vendored upstream checkouts
+upstream/
+out/
+build/
+artifacts/
+dist/
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.o
+*.obj
+*.efi
+*.fd
+*.apfs
+root.apfs
+
+# Downloaded third-party tools
+tools/aosp/
+
+# Logs and editor / OS noise
+*.log
+*.tmp
+*.bak
+*.orig
+*.rej
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
