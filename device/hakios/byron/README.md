@@ -22,7 +22,7 @@ Nothing has been booted on this board yet. The package was written on 2026-12-14
 | Subsystem | State | Notes |
 | --- | --- | --- |
 | Board description | written | `board.dts` + `soc.dtsi`; `tools/boards.py check` passes |
-| UEFI | package written, not built | base package from `myron-uefi` (SM8850), FD `0xA7100000` / `0x300000`; BootShim payload `0xF0000000` |
+| UEFI | KaanapaliPkg / SimpleFbDxe | SM8850 `KaanapaliPkg` + `infiniti` Qualcomm drivers, FD `0xC6900000` / `0x300000`, BootShim payload `0xF0000000` |
 | Loader | not built | HakiOS default `PAYLOAD_BASE=0xF0000000` |
 | Kernel | not built | HakiOS `kernel/build.sh` on Linux, clang 20 + theos/ld64 |
 | Display | untested | start with `backlight { type = "soft"; }` and the UEFI framebuffer |

@@ -87,7 +87,7 @@ python3 build_uefi.py -d byron -r RELEASE
 # BootShim for the same FD base/size.  The Makefile needs clang and
 # llvm-objcopy; on Ubuntu the binary may be llvm-objcopy-19.
 cd BootShim
-make FD_BASE=0xA7100000 FD_SIZE=0x300000 REQUIRES_KERNEL_HEADER=1
+make FD_BASE=0xC6900000 FD_SIZE=0x300000 REQUIRES_KERNEL_HEADER=1 PAYLOAD_BASE=0xF0000000
 # -> BootShim.elf / BootShim.bin
 ```
 

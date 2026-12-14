@@ -23,15 +23,16 @@
   BUILD_TARGETS                  = RELEASE|DEBUG
   SKUID_IDENTIFIER               = DEFAULT
   FLASH_DEFINITION               = byronPkg/byron.fdf
-  USE_CUSTOM_DISPLAY_DRIVER      = 1
+  USE_CUSTOM_DISPLAY_DRIVER      = 0
 
   #
-  # 0 = SM8550-AB
-  # 1 = SM8550-AC
+  # 0 = SM8850-AC
+  # 1 = SM8850-5-AC
+  # 2 = SM8850-1-AD
   #
   SOC_TYPE                       = 0
 
-!include KailuaPkg/KailuaPkg.dsc.inc
+!include KaanapaliPkg/KaanapaliPkg.dsc.inc
 
 [PcdsFixedAtBuild]
   #
@@ -74,7 +75,18 @@
   #
   gQcomPkgTokenSpaceGuid.PcdPlatformType|"LA"
 
+!if $(TARGET) == DEBUG
+  # Print only errors so SEC/DiagDxe/ASSERT diagnostics fit cleanly on one screen.
+  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000000
+  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferDelay|0
+!endif
+
 [LibraryClasses]
+  #
+  # SEC Libraries
+  #
+  PlatformSecLib|byronPkg/Library/PlatformSecLib/PlatformSecLib.inf
+
   #
   # Memory Libraries
   #
@@ -86,7 +98,13 @@
   ConfigurationMapLib|byronPkg/Library/ConfigurationMapLib/ConfigurationMapLib.inf
 
 [Components]
+!if $(TARGET) == DEBUG
+  byronPkg/Drivers/DiagDxe/DiagDxe.inf
+!endif
+  byronPkg/Drivers/KernelInterruptBridgeDxe/KernelInterruptBridgeDxe.inf
+  byronPkg/Drivers/SpmiGuardDxe/SpmiGuardDxe.inf
+
   #
   # ACPI Tables
   #
-  aston/AcpiTables.inf
+  #byron/AcpiTables.inf

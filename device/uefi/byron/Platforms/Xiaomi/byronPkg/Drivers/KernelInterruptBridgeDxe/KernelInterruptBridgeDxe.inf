@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = KernelInterruptBridgeDxe
+  FILE_GUID      = 4F7A9C12-6D8E-4B3A-9C5E-2A1D0E4B7F80
+  MODULE_TYPE    = DXE_DRIVER
+  VERSION_STRING = 1.0
+  ENTRY_POINT    = KernelInterruptBridgeDxeEntry
+
+[Sources]
+  KernelInterruptBridgeDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  ArmPkg/ArmPkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+  QcomPkg/QcomPkg.dec
+
+[LibraryClasses]
+  ArmLib
+  BaseMemoryLib
+  DebugLib
+  HobLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Protocols]
+  gHardwareInterruptProtocolGuid  ## CONSUMES
+  gHardwareInterrupt2ProtocolGuid ## CONSUMES
+  gEfiKernelProtocolGuid          ## PRODUCES
+
+[Guids]
+  gEfiSchedulerInterfaceHobGuid   ## CONSUMES
+
+[Depex]
+  gHardwareInterruptProtocolGuid AND gHardwareInterrupt2ProtocolGuid

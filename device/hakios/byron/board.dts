@@ -116,14 +116,14 @@
 		codec-reset = <161>;
 	};
 
-	// Mu-Silicium UEFI for byron, built from the myron (SM8850) package: FD at 0xA7100000,
-	// BootShim copies the HakiOS loader to its default PAYLOAD_BASE 0xF0000000.
-	// header-version 4 matches byron's stock boot image; if the ABL rejects the boot image,
-	// try 0 (the K90 Pro Max package uses 0 for the same reason).
+	// Mu-Silicium UEFI for byron (KaanapaliPkg / SM8850): FD at 0xA7100000 inside the verified
+	// free gap 0xA6980000..0xC3DD0000 (avoiding stock XBL at 0xC6800000..0xC7800000);
+	// BootShim copies the HakiOS loader to PAYLOAD_BASE 0xF0000000.
+	// byron ABL cleanly accepts header v0 via `fastboot boot` (v4 hangs ABL/USB).
 	uefi {
 		fd-base = <0xA7100000>;
 		fd-size = <0x300000>;
-		header-version = <4>;
+		header-version = <0>;
 	};
 
 	// Framebuffer verified from byron's live DT: splash_region 0xFC800000 + 0x2B00000.

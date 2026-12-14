@@ -1,0 +1,46 @@
+## @file
+#  SM8850 SPMI XPU-fault guard DXE driver for Xiaomi 17 Max (byron).
+#
+#  Wraps gQcomSpmiProtocolGuid in-place right after SPMI.inf and before
+#  PmicDxe.inf. Before forwarding a write/RMW/read into vendor SPMI.efi,
+#  resolves the hardware APID via SPMI->GetChannel() and performs a cached,
+#  side-effect-free guarded 32-bit read of the channel STATUS register via
+#  EFI_CPU_ARCH_PROTOCOL synchronous exception handling. Channels locked by
+#  TrustZone XPU after ABL ExitBootServices (such as APID 0 / PON_PBS at
+#  0x0C900008) are safely bypassed without holding SPMI locks or leaking TPL,
+#  while EL1-accessible channels execute natively.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = SpmiGuardDxe
+  FILE_GUID                      = 4E8B7A12-3D5C-4F90-A123-7B6C5D4E3F01
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = SpmiGuardDxeEntry
+
+[Sources]
+  SpmiGuardDxe.c
+
+[Sources.AArch64]
+  AArch64/SafeRead.S
+
+[Packages]
+  ArmPkg/ArmPkg.dec
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  ArmLib
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Protocols]
+  gEfiCpuArchProtocolGuid
+
+[Depex]
+  TRUE

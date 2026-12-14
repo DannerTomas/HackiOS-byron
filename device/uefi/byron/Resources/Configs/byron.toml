@@ -8,7 +8,10 @@ model_count = 2
 # Boot Shim Configs
 #
 [boot_shim]
+screen_log = true
 requires_kernel_header = true
+text_offset = 0
+image_flags = 0xA
 
 #
 # UEFI FD Configs
@@ -28,8 +31,8 @@ append_dtb         = true
 # Android Boot Image Configs
 #
 [boot_image]
-# Xiaomi 17 Max stock boot images are header v4; if its ABL rejects the
-# HakiOS boot image, fall back to 0 (the K90 Pro Max package uses 0).
-header_version = 4
+# byron ABL cleanly accepts and boots header v0 via `fastboot boot`, whereas v4
+# with empty ramdisk hangs ABL/USB.
+header_version = 0
 os_version = "16.0.0"
 os_patch_level = "2026-06"

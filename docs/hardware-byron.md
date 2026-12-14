@@ -89,20 +89,22 @@ different stride.
 
 ## UEFI memory map
 
-The Mu-Silicium package uses the SM8850 layout shared with `myron`/`songyuan`:
+The Mu-Silicium package uses `KaanapaliPkg` (SM8850) with the SM8850 FD layout
+shared with `pudding`/`infiniti`:
 
 | Region | Base | Size |
 | --- | --- | --- |
-| UEFI FD | `0xA7100000` | `0x00300000` |
+| UEFI FD | `0xC6900000` | `0x00300000` |
+| DXE Heap | `0xB00F0000` | `0x131A0000` |
+| UEFI Kernel window | `0xC7800000` | `0x10000000` |
 | BootShim payload | `0xF0000000` | `0x03800000` |
-| Splash | `0xFC800000` | `0x02B00000` |
+| Display (`Display_Reserved`) | `0xFC800000` | `0x02B00000` |
 | Hypervisor extended heap | `0xC3DD0000` | `0x00A30000` |
 | Trust UI VM | `0xF3800000` | `0x05000000` |
 | OEM VM | `0xF8800000` | `0x03800000` |
 
-`validate_memory_map.py` passes (76 descriptors, 62 `AddMem` ranges, no
-overlaps), and a comparison against byron's live `reserved-memory` found
-**50 reserved ranges, 0 uncovered**.
+`validate_memory_map.py` and `check_reserved_ranges.py` verify that all
+byron live `reserved-memory` ranges stay reserved (`0 faults`).
 
 ## What is not here
 

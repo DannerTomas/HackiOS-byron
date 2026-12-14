@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = ByronPlatformSecLib
+  FILE_GUID      = 7C8E2B4A-4D21-4B6A-9E12-8A1F4B7C2D01
+  MODULE_TYPE    = SEC
+  VERSION_STRING = 1.0
+  LIBRARY_CLASS  = PlatformSecLib
+
+[Sources]
+  PlatformSec.c
+  ScreenLog.c
+
+[Sources.AArch64]
+  AArch64/PlatformHelper.S
+
+[Packages]
+  ArmPkg/ArmPkg.dec
+  ArmPlatformPkg/ArmPlatformPkg.dec
+  MdePkg/MdePkg.dec
+  SiliciumPkg/SiliciumPkg.dec
+  QcomPkg/QcomPkg.dec
+
+[BuildOptions]
+  *_*_AARCH64_CC_FLAGS = -mgeneral-regs-only -mstrict-align
+
+[FixedPcd]
+  gArmPlatformTokenSpaceGuid.PcdCPUCoresStackBase
+  gArmPlatformTokenSpaceGuid.PcdCPUCorePrimaryStackSize
