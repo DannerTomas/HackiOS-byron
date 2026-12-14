@@ -61,8 +61,14 @@ python3 scripts/check-privacy.py
 ```
 
 It checks the staged file list and the staged contents for private paths, MAC
-addresses and the usual serial/identity property names. A local pre-commit hook
-runs the same check.
+addresses and the usual serial/identity property names. Install the tracked
+pre-commit hook once per clone:
+
+```sh
+sh scripts/install-hooks.sh
+```
+
+The hook runs the same check on every commit.
 
 ## Build plan
 

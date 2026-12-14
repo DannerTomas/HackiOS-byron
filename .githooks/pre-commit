@@ -1,0 +1,10 @@
+#!/bin/sh
+# Refuse to commit device-identifying material.
+# Installed by scripts/install-hooks.sh (git config core.hooksPath .githooks).
+#
+# Windows' Microsoft Store "python3" alias can exist but fail; try a working
+# Python 3 first, then fall back to python3 (Linux/WSL).
+if python -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' >/dev/null 2>&1; then
+    exec python scripts/check-privacy.py
+fi
+exec python3 scripts/check-privacy.py

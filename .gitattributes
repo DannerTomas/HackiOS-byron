@@ -13,3 +13,4 @@
 *.md   text eol=lf
 *.yml  text eol=lf
 *.yaml text eol=lf
+.githooks/* text eol=lf
