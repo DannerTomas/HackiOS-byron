@@ -60,12 +60,16 @@ venv/bin/pip install -r Mu-Silicium/pip-requirements.txt
 cd Mu-Silicium
 source ../venv/bin/activate
 python3 build_uefi.py -d byron -r RELEASE
+
+# BootShim for the same FD base/size (clang + llvm-objcopy).
+make -C BootShim FD_BASE=0xA7100000 FD_SIZE=0x300000 REQUIRES_KERNEL_HEADER=1
 ```
 
 Output:
 
 ```
 Mu-Silicium/Build/byronPkg/RELEASE_CLANGPDB/FV/SILICIUM_UEFI.fd   (0x300000 bytes)
+Mu-Silicium/BootShim/BootShim.bin
 ```
 
 The BootShim and the device tree are also needed by HakiOS' `mkboot.py`; the

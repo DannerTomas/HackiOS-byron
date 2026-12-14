@@ -83,12 +83,19 @@ venv/bin/pip install -r Mu-Silicium/pip-requirements.txt
 cd Mu-Silicium
 source ../venv/bin/activate
 python3 build_uefi.py -d byron -r RELEASE
+
+# BootShim for the same FD base/size.  The Makefile needs clang and
+# llvm-objcopy; on Ubuntu the binary may be llvm-objcopy-19.
+cd BootShim
+make FD_BASE=0xA7100000 FD_SIZE=0x300000 REQUIRES_KERNEL_HEADER=1
+# -> BootShim.elf / BootShim.bin
 ```
 
 Expected output:
 
 ```
 Build/byronPkg/RELEASE_CLANGPDB/FV/SILICIUM_UEFI.fd   (0x300000 bytes)
+BootShim/BootShim.bin                                  (the FD loader shim)
 ```
 
 The build also needs a `BootShim.bin` for the same FD base. It is produced by
@@ -101,8 +108,8 @@ Place the three UEFI files where `mkboot.py` finds them:
 mkdir -p hakios-pudding/firmware/byron/uefi
 cp /root/work/Mu-Silicium/Build/byronPkg/RELEASE_CLANGPDB/FV/SILICIUM_UEFI.fd \
    hakios-pudding/firmware/byron/uefi/
-cp /root/work/Mu-Silicium/Build/byronPkg/RELEASE_CLANGPDB/AARCH64/BootShim.bin \
-   hakios-pudding/firmware/byron/uefi/       # exact path: check the build tree
+cp /root/work/Mu-Silicium/BootShim/BootShim.bin \
+   hakios-pudding/firmware/byron/uefi/
 cp /mnt/d/AI/hackios-17max/device-dump/byron_live.dtb \
    hakios-pudding/firmware/byron/uefi/device-tree.dtb
 ```
