@@ -106,3 +106,22 @@ index 5815b0a..de57ef5 100644
  			last_ret_total = ret_tot;
  			last_wfi_total = wfi_tot;
  			cpu_wins = 0;
+diff --git a/drivers/iokit/MiniIOMobileFramebuffer.cpp b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+index 2b2e628..0b58396 100644
+--- a/drivers/iokit/MiniIOMobileFramebuffer.cpp
++++ b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+@@ -757,8 +757,12 @@ IOMobileFramebuffer::start(IOService * provider)
+ 		static const char * const places[][2] = { { "/chosen", "display-scale" }, { "/product", "artwork-scale-factor" } };
+ 		uint32_t scale = gFBScale;
+ 
+-		fWidth = fWidth / ownScale * scale;
+-		fHeight = fHeight / ownScale * scale;
++		if (gFBWidth == kFBNotGiven) {
++			fWidth = fWidth / ownScale * scale;
++		}
++		if (gFBHeight == kFBNotGiven) {
++			fHeight = fHeight / ownScale * scale;
++		}
+ 		/* what the loader's device tree says about the scale is where MobileGestalt has it from */
+ 		for (unsigned i = 0; i < sizeof(places) / sizeof(places[0]); i++) {
+ 			IORegistryEntry * node = IORegistryEntry::fromPath(places[i][0], gIODTPlane);
