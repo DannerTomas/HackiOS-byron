@@ -240,9 +240,64 @@ Verified locally in QEMU (`ramfb`, 0 crashes, FIPSPOST 23/23, `backboardd` +
   - Up to `9,461` Adreno 840v2 hardware GPU submissions / 5 s (`180 µs` avg GPU
     work per submission), `21,370+` framebuffer swaps @ 120 Hz, `0` `backboardd`
     or `SpringBoard` crashes over a 6-minute interactive session.
-- **Next (Stage 5)**: Enable and verify remaining SM8850 peripherals (`battery=1`
-  to avoid low-battery shutdown warning, `backlight`, `haptic`, `bt`, `adsp`/audio,
-  and `pcie_wifi`).
+- **Stage 5 (Offline Adaptation Complete — Ready for Hardware Verification)**:
+  - **Priority 1 — Overheating & Scheduling Root Causes Found & Fixed**:
+    1. **`scmi_perf=2` → `scmi_perf=3` (`device/hakios/byron/board.dts`)**:
+       Stage 4 ran with `scmi_perf=2`, which permanently pinned Domain 0 (Oryon-M)
+       to level 27 (`3.63 GHz`) and Domain 1 (Oryon-L Prime) to level 28 (`4.61 GHz`
+       overdrive) with **no** dynamic governor, **no** PSCI 1.1 core retention
+       (`psci_idle_enable()` only runs under `scmi_perf=3`), and **no** TSENS v2
+       thermal throttling. Verified against `byron`'s live FDT that SM8850 PSCI
+       `CPU_SUSPEND(0x4)` retention (`560 µs` / `686 µs` residency) and TSENS v2
+       blocks (`tsens1@c22a000` 12 sensors, `tsens3@c22c000` 4 sensors,
+       `tsens5@c22e000` 11 GPU + 1 DDR) match `scmi_perf.c` 100%.
+    2. **MPIDR CPU-to-Domain & TSENS Mapping Bug (`patches/hakios-pudding/0001-scmi-perf-mpidr-topology.patch`)**:
+       `scmi_perf.c` hardcoded `dom_first={0,6}, dom_cnt={6,2}` (`c < 6` = little,
+       `c >= 6` = big), whereas `xnuloader` (`run.c`) orders logical CPUs as boot
+       core `cpu 0` (`MPIDR 0x000`, Oryon-M), then prime cores `cpu 1..2`
+       (`0x10000`, `0x10100`, Oryon-L Prime), then remaining Oryon-M cores
+       `cpu 3..7` (`0x100..0x500`). Patched `scmi_gov_thread()` to derive every
+       CPU's SCMI domain (`(phys_id >> 16) & 0xff`) and in-cluster TSENS pair
+       (`(phys_id >> 8) & 0xff`) dynamically from `ml_topology_info_t`.
+    3. **Removed `metal_profile=1`** from default `byron/board.dts` `bootargs` to
+       eliminate per-pipeline debug logging overhead.
+  - **Priority 2 — Offline Stage 5 Peripheral Audit (Reuse Existing Drivers)**:
+    - **Hardware Backlight (`backlight.c`)**: Verified `panel-byron-node.txt`
+      (`dsi_cmd_mode`, `bl_ctrl_dcs`, `min=7`, `max=0x3fff`, `inverted-dbv` 2-byte
+      MSB-first) and `soc.dtsi` `gcc`/`dispcc`/`dsi0` (`0x9ac0000`, already proven
+      by `display-scan`); updated `byron/board.dts` `backlight { }` from `soft`
+      to `type = "dcs"; panel-mode = "command";`.
+    - **HV-Haptics (`haptic_qcom.c`)**: Verified `byron/board.dts` `haptic-hv { }`
+      matches live DT (`qcom,hv-haptics@f000` on SPMI bus 1 slave 7, `vmax=2150 mV`,
+      `lra-period=5555 µs`, `lra-f0=170`). Ready for `haptic=1` → `haptic=5`.
+    - **Bluetooth (`bt_uart.c` + `bluetool`)**: Verified all 7 WCN786x regulators,
+      `bt_en` (`0x98c`), `sw-ctrl` (GPIO 18), `rf-clock` (`C1A_E0`), and `hsuart0`
+      (`0x1994000`) match live DT 100%. Added arm64e `/hakios/bin/bluetool` build
+      to `root26-darwin.sh` (`patches/hakios-pudding/0002-ios26-linux-build-and-bluetool.patch`)
+      and staged local `gngbtfw20.{mbn,tlv}` + `gngbtnv20.*` into `root26-darwin.apfs`.
+    - **ADSP + Real Battery (`adsp.c` + `BoardBattery.cpp`)**: Verified dual-image
+      SM8850 PAS regions (`0xa1380000` 512 KB DTB PAS `0x24` + `0xa1400000` 85.5 MB
+      ADSP PAS 1) and `smp2p-adsp` (`<443 429>`) match live DT 100%. Staged local
+      `adsp.{mdt,b*}` + `adsp_dtb.{mdt,b*}` into `root26-darwin.apfs` (38.30 MiB;
+      full payload 55.62 MiB < 63 MiB `xnuloader` limit) to feed real battery SOC
+      to `powerd` (`HakiosBattery`) and prevent SpringBoard's 6-minute low-battery shutdown.
+    - **Speakers (Hardware Difference Identified)**: Live DT + ODM firmware prove
+      `byron` uses dual **NXP TFA98xx** (`tfa98xx_1@34`, `tfa98xx_2@35` on
+      `i2c13@1980000`, `reset-gpio = GPIO 10`, `irq-gpio = GPIO 11`, `tfa98xx.cnt`),
+      **not** Cirrus Logic CS35L43 (`pudding`). Removed `speaker-cs35l43` from
+      `byron/board.dts` `features` to prevent probing wrong I²C addresses.
+    - **PCIe0 Wi-Fi (`pcie_qcom.c`)**: Verified WCN7860 Peach (`17cb:110e`),
+      `wlan-en` (GPIO 16), `sw-ctrl` (GPIO 18/19), `perst-gpio` (GPIO 102), and
+      all 8 rails match `pcie_qcom.c`; ready for `pcie_wifi=1` read-only survey.
+  - **Offline Build & QEMU Verification**:
+    - Rebuilt `mach.development.bcm2837` (17.32 MiB, `__TEXT @ 0xfffffff007004000`)
+      and `root26-darwin.apfs` (38.30 MiB, 89 local fw files + `HakiosMetal.bundle`
+      + `/hakios/bin/bluetool`), passed `tools/boards.py check` and 4-core QEMU
+      boot-to-shell smoke test (14 s, 0 panics).
+    - Packed 3 stepped RAM payloads (55.62 MiB each, 7.38 MiB under `PAYLOAD_MAX_SIZE`):
+      1. `byron-ios26-stage5-cool.payload` — cooling-first (`scmi_perf=3`, MPIDR fix)
+      2. `byron-ios26-stage5-probes.payload` — read-only probes (`backlight=1 haptic=1 bt=1 pcie_wifi=1`)
+      3. `byron-ios26-stage5-full.payload` — full Stage 5 (`scmi_perf=3 backlight=2 haptic=5 bt=2 adsp=1`)
 
 ## Privacy
 

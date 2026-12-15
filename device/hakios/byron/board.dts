@@ -7,8 +7,10 @@
 	description = "Xiaomi 17 Max (byron)";
 	soc = "sm8850";
 
+	// Note: byron uses dual NXP TFA98xx speaker amps (tfa98xx_1@34, tfa98xx_2@35 on i2c13@1980000,
+	// reset GPIO 10, irq GPIO 11, odm/firmware/tfa98xx.cnt) -- NOT Cirrus CS35L43, so speaker-cs35l43 is omitted.
 	features = "buttons-pmic", "touch-synaptics-tcm", "gpu-gen8", "cpufreq-scmi", "ddr-rpmh", "display-scan",
-	    "haptic-qcom-hv", "bluetooth-wcn-uart", "adsp", "modem-sm8850", "speaker-cs35l43", "mic-wcd939x",
+	    "haptic-qcom-hv", "bluetooth-wcn-uart", "adsp", "modem-sm8850", "mic-wcd939x",
 	    "pcie-wifi-wcn786x", "camera-sm8850";
 
 	// Physical buttons: PMK8850 PON Gen3 HLOS (power + volume down) and SoC TLMM GPIO 101 (volume up, active low).
@@ -45,16 +47,16 @@
 
 	// The panel: qcom,mdss_dsi_byron_42_0d_0a_dsc_cmd ("xiaomi byron 42 0d 0a cmd mode dsc dsi panel"),
 	// 1200x2608, 120 Hz, DSC command mode. DSI reset GPIO 98, TE GPIO 86, ESD GPIO 97.
-	// Keep "soft" until the SM8850 canoe gcc/dispcc clock offsets are filled in soc.dtsi; DCS values saved below.
+	// Verified against panel-byron-node.txt (dsi_cmd_mode, bl_ctrl_dcs, min 7, max 0x3fff, inverted-dbv MSB-first)
+	// and soc.dtsi gcc/dispcc/dsi0 (0x9ac0000), already validated live by display-scan (121.4 Hz).
 	backlight {
-		type = "soft";
-		// type = "dcs";
-		// panel-mode = "cmd";
-		// min = <7>;
-		// max = <0x3fff>;
-		// restore = <608>;
-		// bytes = <2>;
-		// byte-order = "msb-first";
+		type = "dcs";
+		panel-mode = "command";
+		min = <7>;
+		max = <0x3fff>;
+		restore = <608>;
+		bytes = <2>;
+		byte-order = "msb-first";
 	};
 
 	// The PMIC's real-time clock, read once at boot (rtc=0 leaves it alone): SPMI slave << 8 | the high byte
@@ -136,8 +138,8 @@
 	boot {
 		fastboot-product = "byron";
 		cpus = <8>;
-		bootargs = "launchd_unsecure_cache=1", "small_cores_after=0", "fb_hz=120", "scmi_perf=2", "ddr=2", "gpu=1",
-		    "metal=1", "metal_profile=1", "metal_procs=backboardd", "vm_compression_limit=65536",
+		bootargs = "launchd_unsecure_cache=1", "small_cores_after=0", "fb_hz=120", "scmi_perf=3", "ddr=2", "gpu=1",
+		    "metal=1", "metal_procs=backboardd", "vm_compression_limit=65536",
 		    "wifi=0", "pcie_wifi=0", "bt=0", "cpufreq=0", "adsp=0", "modem=0", "sound=0", "mic=0",
 		    "speaker_probe=0", "cam=0", "cam8850=0", "haptic=0", "sensors=0",
 		    "backlight=0", "battery=0", "buttons=1", "touchscreen=1";

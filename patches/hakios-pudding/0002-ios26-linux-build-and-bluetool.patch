@@ -1,0 +1,78 @@
+diff --git a/components/metal/tools/mesa26/darwin.patch b/components/metal/tools/mesa26/darwin.patch
+index a0bd9e4..ebf70b9 100644
+--- a/components/metal/tools/mesa26/darwin.patch
++++ b/components/metal/tools/mesa26/darwin.patch
+@@ -705,7 +705,7 @@ diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc b/src/gallium/driver
+  #include "util/format/u_format.h"
+  #include "util/u_helpers.h"
+  #include "util/u_memory.h"
+-@@ -530,9 +533,43 @@
++@@ -530,13 +533,47 @@
+     if (emit->fs->fs.uses_fbfetch_output) {
+        if (gmem) {
+           prim_mode = (ctx->blend->blend_coherent || emit->fs->fs.fbfetch_coherent)
+@@ -725,7 +725,7 @@ diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc b/src/gallium/driver
+ +      }
+     } else {
+        prim_mode = NO_FLUSH;
+-+   }
++    }
+ +
+ +#ifdef __APPLE__
+ +   /* hakios (Adreno 830/840): boot-arg fbfetch_prim=N puts GRAS_SC_CNTL.SINGLE_PRIM_MODE at N
+@@ -745,7 +745,7 @@ diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc b/src/gallium/driver
+ +         if ((at = strstr(args, "blend_prim=")) != NULL)
+ +            hakios_blend_prim = atoi(at + strlen("blend_prim="));
+ +      }
+-    }
+++   }
+ +   if (hakios_prim >= 0 && emit->fs->fs.uses_fbfetch_output)
+ +      prim_mode = hakios_prim;
+ +   else if (hakios_blend_prim >= 0 && ctx->blend && fd6_blend_stateobj(ctx->blend)->reads_dest)
+diff --git a/darwin/tools/mkimage26.py b/darwin/tools/mkimage26.py
+index 0872aee..cc84c26 100644
+--- a/darwin/tools/mkimage26.py
++++ b/darwin/tools/mkimage26.py
+@@ -481,6 +481,12 @@ def main():
+     if not os.path.lexists(hal):
+         os.makedirs(os.path.dirname(hal), exist_ok=True)
+         os.symlink('/hakios/lib/HakiosAudio.driver', hal)
++    # iOS 26.6.2 (23G90) dyld falls back to /System/Library/Caches/com.apple.dyld/ when libignition fails
++    # to locate a Preboot APFS volume on a RAM-disk root; point it at our pacstripped cache in CACHE_DIR.
++    dyld_compat = os.path.join(WORK, 'System/Library/Caches/com.apple.dyld')
++    if not os.path.lexists(dyld_compat):
++        os.makedirs(os.path.dirname(dyld_compat), exist_ok=True)
++        os.symlink('/' + CACHE_DIR, dyld_compat)
+     # the Metal plug-in: Metal opens /System/Library/Extensions/<the accelerator's MetalPluginName>.bundle
+     plugin = os.path.join(WORK, 'System/Library/Extensions/HakiosMetal.bundle')
+     if not os.path.lexists(plugin):
+diff --git a/darwin/userland/root26-darwin.sh b/darwin/userland/root26-darwin.sh
+index 16d0d49..c263a22 100644
+--- a/darwin/userland/root26-darwin.sh
++++ b/darwin/userland/root26-darwin.sh
+@@ -40,6 +40,7 @@ JOBS=${JOBS-"
+ # image on /hakios and starts init): static, without libc or dyld (libmini)
+ CC="xnu-clang -arch arm64 -Os -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra"
+ LD="-Wl,-e,_start -Wl,-pagezero_size,0x100000000"
++[ "$DARWIN_LLD" = 0 ] && LD="--ld-path=$DARWIN_LD $LD"
+ $CC -I"$RN/../lib/libmini" -c "$RN/../lib/libmini/mini.c" -o "$OBJ/mini.o"
+ $CC -c "$RN/../lib/libmini/start.S" -o "$OBJ/start.o"
+ for prog in init stage0 child var_store; do
+@@ -51,6 +52,9 @@ pac_strip "$OBJ/net_test"
+ # touches, buttons and notifications for job lists (RC_JOBS=...; usage in its source): a swipe up unlocks, as a finger does
+ $DYN -o "$OBJ/rwtouch" "$US/src/rwtouch.c"
+ pac_strip "$OBJ/rwtouch"
++# BlueTool XPC shim for WCN786x Bluetooth (exec_swap=BlueTool:/hakios/bin/bluetool)
++$DYN -o "$OBJ/bluetool" "$US/src/bluetool.c"
++pac_strip "$OBJ/bluetool"
+ # the flashlight as an application reaches it, through AVFlashlight (rc.jobs.torch; darwin/userland/torch_test.c)
+ $DYN -framework CoreFoundation -lobjc -o "$OBJ/torch_test" "$RN/userland/torch_test.c"
+ pac_strip "$OBJ/torch_test"
+@@ -75,6 +79,7 @@ for f in ${EXTRA_BIN:-}; do
+ 	chmod 755 "$T/bin/$(basename "$f")"
+ done
+ cp "$OBJ/rwtouch" "$T/bin/rwtouch"
++cp "$OBJ/bluetool" "$T/bin/bluetool"
+ cp "$OBJ/torch_test" "$T/bin/torch_test"
+ cp "$OBJ/record_test" "$T/bin/record_test"
+ # the SSH server and its shell, when darwin/userland/ssh.sh has built them (rc.jobs.ssh starts the server); the keys of
