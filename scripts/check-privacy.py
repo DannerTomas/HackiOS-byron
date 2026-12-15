@@ -31,7 +31,7 @@ PRIVATE_PATH = [
     r"(^|/)__pycache__(/|$)",
     r"\.(dtb|dtbo|img|bin|mbn|elf|fw|tlv|msc|apfs|ipsw|aea|dmg|tar|gz|tgz|zip|7z|"
     r"pem|key|p12|pfx|mobileprovision|log|tmp|bak|orig|rej|pyc|o|obj|efi|fd)$",
-    r"(^|/)(wifi-mac|authorized_keys|known_hosts|id_rsa|id_ed25519)$",
+    r"(^|/)(wifi-mac|wlan_mac[^/]*|authorized_keys|known_hosts|id_rsa|id_ed25519)$",
 ]
 
 # Property names / literal markers.  The *values* are deliberately not written
@@ -43,7 +43,7 @@ CONTENT = [
     ("panel cell ID", r"msm_drm\.panel_cell_id|\bpanel_cell_id\b"),
     ("OLED write-protection", r"msm_drm\.oled_wp|\boled_wp\b"),
     ("build fingerprint", r"swinfo\.fingerprint|ro\.build\.fingerprint"),
-    ("Wi-Fi MAC file", r"\bwifi-mac\b|\bwlan_mac\b"),
+    ("Wi-Fi MAC file", r"(?i)\bwifi-mac\b|Intf\d+MacAddress=[0-9a-f]{12}"),
 ]
 
 SKIP_CONTENT = {"scripts/check-privacy.py", ".gitignore"}

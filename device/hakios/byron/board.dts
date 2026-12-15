@@ -74,7 +74,7 @@
 		pattern = <0x7f1>;
 		hboost = <0x7f2>;
 		vmax-mv = <2150>;
-		lra-period-us = <5555>;
+		lra-period-us = <5882>;
 		lra-f0-default = <170>;
 		brake-mode = <1>;
 		drv-sig-shape = <1>;
@@ -95,12 +95,12 @@
 		enable-spmi-bus = <1>;                  // spmi-1 (arbiter@c400000/spmi@c437000, chnl_owner 0x0c43b000)
 		enable-ppid = <0x98c>;                  // pmh0104@9 pinctrl@8800 GPIO 5 (bt_en: 0x8800 + 4*0x100)
 		sw-ctrl = <18>;                         // TLMM GPIO 18 (qcom,bt-sw-ctrl-gpio)
-		supplies = "L2G_E0", "L3G_E0", "S1J_E1", "S2J_E1", "S7F_E0", "S8F_E0", "L6K_E1";
-		supply-mv = <1800 1200 892 892 1328 1876 1800>;
+		supplies = "L2G_E0", "L3G_E0", "S1J_E1", "S2J_E1", "S7F_E0", "S8F_E0", "L6K_E1", "L3K_E1";
+		supply-mv = <1800 1200 920 920 1328 1900 1800 1200>;
 		rf-clock = "C1A_E0";                    // rpmhcc RPMH_RF_CLK1 (bt_rf_clk1)
 		firmware = "fw";
-		rampatch = "gngbtfw20.tlv";
-		nvm = "gngbtnv20.bin";
+		rampatch = "brhbtfw20.tlv";
+		nvm = "brhbtnv20.bin";
 	};
 
 	// The audio DSP (SM8850 dual-image PAS: adsp_dtb PAS 0x24 @ 0xa1380000 512 KB + adsp PAS 1 @ 0xa1400000 85.5 MB).

@@ -1,0 +1,2464 @@
+diff --git a/drivers/board/bt_hci.h b/drivers/board/bt_hci.h
+index a8e0546..0abd431 100644
+--- a/drivers/board/bt_hci.h
++++ b/drivers/board/bt_hci.h
+@@ -6,9 +6,10 @@
+  *
+  * What bluetoothd asks and what its parsers read was found by HakiOS's MediaTek port (hakios-mt6768,
+  * redwood_btsk.c / redwood_mtkbt_skel.c) and by the OnePlus Nord 2 port of iOS built on it
+- * (frxncyyy/ios-denniz, piece 0721), both under the Apple Public Source License 2.0, from bluetoothd's own
+- * code and the phones' logs. Darwin 27's bluetoothd opens the same things (com.apple.uart.sk.bluetooth,
+- * "marconi-bt" or "bluetooth", transport-encoding, local-mac-address).
++ * (frxncyyy/ios-denniz, piece 0721), both under the Apple Public Source License 2.0, plus Qualcomm WCN786x
++ * compatibility rules (LE ACL PB=0b10->0b00, 0x2001 bit 40 clear / 0x0086fa7f OR, passive BLE 5.0 DLE/PHY
++ * fallback, 0x043d/0x043e HCI SCO path, random Own_Address_Type guard, 16-byte default VSC Command Complete
++ * for iOS 26 bluetoothd).
+  */
+ #ifndef BOARD_BT_HCI_H
+ #define BOARD_BT_HCI_H
+@@ -31,10 +32,44 @@
+ #define BT_Q_ERRDATA            0x02u   /* Read/Write Default Erroneous Data Reporting answered (the controller may not have it:
+                                          * bluetoothd's HCI initialisation ends with it, and fails without it) */
+ #define BT_Q_LE_COMMANDS        0x04u   /* Read Local Supported Commands: the LE commands bluetoothd counts on, and the two above, said */
+-#define BT_Q_VENDOR_EVENTS      0x08u   /* the controller's own vendor events (0xff) not handed on: bluetoothd takes them for Broadcom's */
+-#define BT_Q_LEGACY_LE          0x10u   /* LE Read Periodic Advertiser List Size answered: the one extended-advertising command of the
+-                                         * initialisation, after which a controller may refuse legacy LE scanning (Core 5.x, Vol 4 E 3.1.1) */
+-#define BT_Q_DEFAULT            (BT_Q_VENDOR | BT_Q_ERRDATA | BT_Q_LE_COMMANDS | BT_Q_VENDOR_EVENTS | BT_Q_LEGACY_LE)
++#define BT_Q_VENDOR_EVENTS      0x08u   /* the controller's own vendor events (0xff) and WCN786x 0x0edc diag ACL dropped */
++#define BT_Q_LEGACY_LE          0x10u   /* LE Read Periodic Advertiser List Size + unsupported BT 5.2+ LE host commands answered */
++#define BT_Q_WCN_SHIM           0x20u   /* WCN786x compatibility: LE ACL PB->00, 0x2001 mask patch, 0x043d/e HCI SCO, soft CC rewrite */
++#define BT_Q_DEFAULT            (BT_Q_VENDOR | BT_Q_ERRDATA | BT_Q_LE_COMMANDS | BT_Q_VENDOR_EVENTS | BT_Q_LEGACY_LE | BT_Q_WCN_SHIM)
++
++/* Per-LE-handle flags for passive BLE 5.0 link-ready tracking */
++#define BT_LE_HANDLES_MAX       16u
++#define BT_LE_F_WANT_DLE        0x01u
++#define BT_LE_F_WANT_PHY        0x02u
++#define BT_LE_F_SEEN_DLE        0x04u
++#define BT_LE_F_SEEN_PHY        0x08u
++#define BT_LE_F_HOST_GATT       0x10u
++
++struct bt_shim_state {
++	uint16_t le_handle1[BT_LE_HANDLES_MAX]; /* handle + 1 (0 = empty slot) */
++	uint8_t  le_flags[BT_LE_HANDLES_MAX];
++	uint8_t  le_step[BT_LE_HANDLES_MAX];
++	uint32_t le_feat_ms[BT_LE_HANDLES_MAX];
++	bool     has_le_features;
++	uint8_t  le_features[8];
++	bool     has_random_addr;
++	uint64_t adv_set_random_mask;
++	uint8_t  sco_mtu;
++	uint32_t le_acl_pb_fixed;
++	uint32_t le_mask_patched;
++	uint32_t sco_path_fixed;
++	uint32_t own_addr_stripped;
++	uint32_t le_ready_synth;
++	uint32_t soft_rewritten;
++};
++
++static inline void
++bt_shim_reset(struct bt_shim_state *st)
++{
++	if (st != NULL) {
++		memset(st, 0, sizeof(*st));
++	}
++}
+ 
+ /* A whole packet's length from its first bytes: 0 while there are too few of them to say, or for a type there is not */
+ static inline unsigned
+@@ -121,18 +156,32 @@ bt_answer_here(const uint8_t *c, unsigned n, uint32_t quirks, uint8_t *event, un
+ 		/* Read (0x0c5a): status, then the mode, 0, reporting off -- which is what a controller without it does */
+ 		return bt_command_complete(event, room, op, op == 0x0c5a ? 1 : 0, 0);
+ 	}
+-	if (op == 0x204a && (quirks & BT_Q_LEGACY_LE)) {
+-		return bt_command_complete(event, room, op, 1, 0x10);   /* (sixteen, what one such controller said itself) */
++	if (quirks & BT_Q_LEGACY_LE) {
++		/*
++		 * Core Spec Vol 4 Part E 3.1.1: sending ANY extended-advertising command (0x2035..0x204a) locks the
++		 * controller out of legacy LE commands (0x200b/0x200c/0x200d -> Command Disallowed 0x0c) until reset.
++		 * Answer iOS 26 init's ext-adv probes locally so WCN786x stays in legacy LE mode.
++		 */
++		if (op == 0x204a) {
++			return bt_command_complete(event, room, op, 1, 0x10);   /* LE Read Periodic Advertiser List Size */
++		}
++		if (op == 0x203a) {
++			return bt_command_complete(event, room, op, 2, 0x1f);   /* LE Read Maximum Advertising Data Length (31 B) */
++		}
++		if (op == 0x203b) {
++			return bt_command_complete(event, room, op, 1, 0x04);   /* LE Read Number of Supported Advertising Sets */
++		}
++		if (op == 0x2035 || op == 0x2074 || op == 0x207d) {
++			/* LE Set Adv Set Random Addr / LE Set Host Feature / LE Set Data Related Addr Changes */
++			return bt_command_complete(event, room, op, 0, -1);
++		}
+ 	}
+ 	if ((op >> 10) != 0x3f || !(quirks & BT_Q_VENDOR)) {
+ 		return 0;
+ 	}
+ 	/*
+-	 * A vendor command: done. Its answer has what the command's parser in bluetoothd reads after the status, zeros:
+-	 * 0xfd1b (calibration) 64 bytes, the first 0x51; 0xfce2 (a family) by its sub-command -- 0x15 and 0x36 (antennas) 16,
+-	 * 0x0d (profiling statistics, parsed as four 16-bit numbers: bluetoothd aborts with fewer) 8, 0x2d 4, 0x05 and 0x0a 1;
+-	 * 0xfd48 1; every other none. More than a parser reads is not harmless: 0xfce9's stalled the initialisation.
+-	 * (Write_BD_ADDR, 0xfc01, is among them: the controller keeps the address it has.)
++	 * A vendor command (OGF 0x3f): answered with the exact payload bluetoothd's parsers read after status.
++	 * Unlisted VSCs return 0 bytes after status (extra trailing bytes stall/crash Broadcom parsers such as 0xfce9).
+ 	 */
+ 	{
+ 		uint8_t sub = n >= 5 ? c[4] : 0;
+@@ -143,8 +192,9 @@ bt_answer_here(const uint8_t *c, unsigned n, uint32_t quirks, uint8_t *event, un
+ 			data = 64;
+ 			first = 0x51;
+ 		} else if (op == 0xfce2) {
+-			/* Olympic 0xfce2: _BCM_ByteStreamEventParser requires >= 2 bytes after status (sub-opcode + data). */
+-			if (sub == 0x15 || sub == 0x36) {
++			if (n < 5 || sub == 0x2a) {
++				data = 0;
++			} else if (sub == 0x15 || sub == 0x36) {
+ 				data = 16;
+ 			} else if (sub == 0x0d) {
+ 				data = 8;
+@@ -155,8 +205,6 @@ bt_answer_here(const uint8_t *c, unsigned n, uint32_t quirks, uint8_t *event, un
+ 				first = sub;
+ 			} else if (sub == 0x05 || sub == 0x0a) {
+ 				data = 1;
+-			} else if (sub == 0x2a) {
+-				data = 0;
+ 			} else {
+ 				data = 2;
+ 				first = sub;
+@@ -164,16 +212,12 @@ bt_answer_here(const uint8_t *c, unsigned n, uint32_t quirks, uint8_t *event, un
+ 		} else if (op == 0xfd48) {
+ 			data = 1;
+ 		} else if (op == 0xfdda) {
+-			/* BD_VSC_READ_PROP_LOCAL_FEATURES (_BCM_ProprietaryLocalFeaturesEventParser reads u32). */
+ 			data = 4;
+ 		} else if (op == 0xfe0a) {
+-			/* _BCM_ReadProprietaryRemoteFeatures (_BCM_ProprietaryRemoteFeaturesEventParser reads u16 + u32). */
+ 			data = 6;
+ 		} else if (op == 0xfe3b) {
+-			/* _BCM_LowPowerCoreStatsEventParser (EnhancedProfilingStats) reads 0xd4 (212) bytes of counters. */
+ 			data = 216;
+ 		} else if (op == 0xfe2c || op == 0xfe2a || op == 0xfe29 || op == 0xfdf6 || op == 0xfdd0 || op == 0xfdd7) {
+-			/* MatchTable / ScanCore / LP-Core VSCs: echo sub-opcode + padding so _BCM_MatchTableConfigEventParser etc. never assert. */
+ 			data = 4;
+ 			first = sub;
+ 		}
+@@ -181,6 +225,237 @@ bt_answer_here(const uint8_t *c, unsigned n, uint32_t quirks, uint8_t *event, un
+ 	}
+ }
+ 
++/* ---- LE handle table helpers -------------------------------------------------------------------------------- */
++
++static inline int
++bt_shim_find_le(const struct bt_shim_state *st, uint16_t handle)
++{
++	uint16_t key = (uint16_t)((handle & 0x0fffu) + 1u);
++
++	if (st == NULL) {
++		return -1;
++	}
++	for (unsigned i = 0; i < BT_LE_HANDLES_MAX; i++) {
++		if (st->le_handle1[i] == key) {
++			return (int)i;
++		}
++	}
++	return -1;
++}
++
++static inline void
++bt_shim_add_le(struct bt_shim_state *st, uint16_t handle)
++{
++	uint16_t key = (uint16_t)((handle & 0x0fffu) + 1u);
++	int free_idx = -1;
++
++	if (st == NULL) {
++		return;
++	}
++	for (unsigned i = 0; i < BT_LE_HANDLES_MAX; i++) {
++		if (st->le_handle1[i] == key) {
++			st->le_flags[i] = 0;
++			st->le_step[i] = 0;
++			st->le_feat_ms[i] = 0;
++			return;
++		}
++		if (free_idx < 0 && st->le_handle1[i] == 0) {
++			free_idx = (int)i;
++		}
++	}
++	if (free_idx >= 0) {
++		st->le_handle1[free_idx] = key;
++		st->le_flags[free_idx] = 0;
++		st->le_step[free_idx] = 0;
++		st->le_feat_ms[free_idx] = 0;
++	}
++}
++
++static inline void
++bt_shim_remove_le(struct bt_shim_state *st, uint16_t handle)
++{
++	int idx = bt_shim_find_le(st, handle);
++
++	if (idx >= 0) {
++		st->le_handle1[idx] = 0;
++		st->le_flags[idx] = 0;
++		st->le_step[idx] = 0;
++		st->le_feat_ms[idx] = 0;
++	}
++}
++
++static inline void
++bt_strip_random_own_addr(struct bt_shim_state *st, uint8_t *oat, bool have_rand)
++{
++	if (!have_rand && (*oat == 0x01u || *oat == 0x03u)) {
++		*oat = (uint8_t)(*oat & ~0x01u);
++		if (st != NULL) {
++			st->own_addr_stripped++;
++		}
++	}
++}
++
++/*
++ * Force non-HCI/non-test data paths in Enhanced_Setup_Synchronous_Connection (0x043d, plen 59, base 0) and
++ * Enhanced_Accept_Synchronous_Connection_Request (0x043e, plen 63, base 4) to 0x00 (HCI-over-UART) while keeping
++ * CVSD/mSBC coding formats intact (BT Core Spec Vol 4 Part E 7.1.45-7.1.46).
++ */
++static inline bool
++bt_force_hci_sco_path(uint8_t *params, unsigned base)
++{
++	unsigned in_fmt = base + 46u, out_fmt = base + 47u;
++	unsigned in_msb = base + 48u, out_msb = base + 49u;
++	unsigned in_path = base + 50u, out_path = base + 51u;
++	unsigned in_unit = base + 52u, out_unit = base + 53u;
++	bool changed = false;
++
++	if (params[in_path] != 0x00u && params[in_path] != 0xffu) {
++		params[in_path] = 0x00u;
++		params[in_unit] = 0x00u;
++		params[in_fmt] = 0x00u;
++		params[in_msb] = 0x00u;
++		changed = true;
++	} else if (params[in_path] == 0x00u && params[in_unit] != 0x00u) {
++		params[in_unit] = 0x00u;
++		changed = true;
++	}
++	if (params[out_path] != 0x00u && params[out_path] != 0xffu) {
++		params[out_path] = 0x00u;
++		params[out_unit] = 0x00u;
++		params[out_fmt] = 0x00u;
++		params[out_msb] = 0x00u;
++		changed = true;
++	} else if (params[out_path] == 0x00u && params[out_unit] != 0x00u) {
++		params[out_unit] = 0x00u;
++		changed = true;
++	}
++	return changed;
++}
++
++/*
++ * Sanitize one complete Host->Controller H4 packet in place before sending to WCN786x:
++ *   - 0x0c03 HCI_Reset: clear tracked LE/random-address state
++ *   - 0x043d / 0x043e: force HCI-over-UART SCO data path (0x00)
++ *   - 0x2001 LE_Set_Event_Mask: clear PAwR bit 40 unless supported (silences LE ACL RX on WCN786x!), and when
++ *     bit 0 is set OR in standard BLE 4.1-5.1 event mask 0x0086fa7f (including DLE 0x3e/0x07 and PHY 0x3e/0x0c)
++ *   - 0x2005 / 0x2035 / 0x203c / 0x203d + stripRandomOwnAddr on 0x2006/0x200b/0x200d/0x2036/0x2041/0x2043
++ *   - 0x200c: clamp enable/filter_dup booleans to 0/1
++ *   - LE ACL TX (0x02): normalize PB=0b10/0b11 -> PB=0b00 (Core Spec Vol 4 E 5.4.2; WCN786x drops PB=0b10!)
++ */
++static inline void
++bt_sanitize_tx(struct bt_shim_state *st, uint8_t *p, unsigned n, uint32_t quirks)
++{
++	if (st == NULL || p == NULL || n < 4u || !(quirks & BT_Q_WCN_SHIM)) {
++		return;
++	}
++	if (p[0] == BT_H4_COMMAND) {
++		uint16_t op = (uint16_t)(p[1] | ((uint16_t)p[2] << 8));
++		uint8_t plen = p[3];
++		uint8_t *params = p + 4;
++
++		if (n < 4u + (unsigned)plen) {
++			return;
++		}
++		if (op == 0x0c03u) {
++			bt_shim_reset(st);
++		} else if (op == 0x043du && plen == 59u) {
++			if (bt_force_hci_sco_path(params, 0u)) {
++				st->sco_path_fixed++;
++			}
++		} else if (op == 0x043eu && plen == 63u) {
++			if (bt_force_hci_sco_path(params, 4u)) {
++				st->sco_path_fixed++;
++			}
++		} else if (op == 0x2001u && plen == 8u) {
++			uint8_t o0 = params[0], o1 = params[1], o5 = params[5];
++
++			/* Clear bit 40 (PAwR Enhanced Conn Complete v2) unless supported: silences LE ACL RX on WCN786x! */
++			if (!st->has_le_features || (st->le_features[5] & 0x18u) == 0u) {
++				params[5] &= (uint8_t)~0x01u;
++			}
++			/* Ensure DLE (bit 6, 0x3e/0x07) & PHY Update (bit 11, 0x3e/0x0c) without enabling ext-adv events */
++			if ((params[0] & 0x01u) != 0u) {
++				if (!st->has_le_features || (st->le_features[0] & 0x20u) != 0u) {
++					params[0] |= 0x40u;
++				}
++				if (!st->has_le_features || (st->le_features[1] & 0x09u) != 0u) {
++					params[1] |= 0x08u;
++				}
++			}
++			if (params[0] != o0 || params[1] != o1 || params[5] != o5) {
++				st->le_mask_patched++;
++			}
++		} else if (op == 0x2005u && plen == 6u) {
++			st->has_random_addr = true;
++		} else if (op == 0x2035u && plen == 7u) {
++			if (params[0] < 64u) {
++				st->adv_set_random_mask |= (1ull << params[0]);
++			}
++		} else if (op == 0x203cu && plen == 1u) {
++			if (params[0] < 64u) {
++				st->adv_set_random_mask &= ~(1ull << params[0]);
++			}
++		} else if (op == 0x203du && plen == 0u) {
++			st->adv_set_random_mask = 0;
++		} else if (op == 0x2006u && plen == 15u) {
++			bt_strip_random_own_addr(st, &params[5], st->has_random_addr);
++		} else if (op == 0x200bu && plen == 7u) {
++			bt_strip_random_own_addr(st, &params[5], st->has_random_addr);
++		} else if (op == 0x200cu && plen == 2u) {
++			if (params[0] > 1u) {
++				params[0] = 1u;
++			}
++			if (params[1] > 1u) {
++				params[1] = 1u;
++			}
++		} else if (op == 0x200du && plen == 25u) {
++			bt_strip_random_own_addr(st, &params[12], st->has_random_addr);
++		} else if (op == 0x2036u && plen == 25u) {
++			bool set_rand = params[0] < 64u && ((st->adv_set_random_mask & (1ull << params[0])) != 0u);
++			bt_strip_random_own_addr(st, &params[10], st->has_random_addr || set_rand);
++		} else if (op == 0x2041u && plen >= 3u) {
++			bt_strip_random_own_addr(st, &params[0], st->has_random_addr);
++		} else if (op == 0x2043u && plen >= 10u) {
++			bt_strip_random_own_addr(st, &params[1], st->has_random_addr);
++		}
++		return;
++	}
++	if (p[0] == BT_H4_ACL && n >= 5u) {
++		uint16_t handle = (uint16_t)(p[1] | ((uint16_t)(p[2] & 0x0fu) << 8));
++		int idx = bt_shim_find_le(st, handle);
++
++		if (idx >= 0) {
++			uint8_t pb = (uint8_t)((p[2] >> 4) & 0x03u);
++
++			if (pb == 0x02u || pb == 0x03u) {
++				p[2] &= (uint8_t)~0x30u;        /* PB 0b10/0b11 -> 0b00 (start, non-auto-flushable) */
++				st->le_acl_pb_fixed++;
++			}
++			if (pb != 0x01u && n >= 10u) {
++				uint16_t cid = (uint16_t)(p[7] | ((uint16_t)p[8] << 8));
++
++				if (cid == 4u || cid == 6u) {   /* ATT or SMP started: bluetoothd is not stalled */
++					st->le_flags[idx] |= BT_LE_F_HOST_GATT;
++				}
++			}
++		}
++	}
++}
++
++/* Standard setup/config commands with 0 return bytes after status that a third-party chip may refuse (0x01/0x11) */
++static inline bool
++bt_is_soft_setup_cmd(uint16_t op)
++{
++	switch (op) {
++	case 0x0c31u: case 0x0c33u: case 0x0c5bu: case 0x0c6du: case 0x0c82u:
++	case 0x2024u: case 0x2031u: case 0x204du: case 0x204eu: case 0x2063u:
++	case 0x2074u: case 0x207du:
++		return true;
++	default:
++		return false;
++	}
++}
++
+ /*
+  * A packet from the controller, changed in place for bluetoothd: its length after, 0 when it is not to be handed on.
+  */
+@@ -190,7 +465,7 @@ bt_rewrite(uint8_t *p, unsigned n, uint32_t quirks)
+ 	if (n >= 3 && p[0] == BT_H4_EVENT && p[1] == 0xff && (quirks & BT_Q_VENDOR_EVENTS)) {
+ 		return 0;
+ 	}
+-	/* Drop Qualcomm WCN786x (Ganges) unsolicited firmware diag ACL packets on handle 0x0edc (02 dc 2e ...). */
++	/* Drop Qualcomm WCN786x unsolicited firmware diag ACL packets on handle 0x0edc (02 dc 2e ...). */
+ 	if (n >= 5 && p[0] == BT_H4_ACL && (quirks & BT_Q_VENDOR_EVENTS) &&
+ 	    (((uint16_t)p[1] | ((uint16_t)(p[2] & 0x0fu) << 8)) == 0x0edcu)) {
+ 		return 0;
+@@ -211,4 +486,153 @@ bt_rewrite(uint8_t *p, unsigned n, uint32_t quirks)
+ 	return n;
+ }
+ 
++/*
++ * Stateful Controller->Host packet observer + rewriter: runs bt_rewrite(), updates LE/feature state in ST, and
++ * turns 0x01/0x11 refusals on optional setup commands into status-0 Command Complete events.
++ */
++static inline unsigned
++bt_observe_rx(struct bt_shim_state *st, uint8_t *p, unsigned n, uint32_t quirks, uint32_t now_ms)
++{
++	n = bt_rewrite(p, n, quirks);
++	if (n == 0 || st == NULL || !(quirks & BT_Q_WCN_SHIM) || p[0] != BT_H4_EVENT || n < 3u) {
++		return n;
++	}
++	uint8_t ev = p[1];
++
++	if (ev == 0x0eu && n >= 7u) {
++		uint16_t op = (uint16_t)(p[4] | ((uint16_t)p[5] << 8));
++		uint8_t status = p[6];
++
++		if (op == 0x0c03u && status == 0u) {
++			bt_shim_reset(st);
++		} else if (op == 0x1005u && status == 0u && n >= 14u) {
++			st->sco_mtu = p[9];
++		} else if (op == 0x2003u && status == 0u && n >= 15u) {
++			memcpy(st->le_features, p + 7, 8u);
++			st->has_le_features = true;
++		} else if ((status == 0x01u || status == 0x11u) && bt_is_soft_setup_cmd(op)) {
++			p[2] = 4u;
++			p[6] = 0x00u;
++			st->soft_rewritten++;
++			return 7u;
++		}
++	} else if (ev == 0x0fu && n >= 7u && p[3] == 0x01u) {
++		uint16_t op = (uint16_t)(p[5] | ((uint16_t)p[6] << 8));
++
++		if (bt_is_soft_setup_cmd(op)) {
++			uint8_t ncmd = p[4];
++
++			p[1] = 0x0eu;
++			p[2] = 4u;
++			p[3] = ncmd ? ncmd : 1u;
++			p[4] = (uint8_t)op;
++			p[5] = (uint8_t)(op >> 8);
++			p[6] = 0x00u;
++			st->soft_rewritten++;
++			return 7u;
++		}
++	} else if (ev == 0x05u && n >= 7u && p[3] == 0u) {
++		uint16_t handle = (uint16_t)(p[4] | ((uint16_t)(p[5] & 0x0fu) << 8));
++		bt_shim_remove_le(st, handle);
++	} else if (ev == 0x03u && n >= 7u && p[3] == 0u) {
++		uint16_t handle = (uint16_t)(p[4] | ((uint16_t)(p[5] & 0x0fu) << 8));
++		bt_shim_remove_le(st, handle);
++	} else if (ev == 0x3eu && n >= 4u) {
++		uint8_t sub = p[3];
++
++		if ((sub == 0x01u || sub == 0x0au || sub == 0x29u) && n >= 8u && p[4] == 0u) {
++			uint16_t handle = (uint16_t)(p[5] | ((uint16_t)(p[6] & 0x0fu) << 8));
++			bt_shim_add_le(st, handle);
++		} else if (sub == 0x04u && n >= 15u && p[4] == 0u) {
++			uint16_t handle = (uint16_t)(p[5] | ((uint16_t)(p[6] & 0x0fu) << 8));
++			int idx = bt_shim_find_le(st, handle);
++
++			if (idx >= 0) {
++				if ((p[7] & 0x20u) != 0u && (!st->has_le_features || (st->le_features[0] & 0x20u) != 0u)) {
++					st->le_flags[idx] |= BT_LE_F_WANT_DLE;
++				}
++				if ((p[8] & 0x01u) != 0u && (!st->has_le_features || (st->le_features[1] & 0x09u) != 0u)) {
++					st->le_flags[idx] |= BT_LE_F_WANT_PHY;
++				}
++				st->le_feat_ms[idx] = now_ms | 1u;
++			}
++		} else if (sub == 0x07u && n >= 6u) {
++			uint16_t handle = (uint16_t)(p[4] | ((uint16_t)(p[5] & 0x0fu) << 8));
++			int idx = bt_shim_find_le(st, handle);
++
++			if (idx >= 0) {
++				st->le_flags[idx] |= BT_LE_F_SEEN_DLE;
++			}
++		} else if (sub == 0x0cu && n >= 7u && p[4] == 0u) {
++			uint16_t handle = (uint16_t)(p[5] | ((uint16_t)(p[6] & 0x0fu) << 8));
++			int idx = bt_shim_find_le(st, handle);
++
++			if (idx >= 0) {
++				st->le_flags[idx] |= BT_LE_F_SEEN_PHY;
++			}
++		}
++	}
++	return n;
++}
++
++/*
++ * Periodic tick for passive BLE 5.0 peers: if remote features advertised DLE or 2M PHY and neither the peer/controller
++ * emitted 0x3e/0x07 or 0x3e/0x0c nor bluetoothd started GATT/SMP within 600/1200 ms, synthesize one event to unblock
++ * bluetoothd's LE_READY_WAIT_FOR_LENGTH / LE_READY_WAIT_FOR_PHY state machine. Returns event length or 0.
++ */
++static inline unsigned
++bt_shim_le_ready_tick(struct bt_shim_state *st, uint32_t now_ms, uint8_t *ev_out, unsigned room)
++{
++	if (st == NULL || ev_out == NULL || room < 14u) {
++		return 0;
++	}
++	now_ms |= 1u;
++	for (unsigned i = 0; i < BT_LE_HANDLES_MAX; i++) {
++		uint16_t h1 = st->le_handle1[i];
++
++		if (h1 == 0u || st->le_feat_ms[i] == 0u || (st->le_flags[i] & BT_LE_F_HOST_GATT) != 0u) {
++			continue;
++		}
++		uint32_t elapsed = now_ms - st->le_feat_ms[i];
++		uint16_t h = (uint16_t)(h1 - 1u);
++		uint8_t lo = (uint8_t)(h & 0xffu);
++		uint8_t hi = (uint8_t)((h >> 8) & 0x0fu);
++
++		if (st->le_step[i] < 1u && elapsed >= 600u) {
++			st->le_step[i] = 1u;
++			if ((st->le_flags[i] & BT_LE_F_WANT_DLE) != 0u && (st->le_flags[i] & BT_LE_F_SEEN_DLE) == 0u) {
++				static const uint8_t tail[8] = { 0x1bu, 0x00u, 0x48u, 0x01u, 0x1bu, 0x00u, 0x48u, 0x01u };
++				ev_out[0] = BT_H4_EVENT;
++				ev_out[1] = 0x3eu;
++				ev_out[2] = 0x0bu;
++				ev_out[3] = 0x07u;
++				ev_out[4] = lo;
++				ev_out[5] = hi;
++				memcpy(ev_out + 6, tail, sizeof(tail));
++				st->le_flags[i] |= BT_LE_F_SEEN_DLE;
++				st->le_ready_synth++;
++				return 14u;
++			}
++		}
++		if (st->le_step[i] < 2u && elapsed >= 1200u) {
++			st->le_step[i] = 2u;
++			if ((st->le_flags[i] & BT_LE_F_WANT_PHY) != 0u && (st->le_flags[i] & BT_LE_F_SEEN_PHY) == 0u) {
++				ev_out[0] = BT_H4_EVENT;
++				ev_out[1] = 0x3eu;
++				ev_out[2] = 0x06u;
++				ev_out[3] = 0x0cu;
++				ev_out[4] = 0x00u;
++				ev_out[5] = lo;
++				ev_out[6] = hi;
++				ev_out[7] = 0x01u;
++				ev_out[8] = 0x01u;
++				st->le_flags[i] |= BT_LE_F_SEEN_PHY;
++				st->le_ready_synth++;
++				return 9u;
++			}
++		}
++	}
++	return 0;
++}
++
+ #endif /* BOARD_BT_HCI_H */
+diff --git a/drivers/board/bt_host.c b/drivers/board/bt_host.c
+index c55fcaf..738271e 100644
+--- a/drivers/board/bt_host.c
++++ b/drivers/board/bt_host.c
+@@ -634,6 +634,107 @@ nodes_make(void)
+ /* ---- the thread that carries the packets --------------------------------------------------------------------- */
+ 
+ static uint8_t to_controller[BT_H4_MOST], from_controller[BT_H4_MOST], answer[300];
++static struct bt_shim_state shim;
++static unsigned pending_fe29_cc;
++static uint8_t last_fe29_sub;
++
++static uint32_t
++bt_now_ms(void)
++{
++	uint64_t ns = 0;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return (uint32_t)(ns / 1000000ull);
++}
++
++static bool
++bt_is_pair_or_link_cmd(uint16_t op)
++{
++	switch (op) {
++	case 0x0405u: case 0x0406u: case 0x0408u: case 0x0409u: case 0x040au:
++	case 0x040bu: case 0x040cu: case 0x0411u: case 0x0413u:
++	case 0x042bu: case 0x042cu: case 0x042du: case 0x0434u:
++	case 0x043du: case 0x043eu:
++	case 0x0c01u: case 0x0c63u: case 0x0c7au:
++	case 0x2001u: case 0x200du: case 0x2019u: case 0x2043u:
++		return true;
++	default:
++		return false;
++	}
++}
++
++static void
++bt_log_rx_link_event(const uint8_t *p, unsigned len)
++{
++	static unsigned link_ev_logged;
++
++	if (len < 3u || p[0] != BT_H4_EVENT || link_ev_logged >= 128u) {
++		return;
++	}
++	uint8_t ev = p[1];
++
++	if (ev == 0x03u && len >= 14u) {
++		uint16_t h = (uint16_t)(p[4] | ((uint16_t)(p[5] & 0x0fu) << 8));
++		link_ev_logged++;
++		say("bt: ev ConnComplete st=%#x h=%#x type=%u enc=%u\n", p[3], h, p[12], p[13]);
++	} else if (ev == 0x04u && len >= 13u) {
++		link_ev_logged++;
++		say("bt: ev ConnRequest type=%u\n", p[12]);
++	} else if (ev == 0x05u && len >= 7u) {
++		uint16_t h = (uint16_t)(p[4] | ((uint16_t)(p[5] & 0x0fu) << 8));
++		link_ev_logged++;
++		say("bt: ev DisconnComplete st=%#x h=%#x reason=%#x (pb_fix=%u mask_fix=%u sco_fix=%u soft=%u)\n",
++		    p[3], h, p[6], shim.le_acl_pb_fixed, shim.le_mask_patched, shim.sco_path_fixed, shim.soft_rewritten);
++	} else if (ev == 0x06u && len >= 6u) {
++		uint16_t h = (uint16_t)(p[4] | ((uint16_t)(p[5] & 0x0fu) << 8));
++		link_ev_logged++;
++		say("bt: ev AuthComplete st=%#x h=%#x\n", p[3], h);
++	} else if ((ev == 0x08u || ev == 0x59u) && len >= 7u) {
++		uint16_t h = (uint16_t)(p[4] | ((uint16_t)(p[5] & 0x0fu) << 8));
++		link_ev_logged++;
++		say("bt: ev EncChange%s st=%#x h=%#x en=%u\n", ev == 0x59u ? "V2" : "", p[3], h, p[6]);
++	} else if (ev == 0x10u && len >= 4u) {
++		link_ev_logged++;
++		say("bt: ev HardwareError code=%#x\n", p[3]);
++	} else if (ev == 0x17u) {
++		link_ev_logged++;
++		say("bt: ev LinkKeyRequest\n");
++	} else if (ev == 0x18u && len >= 26u) {
++		link_ev_logged++;
++		say("bt: ev LinkKeyNotification key_type=%u\n", p[25]);
++	} else if (ev == 0x2cu && len >= 20u) {
++		uint16_t h = (uint16_t)(p[4] | ((uint16_t)(p[5] & 0x0fu) << 8));
++		link_ev_logged++;
++		say("bt: ev SyncConnComplete st=%#x h=%#x type=%u air=%u\n", p[3], h, p[12], p[19]);
++	} else if (ev == 0x31u || ev == 0x32u || ev == 0x33u || ev == 0x34u || ev == 0x36u) {
++		link_ev_logged++;
++		if (ev == 0x36u && len >= 4u) {
++			say("bt: ev SimplePairingComplete st=%#x\n", p[3]);
++		} else {
++			say("bt: ev SSP %#x (len=%u)\n", ev, len);
++		}
++	} else if (ev == 0x3eu && len >= 6u) {
++		uint8_t sub = p[3];
++		if ((sub == 0x01u || sub == 0x0au || sub == 0x29u) && len >= 8u) {
++			uint16_t h = (uint16_t)(p[5] | ((uint16_t)(p[6] & 0x0fu) << 8));
++			link_ev_logged++;
++			say("bt: ev LEConn(sub=%#x) st=%#x h=%#x role=%u\n", sub, p[4], h, p[7]);
++		} else if (sub == 0x04u && len >= 15u) {
++			uint16_t h = (uint16_t)(p[5] | ((uint16_t)(p[6] & 0x0fu) << 8));
++			link_ev_logged++;
++			say("bt: ev LERemoteFeat st=%#x h=%#x f0=%#x f1=%#x\n", p[4], h, p[7], p[8]);
++		} else if (sub == 0x07u && len >= 14u) {
++			uint16_t h = (uint16_t)(p[4] | ((uint16_t)(p[5] & 0x0fu) << 8));
++			link_ev_logged++;
++			say("bt: ev LEDataLen h=%#x tx=%u rx=%u\n", h,
++			    (unsigned)p[6] | ((unsigned)p[7] << 8), (unsigned)p[10] | ((unsigned)p[11] << 8));
++		} else if (sub == 0x0cu && len >= 9u) {
++			uint16_t h = (uint16_t)(p[5] | ((uint16_t)(p[6] & 0x0fu) << 8));
++			link_ev_logged++;
++			say("bt: ev LEPhyUpd st=%#x h=%#x tx=%u rx=%u\n", p[4], h, p[7], p[8]);
++		}
++	}
++}
+ 
+ static void
+ carry(__unused void *parameter, __unused wait_result_t result)
+@@ -662,42 +763,141 @@ carry(__unused void *parameter, __unused wait_result_t result)
+ 			if (n <= 0) {
+ 				break;
+ 			}
+-			if ((length = (int)bt_answer_here(to_controller, (unsigned)n, quirks, answer, sizeof(answer))) > 0) {
++			uint16_t tx_op = bt_opcode(to_controller, (unsigned)n);
++			if (tx_op == 0x0c03) {
++				pending_fe29_cc = 0;
++			}
++			if (tx_op == 0xfe29 && n >= 6 && (quirks & BT_Q_VENDOR)) {
++				/*
++				 * iOS 26 bluetoothd enables/disables BLE scanning via _BCM_OlympicLESetScanEnable (0xfe29):
++				 *   [4] = enable (bit 0), [5] = scan_mode (1=legacy, 2=ext), [6] = filter_duplicates,
++				 *   [7] = arg3, [8] = core_mask, [9..10] = period, [11..12] = duration.
++				 * Translate 0xfe29 -> standard HCI_LE_Set_Scan_Enable (0x200c) for WCN7860 and rewrite its
++				 * Command Complete back to 0xfe29 on the RX path.
++				 */
++				static unsigned fe29_logged;
++				uint8_t en = (to_controller[4] & 1u) != 0 ? 1u : 0u;
++				uint8_t dup = (n >= 7 && to_controller[6] != 0) ? 1u : 0u;
++				uint8_t le_scan_en[6] = { BT_H4_COMMAND, 0x0c, 0x20, 0x02, en, dup };
++
++				if (controller->send(le_scan_en, sizeof(le_scan_en)) == 0) {
++					sent++;
++					pending_fe29_cc++;
++					last_fe29_sub = to_controller[4];
++					if (fe29_logged < 32) {
++						fe29_logged++;
++						say("bt: host->ctrl  [%u] op=0xfe29->0x200c (en=%u dup=%u raw=%02x %02x %02x %02x %02x len=%d)\n",
++						    sent, en, dup, to_controller[4], to_controller[5],
++						    n > 6 ? to_controller[6] : 0, n > 7 ? to_controller[7] : 0,
++						    n > 8 ? to_controller[8] : 0, n);
++					}
++				} else {
++					lck_mtx_lock(&bt_host_lock);
++					tx_dropped += (unsigned)n;
++					lck_mtx_unlock(&bt_host_lock);
++				}
++			} else if ((length = (int)bt_answer_here(to_controller, (unsigned)n, quirks, answer, sizeof(answer))) > 0) {
+ 				answered_here++;
+-				if (answered_here <= 48) {
++				if (answered_here <= 96) {
+ 					say("bt: host->local [%u] op=%#06x sub=%#04x (%d B) -> answered (%d B)\n",
+-					    answered_here, bt_opcode(to_controller, (unsigned)n),
++					    answered_here, tx_op,
+ 					    n > 4 ? to_controller[4] : 0, n, length);
+ 				}
+ 				deliver(answer, (unsigned)length);
+-			} else if (controller->send(to_controller, (unsigned)n) == 0) {
+-				sent++;
+-				if (sent <= 16) {
+-					say("bt: host->ctrl  [%u] (%d B): %02x %02x %02x %02x\n",
+-					    sent, n, to_controller[0], n > 1 ? to_controller[1] : 0,
+-					    n > 2 ? to_controller[2] : 0, n > 3 ? to_controller[3] : 0);
+-				}
+ 			} else {
+-				lck_mtx_lock(&bt_host_lock);
+-				tx_dropped += (unsigned)n;
+-				lck_mtx_unlock(&bt_host_lock);
++				uint32_t pb_before = shim.le_acl_pb_fixed;
++				uint32_t mask_before = shim.le_mask_patched;
++				uint32_t sco_before = shim.sco_path_fixed;
++
++				bt_sanitize_tx(&shim, to_controller, (unsigned)n, quirks);
++				if (controller->send(to_controller, (unsigned)n) == 0) {
++					static unsigned scan_tx_logged, link_tx_logged, fix_logged;
++					uint16_t op = bt_opcode(to_controller, (unsigned)n);
++					bool is_scan = op == 0x0401 || op == 0x0402 || op == 0x0c1a || op == 0x0c45 ||
++					    (op >= 0x2005 && op <= 0x200c) || (op >= 0x2035 && op <= 0x2045);
++
++					sent++;
++					if (fix_logged < 24 && (shim.le_acl_pb_fixed != pb_before ||
++					    shim.le_mask_patched != mask_before || shim.sco_path_fixed != sco_before)) {
++						fix_logged++;
++						say("bt: shim tx fix (op=%#06x pb=%u mask=%u sco=%u own=%u)\n",
++						    op, shim.le_acl_pb_fixed, shim.le_mask_patched,
++						    shim.sco_path_fixed, shim.own_addr_stripped);
++					}
++					if (bt_is_pair_or_link_cmd(op) && link_tx_logged < 96) {
++						link_tx_logged++;
++						say("bt: cmd->ctrl [%u] op=%#06x (%d B)\n", sent, op, n);
++					} else if (sent <= 16 || (is_scan && scan_tx_logged < 48)) {
++						if (is_scan) {
++							scan_tx_logged++;
++						}
++						say("bt: host->ctrl  [%u] op=%#06x (%d B)\n", sent, op, n);
++					}
++				} else {
++					lck_mtx_lock(&bt_host_lock);
++					tx_dropped += (unsigned)n;
++					lck_mtx_unlock(&bt_host_lock);
++				}
+ 			}
+ 		}
+ 		/* what the controller says, a few milliseconds' wait at most and a few packets at most, so that bluetoothd's
+ 		 * packets are not kept waiting: an LE scan in a busy place has the controller send reports back to back, and a
+ 		 * command to stop it would wait behind them */
+ 		for (unsigned k = 0; k < 8 && (length = controller->receive(from_controller, sizeof(from_controller), 5)) > 0; k++) {
++			static unsigned scan_rx_logged;
++			bool is_err = length >= 7 && from_controller[0] == BT_H4_EVENT &&
++			    ((from_controller[1] == 0x0e && from_controller[6] != 0) ||
++			     (from_controller[1] == 0x0f && from_controller[3] != 0));
++			bool is_scan_ev = length >= 4 && from_controller[0] == BT_H4_EVENT &&
++			    (from_controller[1] == 0x01 || from_controller[1] == 0x02 ||
++			     from_controller[1] == 0x22 || from_controller[1] == 0x2f ||
++			     (from_controller[1] == 0x3e && (from_controller[3] == 0x02 || from_controller[3] == 0x0d)));
++
+ 			received++;
+-			if (received <= 16 || (length >= 7 && from_controller[0] == BT_H4_EVENT &&
+-			    from_controller[1] == 0x0e && from_controller[6] != 0)) {
+-				say("bt: ctrl->host  [%u] (%d B): %02x %02x %02x %02x %02x %02x %02x\n",
++			if (received <= 16 || is_err || (is_scan_ev && scan_rx_logged < 32)) {
++				if (is_scan_ev) {
++					scan_rx_logged++;
++				}
++				say("bt: ctrl->host  [%u] (%d B): %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x (tail=%02x)\n",
+ 				    received, length, from_controller[0], length > 1 ? from_controller[1] : 0,
+ 				    length > 2 ? from_controller[2] : 0, length > 3 ? from_controller[3] : 0,
+ 				    length > 4 ? from_controller[4] : 0, length > 5 ? from_controller[5] : 0,
+-				    length > 6 ? from_controller[6] : 0);
++				    length > 6 ? from_controller[6] : 0, length > 7 ? from_controller[7] : 0,
++				    length > 8 ? from_controller[8] : 0, length > 9 ? from_controller[9] : 0,
++				    length > 10 ? from_controller[10] : 0, length > 11 ? from_controller[11] : 0,
++				    length > 0 ? from_controller[length - 1] : 0);
+ 			}
+-			if ((length = (int)bt_rewrite(from_controller, (unsigned)length, quirks)) > 0) {
++			if (pending_fe29_cc > 0 && length >= 7 && from_controller[0] == BT_H4_EVENT &&
++			    from_controller[1] == 0x0e && from_controller[4] == 0x0c && from_controller[5] == 0x20) {
++				static unsigned fe29_cc_logged;
++				uint8_t raw_sts = from_controller[6];
++
++				pending_fe29_cc--;
++				if (fe29_cc_logged < 32) {
++					fe29_cc_logged++;
++					say("bt: ctrl->host  [%u] op=0x200c->0xfe29 CC (raw_status=%#x)\n", received, raw_sts);
++				}
++				length = (int)bt_command_complete(from_controller, sizeof(from_controller), 0xfe29, 4, last_fe29_sub);
+ 				deliver(from_controller, (unsigned)length);
++			} else {
++				uint32_t soft_before = shim.soft_rewritten;
++				bt_log_rx_link_event(from_controller, (unsigned)length);
++				length = (int)bt_observe_rx(&shim, from_controller, (unsigned)length, quirks, bt_now_ms());
++				if (shim.soft_rewritten != soft_before) {
++					say("bt: shim soft CC rewrite #%u for op=%#06x\n", shim.soft_rewritten,
++					    length >= 6 ? (uint16_t)(from_controller[4] | ((uint16_t)from_controller[5] << 8)) : 0u);
++				}
++				if (length > 0) {
++					deliver(from_controller, (unsigned)length);
++				}
++			}
++		}
++		if ((quirks & BT_Q_WCN_SHIM) != 0u) {
++			unsigned syn = bt_shim_le_ready_tick(&shim, bt_now_ms(), answer, sizeof(answer));
++			if (syn > 0u) {
++				say("bt: shim synthesized LE ready sub=%#x (%u B, total=%u)\n",
++				    answer[3], syn, shim.le_ready_synth);
++				deliver(answer, syn);
+ 			}
+ 		}
+ 	}
+diff --git a/drivers/board/bt_qca.h b/drivers/board/bt_qca.h
+index 33f477d..7c8c3f2 100644
+--- a/drivers/board/bt_qca.h
++++ b/drivers/board/bt_qca.h
+@@ -31,6 +31,7 @@
+ #define BT_QCA_TLV_REQUEST      0x1e    /* the sub-command of 0xfc00 that carries a segment */
+ #define BT_QCA_OPCODE           0xfc00u /* EDL: Qualcomm's vendor command */
+ #define BT_QCA_COMMAND_MOST     (4 + 2 + BT_QCA_SEGMENT)        /* a segment's H4 command, whole */
++#define BT_QCA_TAG_BDADDR       2u      /* EDL_TAG_ID_BD_ADDR: 6-byte BD_ADDR (LSB-first) */
+ #define BT_QCA_TAG_HCI          17u     /* EDL_TAG_ID_HCI: SW IBS ([0] bit 7) + UART baud ([1] on WCN3991+) */
+ #define BT_QCA_TAG_DEEP_SLEEP   27u     /* EDL_TAG_ID_DEEP_SLEEP: deep sleep enable ([0] bit 0) */
+ 
+@@ -148,8 +149,16 @@ bt_qca_sanitize_nvm_tags_baud(uint8_t *tags, uint32_t length, uint8_t baud_code)
+ 				changed++;
+ 			}
+ 		} else if (tag_id == BT_QCA_TAG_DEEP_SLEEP && tag_len >= 1u) {
++			bool mod = false;
+ 			if (val[0] & 0x01u) {
+ 				val[0] &= (uint8_t)~0x01u;      /* deep sleep off */
++				mod = true;
++			}
++			if (tag_len >= 2u && (val[1] & 0x01u)) {
++				val[1] &= (uint8_t)~0x01u;      /* WCN7861 IBS off */
++				mod = true;
++			}
++			if (mod) {
+ 				changed++;
+ 			}
+ 		}
+@@ -205,6 +214,72 @@ bt_qca_sanitize_nvm(uint8_t *data, uint32_t size)
+ 	return bt_qca_sanitize_nvm_baud(data, size, 0);
+ }
+ 
++static inline unsigned
++bt_qca_patch_nvm_tags_bdaddr(uint8_t *tags, uint32_t length, const uint8_t bdaddr_msb[6])
++{
++	uint32_t pos = 0;
++	unsigned changed = 0;
++
++	while (pos <= length && length - pos >= 12u) {
++		uint16_t tag_id = bt_qca_le16(tags + pos);
++		uint16_t tag_len = bt_qca_le16(tags + pos + 2u);
++		uint8_t *val = tags + pos + 12u;
++
++		if ((uint32_t)tag_len > length - pos - 12u) {
++			break;
++		}
++		if (tag_id == BT_QCA_TAG_BDADDR && tag_len == 6u) {
++			for (unsigned i = 0; i < 6u; i++) {
++				val[i] = bdaddr_msb[5u - i];    /* NVM Tag 2 is LSB-first */
++			}
++			changed++;
++		}
++		pos += 12u + (uint32_t)tag_len;
++	}
++	return changed;
++}
++
++/*
++ * Patch EDL_TAG_ID_BD_ADDR (Tag 2) in a mutable TLV NVM buffer (type 2 or type 4 wrapper) so the controller's
++ * Read_BD_ADDR matches /chosen mac-address-bluetooth0 (MSB-first). Returns the number of Tag 2 entries updated.
++ */
++static inline unsigned
++bt_qca_patch_nvm_bdaddr(uint8_t *data, uint32_t size, const uint8_t bdaddr_msb[6])
++{
++	uint32_t word, length;
++
++	if (data == NULL || bdaddr_msb == NULL || size < 4u) {
++		return 0;
++	}
++	word = bt_qca_le32(data);
++	length = word >> 8;
++	if (length == 0 || length > size - 4u) {
++		return 0;
++	}
++	if ((word & 0xffu) == 2u) {
++		return bt_qca_patch_nvm_tags_bdaddr(data + 4u, length, bdaddr_msb);
++	}
++	if ((word & 0xffu) == 4u) {
++		uint32_t pos = 4u, end = 4u + length;
++		unsigned changed = 0;
++
++		while (pos <= end && end - pos >= 4u) {
++			uint32_t inner = bt_qca_le32(data + pos);
++			uint32_t ilen = inner >> 8;
++
++			if (ilen == 0 || ilen > end - pos - 4u) {
++				break;
++			}
++			if ((inner & 0xffu) == 2u) {
++				changed += bt_qca_patch_nvm_tags_bdaddr(data + pos + 4u, ilen, bdaddr_msb);
++			}
++			pos += 4u + ilen;
++		}
++		return changed;
++	}
++	return 0;
++}
++
+ /* How many segments a file of SIZE bytes goes in */
+ static inline uint32_t
+ bt_qca_segments(uint32_t size)
+diff --git a/drivers/board/bt_uart.c b/drivers/board/bt_uart.c
+index a05b212..a8386de 100644
+--- a/drivers/board/bt_uart.c
++++ b/drivers/board/bt_uart.c
+@@ -346,8 +346,19 @@ bt_pdc_qmp_init(void)
+ 	static const char *const pdc_msgs[] = {
+ 		"{class: wlan_pdc, ss: rf, res: S2J1.m, enable: 1}",
+ 		"{class: wlan_pdc, ss: rf, res: S2J1.v, enable: 1}",
+-		"{class: wlan_pdc, ss: rf, res: S2J1.v, upval: 876}",
+-		"{class: wlan_pdc, ss: rf, res: S2J1.v, dwnval: 876}",
++		"{class: wlan_pdc, ss: rf, res: S2J1.v, dwnval: 892}",
++		"{class: wlan_pdc, ss: rf, res: S2J1.v, upval: 920}",
++		"{class: wlan_pdc, ss: bb, res: S1J1.v, enable: 1}",
++		"{class: wlan_pdc, ss: bb, res: S1J1.v, dwnval: 892}",
++		"{class: wlan_pdc, ss: bb, res: S1J1.v, upval: 920}",
++		"{class: wlan_pdc, ss: rf, res: S7F0.v, enable: 1}",
++		"{class: wlan_pdc, ss: rf, res: S7F0.v, dwnval: 1328}",
++		"{class: wlan_pdc, ss: rf, res: S7F0.v, upval: 1336}",
++		"{class: wlan_pdc, ss: rf, res: S8F0.v, enable: 1}",
++		"{class: wlan_pdc, ss: rf, res: S8F0.v, dwnval: 1876}",
++		"{class: wlan_pdc, ss: rf, res: S8F0.v, upval: 1900}",
++		"{class: wlan_pdc, ss: rf, res: L3K1.m, enable: 1}",
++		"{class: wlan_pdc, ss: rf, res: L3K1.m, dwnval: 2}",
+ 	};
+ 	unsigned sent = 0;
+ 
+@@ -400,7 +411,7 @@ power_on(bool *uart_preinit)
+ 		hakios_say("bt-uart: supply %s %u mV on\n", W->supplies[i], W->supply_mv[i]);
+ 		/* Remember even an unacknowledged request: it may have reached the resource. */
+ 		rails_added = i + 1;
+-		if (!rpmh_write(address, value, W->supplies[i][0] == 'L' ? 3 : 2)) {
++		if (!rpmh_write(address, value, (W->supplies[i][0] == 'L' || W->enable_spmi_bus != 0) ? 3 : 2)) {
+ 			return false;
+ 		}
+ 	}
+@@ -412,7 +423,13 @@ power_on(bool *uart_preinit)
+ 		return false;
+ 	}
+ 	if (W->enable_spmi_bus != 0) {
+-		bt_pdc_qmp_init();
++		uint32_t wifi_mode = 0;
++		(void)PE_parse_boot_argn("pcie_wifi", &wifi_mode, sizeof(wifi_mode));
++		if (wifi_mode == 0u) {
++			bt_pdc_qmp_init();
++		} else {
++			hakios_say("bt-uart: skipping wlan_pdc init (pcie_wifi=%u owns PDC/OL-CPR)\n", wifi_mode);
++		}
+ 		/*
+ 		 * Bring up GCC clocks and GENI UART BEFORE pulsing BT_EN so Host TX (WCN RX) is held cleanly
+ 		 * idle HIGH (not pulled LOW = UART break/strap!) and Host RFR is ready LOW throughout WCN786x
+@@ -429,7 +446,10 @@ power_on(bool *uart_preinit)
+ 	sleep_ms(5);
+ 	enable_changed = true;
+ 	pins_changed = true;
+-	gpio_configure(W->sw_ctrl, 0, PULL_NONE, 2, false);
++	/* Preserve gpio18 func 1 (wcn_sw_ctrl) if PCIe Wi-Fi already configured it. */
++	if (((rd(GPIO_CFG(W->sw_ctrl)) >> 2) & 0xfu) != 1u) {
++		gpio_configure(W->sw_ctrl, 0, PULL_NONE, 2, false);
++	}
+ 	unsigned low_ms = W->enable_spmi_bus != 0 ? 50 : 10;
+ 
+ 	if (W->enable_spmi_bus != 0) {
+@@ -1080,8 +1100,19 @@ receive_event(uint8_t *event, uint64_t deadline, bool said)
+ 	unsigned length = 3;
+ 
+ 	for (unsigned i = 0; i < length; i++) {
+-		if (!receive_byte(&event[i], deadline)) {
+-			return 0;
++		for (;;) {
++			if (!receive_byte(&event[i], deadline)) {
++				return 0;
++			}
++			if (i == 0 && W->enable_spmi_bus != 0 &&
++			    (event[0] == 0xfdu || event[0] == 0xfeu || event[0] == 0xfcu)) {
++				if (event[0] == 0xfdu) {
++					uint8_t ack = 0xfcu;
++					(void)transmit(&ack, 1);
++				}
++				continue;
++			}
++			break;
+ 		}
+ 		if (i == 0 && event[0] != 4) {
+ 			hakios_say("bt-uart: unexpected H4 packet type %#x\n", event[0]);
+@@ -1218,12 +1249,18 @@ download(const char *name)
+ 		if (size <= sizeof(nvm_buf)) {
+ 			unsigned sanitized;
+ 
++			uint8_t bt_mac[6];
++
+ 			memcpy(nvm_buf, data, (size_t)size);
+ 			sanitized = bt_qca_sanitize_nvm_baud(nvm_buf, (uint32_t)size, active_qca_baud);
++			if (board_bt_loader_address(bt_mac) &&
++			    bt_qca_patch_nvm_bdaddr(nvm_buf, (uint32_t)size, bt_mac) > 0) {
++				hakios_say("bt-uart: /%s/%s: patched Tag 2 BD_ADDR from /chosen\n", directory, name);
++			}
+ 			send_data = nvm_buf;
+ 			if (sanitized > 0) {
+ 				hakios_say("bt-uart: /%s/%s: sanitized %u NVM tag(s) for %s baud (IBS/deep-sleep off)\n",
+-				    directory, name, sanitized, active_qca_baud == 0x0e ? "3000000" : "115200");
++				    directory, name, sanitized, active_qca_baud == 0x11 ? "3200000" : active_qca_baud == 0x0e ? "3000000" : "115200");
+ 			}
+ 		} else {
+ 			hakios_say("bt-uart: /%s/%s (%llu bytes) exceeds NVM scratch buffer; sending raw\n",
+@@ -1332,26 +1369,708 @@ bt_try_high_baud(void)
+ 	(void)bt_retoggle_ganges(false);
+ }
+ 
++/* ---- WCN7861 (Ganges 0x40210200) Peripheral Controller Protocol (0x31 cmd / 0x34 evt) ----------- */
++
++#define QCA_PERI_CMD_PKT        0x31u
++#define QCA_PERI_EVT_PKT        0x34u
++#define QCA_PERI_EDL_OP         0xfff0u
++#define QCA_PERI_GEN_OP         0xfff1u
++#define QCA_PERI_SEGMENT_SIZE   243u
++#define QCA_PERI_PATCHED        0x17u
++#define QCA_IBS_WAKE_IND        0xfdu
++#define QCA_IBS_WAKE_ACK        0xfcu
++#define QCA_IBS_SLEEP_IND       0xfeu
++
++static bool
++bt_peri_wake(void)
++{
++	uint8_t wake = QCA_IBS_WAKE_IND, b = 0;
++	uint64_t dl;
++
++	if (!transmit(&wake, 1)) {
++		return false;
++	}
++	dl = now_us() + 80000;
++	while (now_us() < dl) {
++		if (!receive_byte(&b, dl)) {
++			break;
++		}
++		if (b == QCA_IBS_WAKE_ACK) {
++			return true;
++		}
++		if (b == QCA_IBS_WAKE_IND) {
++			uint8_t ack = QCA_IBS_WAKE_ACK;
++			(void)transmit(&ack, 1);
++		}
++	}
++	return false;
++}
++
++/* Read one 0x34 peripheral event packet into pkt[0..room-1]; returns total length (4 + plen) or 0 on timeout. */
++static unsigned
++bt_peri_recv_evt(uint8_t *pkt, unsigned room, uint64_t deadline)
++{
++	uint8_t b = 0;
++
++	while (now_us() < deadline) {
++		if (!receive_byte(&b, deadline)) {
++			return 0;
++		}
++		if (b == QCA_IBS_WAKE_IND) {
++			uint8_t ack = QCA_IBS_WAKE_ACK;
++			(void)transmit(&ack, 1);
++			continue;
++		}
++		if (b != QCA_PERI_EVT_PKT) {
++			continue;
++		}
++		pkt[0] = b;
++		if (!receive_byte(&pkt[1], deadline) || !receive_byte(&pkt[2], deadline) ||
++		    !receive_byte(&pkt[3], deadline)) {
++			return 0;
++		}
++		unsigned plen = pkt[3];
++		if (4u + plen > room) {
++			return 0;
++		}
++		for (unsigned i = 0; i < plen; i++) {
++			if (!receive_byte(&pkt[4u + i], deadline)) {
++				return 0;
++			}
++		}
++		return 4u + plen;
++	}
++	return 0;
++}
++
++static bool
++bt_peri_is_notify(const uint8_t *pkt, unsigned len, uint8_t etype, uint8_t b6, uint8_t b7)
++{
++	return len >= 8u && pkt[0] == QCA_PERI_EVT_PKT && pkt[1] == 0u && pkt[2] == 0xffu &&
++	       pkt[4] == 0xf0u && pkt[5] == etype && pkt[6] == b6 && pkt[7] == b7;
++}
++
++static int
++bt_peri_request(const uint8_t *cmd, unsigned len, unsigned new_baud, bool wait_cc,
++    uint8_t notify_etype, uint8_t notify_b6, uint8_t notify_b7, bool *notify_seen,
++    uint8_t *last_pkt, unsigned *last_len)
++{
++	uint16_t want_op = (uint16_t)((uint16_t)cmd[2] | ((uint16_t)cmd[3] << 8));
++	uint8_t want_sub = len > 5u ? cmd[5] : 0u;
++	uint8_t want_ssid = len > 6u ? cmd[6] : 0u;
++	uint8_t pkt[264];
++
++	if (notify_seen != NULL) {
++		*notify_seen = false;
++	}
++	if (last_len != NULL) {
++		*last_len = 0;
++	}
++	if (new_baud != 0u) {
++		wr(SE(0x2ac), (1u << 31) | (1u << 1)); /* RFR not ready while switching baud */
++	}
++	if (!transmit(cmd, len)) {
++		if (new_baud != 0u) {
++			wr(SE(0x2ac), 0u);
++		}
++		return -1;
++	}
++	if (new_baud != 0u) {
++		sleep_ms(15);
++		uart_stop_rx();
++		bool ok = (new_baud == 3200000u)
++		    ? (rcg_program(6, 64, 375, 51200000) && uart_init_baud(3200000, 16, true))
++		    : (rcg_program(6, 384, 15625, 7372800) && uart_init_baud(115200, 16, true));
++		wr(SE(0x2ac), 0u);
++		if (!ok) {
++			return -1;
++		}
++		sleep_ms(10);
++	}
++	if (!wait_cc) {
++		return 0;
++	}
++	uint64_t dl = now_us() + 3000000ull;
++	for (unsigned tries = 0; tries < 64u && now_us() < dl; tries++) {
++		unsigned plen = bt_peri_recv_evt(pkt, sizeof(pkt), dl);
++		if (plen == 0u) {
++			break;
++		}
++		if (notify_etype != 0u && bt_peri_is_notify(pkt, plen, notify_etype, notify_b6, notify_b7)) {
++			if (notify_seen != NULL) {
++				*notify_seen = true;
++			}
++			continue;
++		}
++		if (plen < 8u || pkt[1] != 0u || pkt[2] != 0xffu || pkt[4] != 0xf0u) {
++			continue;
++		}
++		/* Activate (0xfff1 sub 0) returns Command Status (pkt[5] == 0). */
++		if (want_op == QCA_PERI_GEN_OP && want_sub == 0u && plen >= 10u && pkt[5] == 0u &&
++		    ((uint16_t)pkt[8] | ((uint16_t)pkt[9] << 8)) == QCA_PERI_GEN_OP) {
++			if (last_pkt != NULL && last_len != NULL) {
++				memcpy(last_pkt, pkt, plen);
++				*last_len = plen;
++			}
++			return (int)pkt[6];
++		}
++		if (plen >= 11u && pkt[5] == 1u &&
++		    ((uint16_t)pkt[7] | ((uint16_t)pkt[8] << 8)) == want_op && pkt[10] == want_sub) {
++			if (want_op == QCA_PERI_EDL_OP && (plen < 12u || pkt[11] != want_ssid)) {
++				continue;
++			}
++			if (last_pkt != NULL && last_len != NULL) {
++				memcpy(last_pkt, pkt, plen);
++				*last_len = plen;
++			}
++			return (int)pkt[9];
++		}
++	}
++	return -2;
++}
++
++static bool
++bt_peri_wait_notify(uint8_t etype, uint8_t b6, uint8_t b7, unsigned timeout_ms)
++{
++	uint8_t pkt[264];
++	uint64_t dl = now_us() + (uint64_t)timeout_ms * 1000ull;
++
++	for (unsigned tries = 0; tries < 64u && now_us() < dl; tries++) {
++		unsigned plen = bt_peri_recv_evt(pkt, sizeof(pkt), dl);
++		if (plen == 0u) {
++			break;
++		}
++		if (bt_peri_is_notify(pkt, plen, etype, b6, b7)) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static bool
++bt_peri_download(const char *dir, const char *name, bool is_nvm, bool is_tme)
++{
++	uint64_t size = 0;
++	const uint8_t *raw = hakios_image_file(dir, name, &size, NULL);
++	const uint8_t *send = raw;
++	static uint8_t peri_buf[4096];
++	uint8_t cmd[QCA_PERI_SEGMENT_SIZE + 8];
++	uint8_t ssid = is_tme ? 3u : 0u;
++
++	if (raw == NULL || size < 24u || size > 262144u) {
++		hakios_say("bt-uart: peri fw /%s/%s not found or bad size (%llu)\n",
++		    dir, name, (unsigned long long)size);
++		return false;
++	}
++	if (is_nvm) {
++		if (size > sizeof(peri_buf)) {
++			return false;
++		}
++		memcpy(peri_buf, raw, (size_t)size);
++		/* Match Linux 0162 WCN7861 peripheral NVM setup: set Tag 17 baud code & keep Tag 27 IBS on. */
++		unsigned chg = 0;
++		for (uint32_t pos = 4u; pos + 12u <= (uint32_t)size; ) {
++			uint16_t tid = bt_qca_le16(peri_buf + pos);
++			uint16_t tlen = bt_qca_le16(peri_buf + pos + 2u);
++			if ((uint32_t)tlen > (uint32_t)size - pos - 12u) {
++				break;
++			}
++			if (tid == BT_QCA_TAG_HCI && tlen >= 2u) {
++				peri_buf[pos + 13u] = active_qca_baud;
++				chg++;
++			} else if (tid == BT_QCA_TAG_DEEP_SLEEP && tlen >= 2u) {
++				peri_buf[pos + 13u] |= 0x01u;
++				chg++;
++			}
++			pos += 12u + (uint32_t)tlen;
++		}
++		hakios_say("bt-uart: peri /%s/%s: %llu B (patched %u tag(s) for baud %#x)\n",
++		    dir, name, (unsigned long long)size, chg, active_qca_baud);
++		send = peri_buf;
++	} else {
++		hakios_say("bt-uart: peri sending /%s/%s (%llu B, ssid=%u)\n",
++		    dir, name, (unsigned long long)size, ssid);
++	}
++	cmd[0] = QCA_PERI_CMD_PKT;
++	cmd[1] = 0u;
++	cmd[2] = 0xf0u;
++	cmd[3] = 0xffu;
++	cmd[5] = 0x06u;
++	cmd[6] = ssid;
++	for (uint64_t off = 0; off < size; ) {
++		unsigned n = (size - off) > QCA_PERI_SEGMENT_SIZE ? QCA_PERI_SEGMENT_SIZE : (unsigned)(size - off);
++		bool last = (off + n) >= size;
++
++		cmd[4] = (uint8_t)(n + 3u);
++		cmd[7] = (uint8_t)n;
++		memcpy(cmd + 8, send + off, n);
++		int st = bt_peri_request(cmd, 8u + n, 0u, is_nvm || last, 0u, 0u, 0u, NULL, NULL, NULL);
++		if (st != 0) {
++			hakios_say("bt-uart: peri /%s/%s failed at off=%llu (st=%d)\n",
++			    dir, name, (unsigned long long)off, st);
++			return false;
++		}
++		off += n;
++	}
++	hakios_say("bt-uart: peri /%s/%s taken\n", dir, name);
++	return true;
++}
++
++static bool
++bt_wcn7861_peripheral_setup(void)
++{
++	static const uint8_t c_ver[] = { 0x31, 0x00, 0xf0, 0xff, 0x02, 0x05, 0x00 };
++	static const uint8_t c_baud32[] = { 0x31, 0x00, 0xf1, 0xff, 0x02, 0x02, 0x11 }; /* 3.2 Mbps */
++	static const uint8_t c_arb[] = { 0x31, 0x00, 0xf0, 0xff, 0x03, 0x08, 0x00, 0x00 };
++	static const uint8_t c_reset[] = { 0x31, 0x00, 0xf1, 0xff, 0x01, 0x03 };
++	static const uint8_t c_tme_arb[] = { 0x31, 0x00, 0xf0, 0xff, 0x03, 0x08, 0x03, 0x00 };
++	static const uint8_t c_tme_ver[] = { 0x31, 0x00, 0xf0, 0xff, 0x02, 0x05, 0x03 };
++	static const uint8_t c_act[] = { 0x31, 0x00, 0xf1, 0xff, 0x03, 0x00, 0x01, 0x01 };
++	const char *dir = W->firmware != NULL ? W->firmware : "fw";
++	uint8_t pkt[264];
++	unsigned plen = 0;
++	bool notified = false;
++	int st;
++	uint32_t peri_en = 1;
++
++	(void)PE_parse_boot_argn("bt_peri", &peri_en, sizeof(peri_en));
++	if (peri_en == 0u || !rcg_changed) {
++		return false;
++	}
++	bool is_brh = (W->rampatch != NULL && strncmp(W->rampatch, "brh", 3) == 0);
++	const char *peri_fw = is_brh ? "brhperifw20.tlv" : "gngperifw20.tlv";
++	const char *peri_nv = is_brh ? "brhperinv20.bin" : "gngperinv20.bin";
++	{
++		uint64_t psz = 0;
++		if (hakios_image_file(dir, peri_fw, &psz, NULL) == NULL) {
++			return false;
++		}
++	}
++	bool woke = bt_peri_wake();
++	hakios_say("bt-uart: WCN7861 peri wake=%u\n", woke ? 1u : 0u);
++	st = bt_peri_request(c_ver, sizeof(c_ver), 0u, true, 0u, 0u, 0u, NULL, pkt, &plen);
++	if (st != 0 || plen < 24u) {
++		hakios_say("bt-uart: WCN7861 peri version failed (st=%d plen=%u); falling back\n", st, plen);
++		return false;
++	}
++	{
++		uint32_t prod = bt_qca_le32(pkt + 12);
++		uint16_t patch = bt_qca_le16(pkt + 16);
++		uint16_t rom = bt_qca_le16(pkt + 18);
++		uint32_t soc = bt_qca_le32(pkt + 20);
++		hakios_say("bt-uart: WCN7861 peri version: prod=%#x patch=%#x rom=%#x soc=%#x\n",
++		    prod, patch, rom, soc);
++	}
++	st = bt_peri_request(c_baud32, sizeof(c_baud32), 3200000u, true, 0u, 0u, 0u, NULL, pkt, &plen);
++	if (st != 1 && st != 0) {
++		hakios_say("bt-uart: WCN7861 peri baud 3.2M failed (st=%d plen=%u)\n", st, plen);
++		return false;
++	}
++	active_qca_baud = 0x11u;
++	hakios_say("bt-uart: WCN7861 peripheral UART switched to 3200000 baud (st=%d)\n", st);
++
++	st = bt_peri_request(c_arb, sizeof(c_arb), 0u, true, 0u, 0u, 0u, NULL, NULL, NULL);
++	if (st == (int)QCA_PERI_PATCHED) {
++		hakios_say("bt-uart: WCN7861 peripheral already patched (0x17)\n");
++	} else if (st == 0) {
++		if (!bt_peri_download(dir, peri_fw, false, false) ||
++		    !bt_peri_download(dir, peri_nv, true, false)) {
++			return false;
++		}
++		st = bt_peri_request(c_reset, sizeof(c_reset), 0u, true, 3u, 0u, 0u, &notified, NULL, NULL);
++		if (st != 0) {
++			hakios_say("bt-uart: WCN7861 peri reset failed (st=%d)\n", st);
++			return false;
++		}
++		if (!notified && !bt_peri_wait_notify(3u, 0u, 0u, 3000u)) {
++			hakios_say("bt-uart: WCN7861 peri patch notify timed out\n");
++			return false;
++		}
++		hakios_say("bt-uart: WCN7861 peripheral firmware active\n");
++	} else {
++		hakios_say("bt-uart: WCN7861 peri arbitrate failed (st=%d)\n", st);
++		return false;
++	}
++
++	(void)bt_peri_wake();
++	st = bt_peri_request(c_tme_arb, sizeof(c_tme_arb), 0u, true, 0u, 0u, 0u, NULL, NULL, NULL);
++	if (st == 0 || st == (int)QCA_PERI_PATCHED) {
++		bool tme_patched = (st == (int)QCA_PERI_PATCHED);
++		int vst = bt_peri_request(c_tme_ver, sizeof(c_tme_ver), 0u, true, 0u, 0u, 0u, NULL, pkt, &plen);
++		hakios_say("bt-uart: WCN7861 TME-L arbitrate=%#x ver_st=%d (plen=%u)\n", st, vst, plen);
++		if (!tme_patched) {
++			uint64_t tsz = 0;
++			const char *tdir = hakios_image_file("fw/peach", "tmel_peach_20.elf", &tsz, NULL) != NULL ? "fw/peach" : dir;
++			if (!bt_peri_download(tdir, "tmel_peach_20.elf", false, true)) {
++				return false;
++			}
++			if (!bt_peri_wait_notify(3u, 0u, 3u, 3000u)) {
++				hakios_say("bt-uart: WCN7861 TME-L notify timed out\n");
++				return false;
++			}
++			hakios_say("bt-uart: WCN7861 TME-L firmware active\n");
++		}
++	} else {
++		hakios_say("bt-uart: WCN7861 TME-L arbitrate status=%d (continuing)\n", st);
++	}
++
++	notified = false;
++	st = bt_peri_request(c_act, sizeof(c_act), 0u, true, 2u, 1u, 1u, &notified, NULL, NULL);
++	if (st == (int)QCA_PERI_PATCHED) {
++		hakios_say("bt-uart: WCN7861 BT subsystem already active (0x17)\n");
++	} else if (st == 0) {
++		if (!notified && !bt_peri_wait_notify(2u, 1u, 1u, 3000u)) {
++			hakios_say("bt-uart: WCN7861 BT activate notify timed out\n");
++			return false;
++		}
++		hakios_say("bt-uart: WCN7861 BT subsystem activated\n");
++	} else {
++		hakios_say("bt-uart: WCN7861 BT activate failed (st=%d)\n", st);
++		return false;
++	}
++	return true;
++}
++
++static int controller_receive(uint8_t *h4, unsigned room, unsigned wait_ms);
++
++/* Verify Read_BD_ADDR (0x1009) matches /chosen mac-address-bluetooth0; fall back to QCA EDL 0xfc14 (MSB-first). */
+ static void
+-bt_query_ganges_bid_and_cfg(void)
++bt_sync_ganges_bdaddr(void)
++{
++	static const uint8_t c_read[] = { 1, 0x09, 0x10, 0 };
++	static uint8_t ev[2048];
++	uint8_t want_msb[6];
++	bool matched = false;
++
++	if (!board_bt_loader_address(want_msb)) {
++		return;
++	}
++	if (!transmit(c_read, sizeof(c_read))) {
++		return;
++	}
++	for (unsigned tries = 0; tries < 32u; tries++) {
++		int len = controller_receive(ev, sizeof(ev), 250u);
++		if (len <= 0) {
++			break;
++		}
++		if (ev[0] == BT_H4_EVENT && ev[1] == 0x0e && len >= 13 && ev[4] == 0x09u && ev[5] == 0x10u && ev[6] == 0u) {
++			matched = true;
++			for (unsigned i = 0; i < 6u; i++) {
++				if (ev[7u + i] != want_msb[5u - i]) {
++					matched = false;
++					break;
++				}
++			}
++			break;
++		}
++	}
++	if (matched) {
++		hakios_say("bt-uart: controller BD_ADDR matches /chosen (Tag 2 ok)\n");
++		return;
++	}
++	uint8_t c_set[10] = {
++		1, 0x14, 0xfc, 6,
++		want_msb[0], want_msb[1], want_msb[2], want_msb[3], want_msb[4], want_msb[5],
++	};
++	int set_st = -1;
++
++	if (transmit(c_set, sizeof(c_set))) {
++		for (unsigned tries = 0; tries < 32u; tries++) {
++			int len = controller_receive(ev, sizeof(ev), 250u);
++			if (len <= 0) {
++				break;
++			}
++			if (ev[0] == BT_H4_EVENT && ev[1] == 0x0e && len >= 7 && ev[4] == 0x14u && ev[5] == 0xfcu) {
++				set_st = ev[6];
++				break;
++			}
++		}
++	}
++	if (set_st == 0 && transmit(c_read, sizeof(c_read))) {
++		for (unsigned tries = 0; tries < 32u; tries++) {
++			int len = controller_receive(ev, sizeof(ev), 250u);
++			if (len <= 0) {
++				break;
++			}
++			if (ev[0] == BT_H4_EVENT && ev[1] == 0x0e && len >= 13 && ev[4] == 0x09u && ev[5] == 0x10u && ev[6] == 0u) {
++				matched = true;
++				for (unsigned i = 0; i < 6u; i++) {
++					if (ev[7u + i] != want_msb[5u - i]) {
++						matched = false;
++						break;
++					}
++				}
++				break;
++			}
++		}
++	}
++	hakios_say("bt-uart: EDL 0xfc14 BD_ADDR sync status=%d match=%u\n", set_st, matched ? 1u : 0u);
++}
++
++static void
++bt_read_ganges_build_info(void)
++{
++	static const uint8_t c_build[] = { 1, 0, 0xfc, 1, 0x20 };
++	uint64_t dl = now_us() + 250000ull;
++	uint8_t ev[258];
++
++	if (!transmit(c_build, sizeof(c_build))) {
++		return;
++	}
++	for (unsigned tries = 0; tries < 24u && now_us() < dl; tries++) {
++		int len = receive_event(ev, dl, false);
++		if (len <= 0) {
++			break;
++		}
++		if (ev[1] == 0x0e && len >= 10 && ev[4] == 0u && ev[5] == 0xfcu && ev[6] == 0u && ev[7] == 0x20u) {
++			char txt[80];
++			unsigned k = 0;
++			for (int i = 9; i < len && k < sizeof(txt) - 1u; i++) {
++				txt[k++] = (ev[i] >= 0x20 && ev[i] < 0x7f) ? (char)ev[i] : '.';
++			}
++			txt[k] = 0;
++			hakios_say("bt-uart: build string: \"%s\"\n", txt);
++			return;
++		}
++	}
++}
++
++static int controller_receive(uint8_t *h4, unsigned room, unsigned wait_ms);
++
++static void
++bt_probe_scan(void)
++{
++	static const uint8_t c_evmask[] = { 1, 0x01, 0x0c, 8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3f };
++	static const uint8_t c_lemask[] = { 1, 0x01, 0x20, 8, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
++	static const uint8_t c_scan_p[] = { 1, 0x0b, 0x20, 7, 0x00, 0x60, 0x00, 0x60, 0x00, 0x00, 0x00 };
++	static const uint8_t c_scan_1[] = { 1, 0x0c, 0x20, 2, 0x01, 0x00 };
++	static const uint8_t c_scan_0[] = { 1, 0x0c, 0x20, 2, 0x00, 0x00 };
++	static const uint8_t c_inq[]    = { 1, 0x01, 0x04, 5, 0x33, 0x8b, 0x9e, 0x03, 0x20 };
++	static const struct { const char *name; const uint8_t *cmd; unsigned len; } setup[] = {
++		{ "Set_Event_Mask", c_evmask, sizeof(c_evmask) },
++		{ "LE_Set_Event_Mask", c_lemask, sizeof(c_lemask) },
++		{ "LE_Set_Scan_Params", c_scan_p, sizeof(c_scan_p) },
++		{ "LE_Set_Scan_Enable(1)", c_scan_1, sizeof(c_scan_1) },
++	};
++	uint8_t ev[260];
++	uint64_t seen[128] = { 0 };
++	uint32_t adv = 0, distinct = 0, rssi_bin[8] = { 0 }, classic_inq = 0;
++
++	hakios_say("bt-uart: probe gpios: g16=%#x/%u g18=%#x/%u g19=%#x/%u\n",
++	    rd(GPIO_CFG(16)), gpio_get(16), rd(GPIO_CFG(18)), gpio_get(18), rd(GPIO_CFG(19)), gpio_get(19));
++	for (unsigned s = 0; s < sizeof(setup) / sizeof(setup[0]); s++) {
++		if (!transmit(setup[s].cmd, setup[s].len)) {
++			hakios_say("bt-uart: probe %s tx failed\n", setup[s].name);
++			return;
++		}
++		int r = receive_event(ev, now_us() + 500000ull, false);
++		hakios_say("bt-uart: probe %s -> len=%d st=%#x\n",
++		    setup[s].name, r, (r >= 7 && ev[1] == 0x0e) ? ev[6] : 0xffu);
++	}
++	uint64_t scan_end = now_us() + 5000000ull;
++	while (now_us() < scan_end) {
++		int r = controller_receive(ev, sizeof(ev), 100u);
++		if (r >= 15 && ev[0] == BT_H4_EVENT && ev[1] == 0x3e && ev[3] == 0x02) {
++			unsigned num = ev[4], off = 5;
++			for (unsigned k = 0; k < num && off + 10u <= (unsigned)r; k++) {
++				unsigned dlen = ev[off + 8];
++				if (off + 9u + dlen + 1u > (unsigned)r) {
++					break;
++				}
++				int8_t rssi = (int8_t)ev[off + 9u + dlen];
++				if (adv < 8u) {
++					hakios_say("bt-uart: probe adv[%u] evtype=%#x atype=%#x dlen=%u rssi=%d dBm\n",
++					    adv, ev[off], ev[off + 1], dlen, (int)rssi);
++				}
++				adv++;
++				unsigned bin = rssi == 127 ? 7 : rssi >= -40 ? 0 : rssi >= -50 ? 1 :
++				    rssi >= -60 ? 2 : rssi >= -70 ? 3 : rssi >= -80 ? 4 : rssi >= -90 ? 5 : 6;
++				rssi_bin[bin]++;
++				uint64_t h = 1469598103934665603ull ^ ev[off + 1];
++				for (unsigned j = 0; j < 6; j++) {
++					h = (h ^ ev[off + 2 + j]) * 1099511628211ull;
++				}
++				if (h == 0) h = 1;
++				for (unsigned j = 0; j < 128u; j++) {
++					if (seen[j] == h) break;
++					if (seen[j] == 0) { seen[j] = h; distinct++; break; }
++				}
++				off += 10u + dlen;
++			}
++		}
++	}
++	(void)transmit(c_scan_0, sizeof(c_scan_0));
++	(void)receive_event(ev, now_us() + 300000ull, false);
++	hakios_say("bt-uart: probe 5s LE scan: %u reports, %u distinct | RSSI >=-40:%u -50:%u -60:%u -70:%u -80:%u -90:%u <-90:%u n/a:%u\n",
++	    adv, distinct, rssi_bin[0], rssi_bin[1], rssi_bin[2], rssi_bin[3],
++	    rssi_bin[4], rssi_bin[5], rssi_bin[6], rssi_bin[7]);
++
++	/* 4-second Classic Inquiry probe */
++	if (transmit(c_inq, sizeof(c_inq))) {
++		uint64_t inq_end = now_us() + 4500000ull;
++		while (now_us() < inq_end) {
++			int r = controller_receive(ev, sizeof(ev), 100u);
++			if (r <= 0) continue;
++			if (ev[1] == 0x02 || ev[1] == 0x22 || ev[1] == 0x2f) {
++				classic_inq++;
++			} else if (ev[1] == 0x01) {
++				break;
++			}
++		}
++	}
++	hakios_say("bt-uart: probe classic inquiry results: %u\n", classic_inq);
++}
++
++static void
++bt_send_ganges_patch_cfg(void)
+ {
+-	static const uint8_t get_bid[] = { 1, 0, 0xfc, 1, 0x23 };
+ 	static const uint8_t patch_cfg[] = { 1, 0, 0xfc, 5, 0x28, 1, 0, 0, 0 };
+ 	uint8_t ev[258];
+ 
+-	bt_board_id = 0;
+-	if (transmit(get_bid, sizeof(get_bid))) {
++	if (transmit(patch_cfg, sizeof(patch_cfg))) {
+ 		int len = receive_event(ev, now_us() + 200000, true);
+ 
++		hakios_say("bt-uart: EDL_PATCH_CONFIG_CMD reply %d byte(s)\n", len);
++	}
++}
++
++/*
++ * Linux btqca.c (qca_uart_setup): EDL_GET_BID_REQ_CMD (0x23) MUST be sent AFTER the rampatch
++ * download and 10 ms settle (before rampatch, ROM bootloader returns board_id 0 -> wrong RF/FEM NVM).
++ * Accepts both Command Complete (0x0e) and Vendor Event (0xff) replies, skipping any intervening
++ * QCA diag ACL packets (0x02 dc 2e ...).
++ */
++static void
++bt_read_ganges_board_id(void)
++{
++	static const uint8_t get_bid[] = { 1, 0, 0xfc, 1, 0x23 };
++	uint64_t dl = now_us() + 400000;
++	uint8_t ev[258];
++
++	bt_board_id = 0;
++	if (!transmit(get_bid, sizeof(get_bid))) {
++		return;
++	}
++	for (unsigned tries = 0; tries < 32 && now_us() < dl; tries++) {
++		uint8_t b = 0;
++
++		if (!receive_byte(&b, dl)) {
++			break;
++		}
++		if (b == BT_H4_ACL || b == BT_H4_ISO) {
++			uint8_t hdr[4];
++			unsigned plen;
++
++			for (unsigned i = 0; i < 4; i++) {
++				if (!receive_byte(&hdr[i], dl)) {
++					return;
++				}
++			}
++			plen = (unsigned)hdr[2] | ((unsigned)hdr[3] << 8);
++			if (b == BT_H4_ISO) {
++				plen &= 0x3fffu;
++			}
++			for (unsigned i = 0; i < plen; i++) {
++				if (!receive_byte(&b, dl)) {
++					return;
++				}
++			}
++			continue;
++		}
++		if (b == QCA_IBS_WAKE_IND) {
++			uint8_t ack = QCA_IBS_WAKE_ACK;
++			(void)transmit(&ack, 1);
++			continue;
++		}
++		if (b != BT_H4_EVENT) {
++			continue;
++		}
++		ev[0] = b;
++		if (!receive_byte(&ev[1], dl) || !receive_byte(&ev[2], dl)) {
++			return;
++		}
++		unsigned len = 3u + ev[2];
++		for (unsigned i = 3; i < len; i++) {
++			if (!receive_byte(&ev[i], dl)) {
++				return;
++			}
++		}
++		hakios_say("bt-uart: board_id ev=0x%02x len=%u: %02x %02x %02x %02x %02x %02x %02x %02x\n",
++		    ev[1], len,
++		    len > 3 ? ev[3] : 0, len > 4 ? ev[4] : 0, len > 5 ? ev[5] : 0, len > 6 ? ev[6] : 0,
++		    len > 7 ? ev[7] : 0, len > 8 ? ev[8] : 0, len > 9 ? ev[9] : 0, len > 10 ? ev[10] : 0);
+ 		if (len >= 11 && ev[1] == 0x0e && ev[4] == 0 && ev[5] == 0xfc && ev[6] == 0 && ev[7] == 0x23) {
+ 			bt_board_id = (uint16_t)((uint16_t)ev[9] << 8 | ev[10]);
+ 			hakios_say("bt-uart: controller board_id %#x\n", bt_board_id);
++			return;
++		}
++		if (len >= 8 && ev[1] == 0xff && ev[3] == 0 && ev[4] == 0x23) {
++			bt_board_id = (uint16_t)((uint16_t)ev[6] << 8 | ev[7]);
++			hakios_say("bt-uart: controller board_id %#x (VSE)\n", bt_board_id);
++			return;
+ 		}
+ 	}
+-	if (transmit(patch_cfg, sizeof(patch_cfg))) {
+-		int len = receive_event(ev, now_us() + 200000, true);
++}
+ 
+-		hakios_say("bt-uart: EDL_PATCH_CONFIG_CMD reply %d byte(s)\n", len);
++/* Linux btqca.c qca_disable_soc_logging: silence WCN786x 02 dc 2e diag ACL flood before HCI_Reset. */
++static void
++bt_disable_qca_logging(void)
++{
++	static const uint8_t disable_log[] = { 1, 0x17, 0xfc, 2, 0x14, 0x00 };
++	uint64_t dl = now_us() + 200000;
++	uint8_t ev[258];
++
++	if (!transmit(disable_log, sizeof(disable_log))) {
++		return;
++	}
++	for (unsigned tries = 0; tries < 16 && now_us() < dl; tries++) {
++		uint8_t b = 0;
++
++		if (!receive_byte(&b, dl)) {
++			break;
++		}
++		if (b == BT_H4_ACL || b == BT_H4_ISO) {
++			uint8_t hdr[4];
++			unsigned plen;
++
++			for (unsigned i = 0; i < 4; i++) {
++				if (!receive_byte(&hdr[i], dl)) {
++					return;
++				}
++			}
++			plen = (unsigned)hdr[2] | ((unsigned)hdr[3] << 8);
++			if (b == BT_H4_ISO) {
++				plen &= 0x3fffu;
++			}
++			for (unsigned i = 0; i < plen; i++) {
++				if (!receive_byte(&b, dl)) {
++					return;
++				}
++			}
++			continue;
++		}
++		if (b == QCA_IBS_WAKE_IND) {
++			uint8_t ack = QCA_IBS_WAKE_ACK;
++			(void)transmit(&ack, 1);
++			continue;
++		}
++		if (b != BT_H4_EVENT) {
++			continue;
++		}
++		ev[0] = b;
++		if (!receive_byte(&ev[1], dl) || !receive_byte(&ev[2], dl)) {
++			return;
++		}
++		unsigned len = 3u + ev[2];
++		for (unsigned i = 3; i < len; i++) {
++			if (!receive_byte(&ev[i], dl)) {
++				return;
++			}
++		}
++		if (ev[1] == 0x0e && len >= 7 && ev[4] == 0x17 && ev[5] == 0xfc) {
++			hakios_say("bt-uart: QCA_DISABLE_LOGGING status=%#x\n", ev[6]);
++			return;
++		}
+ 	}
+ }
+ 
+@@ -1366,7 +2085,7 @@ firmware(void)
+ 	bool tried_mbn = false;
+ 
+ 	if (W->enable_spmi_bus != 0) {
+-		bt_query_ganges_bid_and_cfg();
++		bt_send_ganges_patch_cfg();
+ 		size_t plen = strlen(W->rampatch);
+ 
+ 		if (plen > 4 && plen < sizeof(alt_patch) && !strcmp(W->rampatch + plen - 4, ".tlv")) {
+@@ -1384,61 +2103,155 @@ firmware(void)
+ 		if (!tried_mbn || !bt_retoggle_ganges(false)) {
+ 			return false;
+ 		}
+-		bt_query_ganges_bid_and_cfg();
++		bt_send_ganges_patch_cfg();
+ 		if (!download(W->rampatch)) {
+ 			return false;
+ 		}
+ 	}
+ 	if (W->nvm != NULL) {
+ 		const char *nvm_name = W->nvm;
++		uint32_t bid_override = 0;
+ 
+-		if (W->enable_spmi_bus != 0 && bt_board_id != 0 && bt_board_id != 0xffff) {
++		sleep_ms(10);   /* Linux btqca.c: settle between rampatch and board_id/NVM */
++		if (W->enable_spmi_bus != 0) {
++			bt_read_ganges_board_id();
++			if (PE_parse_boot_argn("bt_nvm_bid", &bid_override, sizeof(bid_override)) &&
++			    bid_override != 0 && bid_override != 0xffffu) {
++				bt_board_id = (uint16_t)bid_override;
++				hakios_say("bt-uart: bt_nvm_bid override %#x\n", bt_board_id);
++			}
++		}
++		if (W->enable_spmi_bus != 0 && bid_override != 0xffffu) {
+ 			size_t nlen = strlen(W->nvm);
++			uint16_t def_bid = (W->nvm != NULL && strncmp(W->nvm, "brh", 3) == 0) ? 0x36u : 0x43u;
++			uint16_t pick_bid = (bt_board_id != 0 && bt_board_id != 0xffffu) ? bt_board_id : def_bid;
+ 
+ 			if (nlen > 4 && nlen + 4 < sizeof(alt_nvm) && !strcmp(W->nvm + nlen - 4, ".bin")) {
+-				snprintf(alt_nvm, sizeof(alt_nvm), "%.*s.b%02x", (int)(nlen - 4), W->nvm, bt_board_id);
++				snprintf(alt_nvm, sizeof(alt_nvm), "%.*s.b%02x", (int)(nlen - 4), W->nvm, pick_bid);
+ 				uint64_t bsz = 0;
+ 
+ 				if (hakios_image_file(directory, alt_nvm, &bsz, NULL) != NULL) {
+ 					nvm_name = alt_nvm;
++				} else if (pick_bid != def_bid) {
++					snprintf(alt_nvm, sizeof(alt_nvm), "%.*s.b%02x", (int)(nlen - 4), W->nvm, def_bid);
++					if (hakios_image_file(directory, alt_nvm, &bsz, NULL) != NULL) {
++						nvm_name = alt_nvm;
++					}
+ 				}
+ 			}
+ 		}
+-		sleep_ms(10);   /* Linux btqca.c: settle between rampatch and NVM download */
+ 		if (!download(nvm_name)) {
+ 			return false;
+ 		}
+ 	}
++	if (W->enable_spmi_bus != 0) {
++		bt_disable_qca_logging();
++	}
+ 	if (W->enable_spmi_bus != 0) {
+ 		uint8_t b = 0;
+-		uint64_t dl;
+-		unsigned skipped = 0;
++		uint64_t dl, total_dl;
++		unsigned drained = 0, acl_skipped = 0, stray_skipped = 0;
+ 
+-		/* Let Ganges apply patch+NVM and drain any unsolicited vendor/diag bytes before HCI_Reset. */
++		/*
++		 * Let Ganges (WCN786x) apply patch+NVM and emit its initial diagnostic ACL packets
++		 * (handle 0x0edc, 02 dc 2e <len_lo> <len_hi> ..., often 500+ bytes total).
++		 * Drain until the UART has been quiet for 30 ms (capped at 500 ms / 8192 bytes)
++		 * so we do not stop mid-packet before sending HCI_Reset.
++		 */
+ 		sleep_ms(50);
+-		dl = now_us() + 20000;
+-		while (skipped < 64 && receive_byte(&b, dl)) {
+-			if (skipped < 16) {
+-				hakios_say("bt-uart: post-nvm drain[%u]=%#x\n", skipped, b);
++		total_dl = now_us() + 500000;
++		while (drained < 8192 && now_us() < total_dl) {
++			uint64_t quiet_dl = now_us() + 30000;
++			if (quiet_dl > total_dl) {
++				quiet_dl = total_dl;
+ 			}
+-			skipped++;
++			if (!receive_byte(&b, quiet_dl)) {
++				break;
++			}
++			if (b == QCA_IBS_WAKE_IND) {
++				uint8_t ack = QCA_IBS_WAKE_ACK;
++				(void)transmit(&ack, 1);
++			}
++			if (drained < 16) {
++				hakios_say("bt-uart: post-nvm drain[%u]=%#x\n", drained, b);
++			}
++			drained++;
+ 		}
+-		hakios_say("bt-uart: sending HCI_Reset after the firmware (drained %u)\n", skipped);
++		hakios_say("bt-uart: sending HCI_Reset after the firmware (drained %u)\n", drained);
+ 		if (!transmit(reset, sizeof(reset))) {
+ 			return false;
+ 		}
+-		/* Resync to H4 Event (0x04) in case Ganges emits leading diag/0x00/0x02/0xdc bytes during reset. */
+-		dl = now_us() + 1500000;
+-		for (unsigned tries = 0; tries < 64; tries++) {
++		/*
++		 * Frame incoming H4 packets properly while waiting for HCI_Reset Command Complete
++		 * (04 0e 04 01 03 0c 00): WCN786x continues emitting unsolicited QCA diag ACL packets
++		 * (0x02 dc 2e <len>) whose payloads can contain 0x04 bytes, so naive byte scanning
++		 * mis-syncs inside the diag payload.
++		 */
++		dl = now_us() + 2000000;
++		for (unsigned pkts = 0; pkts < 128 && now_us() < dl; ) {
+ 			uint8_t ev[258];
+ 
+ 			if (!receive_byte(&ev[0], dl)) {
+-				hakios_say("bt-uart: post-fw HCI_Reset timed out\n");
++				hakios_say("bt-uart: post-fw HCI_Reset timed out (acl_skipped=%u stray=%u)\n",
++				    acl_skipped, stray_skipped);
+ 				return false;
+ 			}
+-			if (ev[0] != 4) {
+-				if (tries < 16) {
+-					hakios_say("bt-uart: post-fw skip byte %#x\n", ev[0]);
++			if (ev[0] == BT_H4_ACL || ev[0] == BT_H4_ISO) {
++				uint8_t hdr[4];
++				for (unsigned i = 0; i < 4; i++) {
++					if (!receive_byte(&hdr[i], dl)) {
++						hakios_say("bt-uart: post-fw truncated ACL/ISO header\n");
++						return false;
++					}
++				}
++				uint16_t handle = (uint16_t)hdr[0] | ((uint16_t)(hdr[1] & 0x0fu) << 8);
++				unsigned plen = (unsigned)hdr[2] | ((unsigned)hdr[3] << 8);
++				if (ev[0] == BT_H4_ISO) {
++					plen &= 0x3fffu;
++				}
++				for (unsigned i = 0; i < plen; i++) {
++					if (!receive_byte(&b, dl)) {
++						hakios_say("bt-uart: post-fw truncated ACL/ISO payload (%u/%u)\n", i, plen);
++						return false;
++					}
++				}
++				if (acl_skipped < 8) {
++					hakios_say("bt-uart: post-fw skipped H4 type %u handle %#x len %u\n", ev[0], handle, plen);
++				}
++				acl_skipped++;
++				pkts++;
++				continue;
++			}
++			if (ev[0] == BT_H4_SCO) {
++				uint8_t hdr[3];
++				for (unsigned i = 0; i < 3; i++) {
++					if (!receive_byte(&hdr[i], dl)) {
++						return false;
++					}
++				}
++				for (unsigned i = 0; i < hdr[2]; i++) {
++					if (!receive_byte(&b, dl)) {
++						return false;
++					}
++				}
++				pkts++;
++				continue;
++			}
++			if (ev[0] == QCA_IBS_WAKE_IND || ev[0] == QCA_IBS_SLEEP_IND || ev[0] == QCA_IBS_WAKE_ACK) {
++				if (ev[0] == QCA_IBS_WAKE_IND) {
++					uint8_t ack = QCA_IBS_WAKE_ACK;
++					(void)transmit(&ack, 1);
++				}
++				continue;
++			}
++			if (ev[0] != BT_H4_EVENT) {
++				if (stray_skipped < 16) {
++					hakios_say("bt-uart: post-fw skip stray byte %#x\n", ev[0]);
++				}
++				stray_skipped++;
++				if (stray_skipped >= 512) {
++					hakios_say("bt-uart: post-fw too many stray bytes\n");
++					return false;
+ 				}
+ 				continue;
+ 			}
+@@ -1454,8 +2267,14 @@ firmware(void)
+ 			}
+ 			hakios_say("bt-uart: post-fw H4 event 0x%02x len %u (b3=%#x b4=%#x b5=%#x b6=%#x)\n",
+ 			    ev[1], len, len > 3 ? ev[3] : 0, len > 4 ? ev[4] : 0, len > 5 ? ev[5] : 0, len > 6 ? ev[6] : 0);
++			pkts++;
+ 			if (ev[1] == 0x0e && len >= 7 && ev[4] == 0x03 && ev[5] == 0x0c) {
+-				return ev[6] == 0;
++				if (ev[6] == 0) {
++					bt_read_ganges_build_info();
++					bt_sync_ganges_bdaddr();
++					return true;
++				}
++				return false;
+ 			}
+ 		}
+ 		return false;
+@@ -1496,8 +2315,10 @@ bt_cleanup(void)
+ 		}
+ 		rcg_changed = false;
+ 	}
++	uint32_t wifi_active = 0;
++	(void)PE_parse_boot_argn("pcie_wifi", &wifi_active, sizeof(wifi_active));
+ 	if (pins_changed) {
+-		for (unsigned i = 0; i < 5; i++) {
++		for (unsigned i = 0; i < (wifi_active != 0u ? 4u : 5u); i++) {
+ 			wr(GPIO_CFG(i == 4 ? W->sw_ctrl : W->uart_pins[i]), saved_pins[i]);
+ 		}
+ 		pins_changed = false;
+@@ -1507,18 +2328,23 @@ bt_cleanup(void)
+ 		wr(VOTE, rd(VOTE) & ~added_votes);
+ 		added_votes = 0;
+ 	}
+-	if (rf_added) {
+-		uint32_t address = rf_clock + 4, zero = 0;
+-
+-		hakios_say("bt-uart: RF clock vote off\n");
+-		(void)rpmh_write(&address, &zero, 1);
++	if (wifi_active != 0u) {
+ 		rf_added = false;
+-	}
+-	while (rails_added) {
+-		uint32_t address = rail[--rails_added] + 4, zero = 0;
++		rails_added = 0;
++	} else {
++		if (rf_added) {
++			uint32_t address = rf_clock + 4, zero = 0;
++
++			hakios_say("bt-uart: RF clock vote off\n");
++			(void)rpmh_write(&address, &zero, 1);
++			rf_added = false;
++		}
++		while (rails_added) {
++			uint32_t address = rail[--rails_added] + 4, zero = 0;
+ 
+-		hakios_say("bt-uart: supply %s enable vote off\n", W->supplies[rails_added]);
+-		(void)rpmh_write(&address, &zero, 1);
++			hakios_say("bt-uart: supply %s enable vote off\n", W->supplies[rails_added]);
++			(void)rpmh_write(&address, &zero, 1);
++		}
+ 	}
+ }
+ 
+@@ -1573,9 +2399,23 @@ controller_receive(uint8_t *h4, unsigned room, unsigned wait_ms)
+ 	uint64_t deadline = now_us() + wait_ms * 1000ull;
+ 	unsigned have = 0, length = 0, header;
+ 
+-	if (room < 5 || !receive_byte(&h4[0], deadline)) {
++	if (room < 5) {
+ 		return 0;
+ 	}
++	for (;;) {
++		if (!receive_byte(&h4[0], deadline)) {
++			return 0;
++		}
++		if (W->enable_spmi_bus != 0 &&
++		    (h4[0] == QCA_IBS_WAKE_IND || h4[0] == QCA_IBS_SLEEP_IND || h4[0] == QCA_IBS_WAKE_ACK)) {
++			if (h4[0] == QCA_IBS_WAKE_IND) {
++				uint8_t ack = QCA_IBS_WAKE_ACK;
++				(void)transmit(&ack, 1);
++			}
++			continue;
++		}
++		break;
++	}
+ 	have = 1;
+ 	/* (what a controller sends: ACL 2, SCO 3, an event 4, ISO 5; its header has the length) */
+ 	header = h4[0] == BT_H4_EVENT ? 3 : h4[0] == BT_H4_SCO ? 4 : h4[0] == BT_H4_ACL || h4[0] == BT_H4_ISO ? 5 : 0;
+@@ -1614,7 +2454,7 @@ static void
+ bt_thread(__unused void *arg, __unused wait_result_t result)
+ {
+ 	const struct hakios_board *b = hakios_board();
+-	int mode = 0, fw = 1, return_after = 0;
++	int mode = 0, fw = 1, return_after = 0, probe_scan = 0;
+ 	static const uint8_t reset[] = { 1, 3, 0x0c, 0 };
+ 	static const uint8_t getver[] = { 1, 0, 0xfc, 1, 0x19 };
+ 
+@@ -1622,7 +2462,16 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
+ 	/* bt_fw=0: at bt=2, the controller handed over as its ROM runs, without the firmware bluetooth { } names */
+ 	PE_parse_boot_argn("bt_fw", &fw, sizeof(fw));
+ 	/* bt_return=1: after a one-shot run (bt=-1 or bt=1), return cleanly to the loader via loader_return(). */
++	uint32_t bt_delay_s = 0;
+ 	PE_parse_boot_argn("bt_return", &return_after, sizeof(return_after));
++	PE_parse_boot_argn("bt_probe", &probe_scan, sizeof(probe_scan));
++	if (PE_parse_boot_argn("bt_delay", &bt_delay_s, sizeof(bt_delay_s)) && bt_delay_s > 0u) {
++		if (bt_delay_s > 30u) {
++			bt_delay_s = 30u;
++		}
++		hakios_say("bt-uart: bt_delay=%u s (waiting for Wi-Fi bring-up)\n", bt_delay_s);
++		sleep_ms(bt_delay_s * 1000u);
++	}
+ 	se = ml_io_map(W->serial_engine, 0x4000);
+ 	wrapper = ml_io_map(W->wrapper, 0x1000);
+ 	gcc = ml_io_map(b->clocks.gcc, 0x1f5000);       /* SM8850 GCC reg size is 0x1f4200 (wrap3_s5 at 0xa8630/0xa8640) */
+@@ -1667,24 +2516,37 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
+ 			}
+ 		}
+ 		if (W->enable_spmi_bus != 0) {
+-			/*
+-			 * WCN786x ("Ganges") ROM expects EDL_PATCH_GETVER FIRST (sending HCI_Reset first wedges its
+-			 * EDL parser). UART + SE+0x240=0x431c + loopback were already set up before BT_EN rose.
+-			 */
+ 			active_qca_baud = 0;
+ 			uart_state("after setup");
+-			hakios_say("bt-uart: sending direct Qualcomm EDL_PATCH_GETVER\n");
+-			if (transmit(getver, sizeof(getver)) && wait_event(true)) {
+-				answered = true;
+-				got_version = true;
+-				uart_state("getver answered");
+-			} else if (bt_retoggle_ganges(rcg_changed)) {
+-				answered = true;
+-				got_version = true;
+-				uart_state("retoggle getver answered");
+-			} else {
+-				uart_loopback_rate("ganges-diag");
+-				uart_tx_pin_probe();
++			if (mode == 2 && bt_wcn7861_peripheral_setup()) {
++				hakios_say("bt-uart: sending Qualcomm EDL_PATCH_GETVER at 3200000 baud\n");
++				if (transmit(getver, sizeof(getver)) && wait_event(true)) {
++					answered = true;
++					got_version = true;
++					uart_state("getver answered (3.2M)");
++				}
++			}
++			if (!answered) {
++				/* Fallback: clean retoggle at 115200 baud if peripheral setup was skipped or failed. */
++				if (active_qca_baud != 0u) {
++					active_qca_baud = 0;
++					answered = bt_retoggle_ganges(false);
++					got_version = answered;
++				} else {
++					hakios_say("bt-uart: sending direct Qualcomm EDL_PATCH_GETVER\n");
++					if (transmit(getver, sizeof(getver)) && wait_event(true)) {
++						answered = true;
++						got_version = true;
++						uart_state("getver answered");
++					} else if (bt_retoggle_ganges(rcg_changed)) {
++						answered = true;
++						got_version = true;
++						uart_state("retoggle getver answered");
++					} else {
++						uart_loopback_rate("ganges-diag");
++						uart_tx_pin_probe();
++					}
++				}
+ 			}
+ 		}
+ 		for (unsigned w = 0; W->enable_spmi_bus == 0 && w < sizeof(ways) / sizeof(ways[0]) && !answered; w++) {
+@@ -1720,7 +2582,10 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
+ 		hakios_say("bt-uart: identification complete; no firmware downloaded%s\n", mode != 2 ? "" : W->rampatch == NULL ?
+ 		    " (bluetooth { } names none: the controller runs its ROM)" : " (bt_fw=0)");
+ 	}
+-	if (mode == 2) {
++	if (mode == 2 && probe_scan != 0) {
++		bt_probe_scan();
++		bt_cleanup();
++	} else if (mode == 2) {
+ 		int error = board_bt_start(&qualcomm_uart);
+ 
+ 		if (error != 0) {
+@@ -1735,7 +2600,7 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
+ 	bt_cleanup();
+  done:
+ 	hakios_say("bt-uart: done\n");
+-	if (return_after != 0 && mode != 2) {
++	if (return_after != 0 && (mode != 2 || probe_scan != 0)) {
+ 		hakios_say("bt-uart: bt_return=1: returning to loader\n");
+ 		loader_return();
+ 	}
+@@ -1765,6 +2630,12 @@ hakios_bt_uart_init(void)
+ 		hakios_say("bt-uart: incomplete bluetooth { }, clocks { }, pins { }, rpmh { } or spmi { }\n");
+ 		return;
+ 	}
++	int probe_sync = 0;
++	PE_parse_boot_argn("bt_probe", &probe_sync, sizeof(probe_sync));
++	if (probe_sync != 0) {
++		bt_thread(NULL, 0);
++		return;
++	}
+ 	if (kernel_thread_start(bt_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+diff --git a/drivers/iokit/BoardBluetooth.cpp b/drivers/iokit/BoardBluetooth.cpp
+index 3b0ea61..394b73c 100644
+--- a/drivers/iokit/BoardBluetooth.cpp
++++ b/drivers/iokit/BoardBluetooth.cpp
+@@ -22,6 +22,7 @@
+ /* (declared for C in include/board/bt.h, which the IOKit side's include paths do not reach) */
+ extern "C" int board_bt_publish(void);
+ extern "C" void board_bt_unpublish(void);
++extern "C" bool board_bt_loader_address(uint8_t address[6]);
+ 
+ class BoardBluetooth : public IOService
+ {
+@@ -48,6 +49,12 @@ loader_address(uint8_t address[6])
+ 	return found;
+ }
+ 
++bool
++board_bt_loader_address(uint8_t address[6])
++{
++	return loader_address(address);
++}
++
+ int
+ board_bt_publish(void)
+ {
+diff --git a/include/board/bt.h b/include/board/bt.h
+index 7b4d978..b06f0df 100644
+--- a/include/board/bt.h
++++ b/include/board/bt.h
+@@ -6,6 +6,7 @@
+ #ifndef _SYS_BOARD_BT_H
+ #define _SYS_BOARD_BT_H
+ 
++#include <stdbool.h>
+ #include <stdint.h>
+ 
+ struct board_bt_controller {
+@@ -22,5 +23,7 @@ int board_bt_start(const struct board_bt_controller *controller);
+ /* The service bluetoothd finds the controller by (iokit/Kernel/BoardBluetooth.cpp): 0, or an errno; and taken away again */
+ int board_bt_publish(void);
+ void board_bt_unpublish(void);
++/* The 6-byte Bluetooth address from /chosen mac-address-bluetooth0 (MSB-first display order): true when present. */
++bool board_bt_loader_address(uint8_t address[6]);
+ 
+ #endif /* _SYS_BOARD_BT_H */
+diff --git a/init/init.c b/init/init.c
+index 5e5bf7b..d5e11df 100644
+--- a/init/init.c
++++ b/init/init.c
+@@ -990,8 +990,21 @@ boot_arg_preferences(void)
+ 			    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+ 			    "<plist version=\"1.0\">\n<dict>\n"
+ 			    "\t<key>DisableLowPowerCoreScan</key>\n\t<true/>\n"
+-			    "\t<key>LowPowerCoreScan</key>\n\t<false/>\n"
+ 			    "\t<key>EnableScanCore</key>\n\t<false/>\n"
++			    "\t<key>LowPowerCoreScan</key>\n\t<dict>\n"
++			    "\t\t<key>DisableLowPowerCoreScan</key>\n\t\t<true/>\n"
++			    "\t\t<key>DisableLowPowerCoreScanWithLimitedRSSIReading</key>\n\t\t<true/>\n"
++			    "\t</dict>\n"
++			    "\t<key>VSCScanParams</key>\n\t<dict>\n"
++			    "\t\t<key>DisableVSCScanParams</key>\n\t\t<true/>\n"
++			    "\t</dict>\n"
++			    "\t<key>ScanCore</key>\n\t<dict>\n"
++			    "\t\t<key>EnableScanCore</key>\n\t\t<false/>\n"
++			    "\t</dict>\n"
++			    "\t<key>AE</key>\n\t<dict>\n"
++			    "\t\t<key>DisableExtAdvertising</key>\n\t\t<true/>\n"
++			    "\t\t<key>DisableExtScans</key>\n\t\t<true/>\n"
++			    "\t</dict>\n"
+ 			    "</dict>\n</plist>\n";
+ 
+ 			write_preferences(path, plist, "bluetoothd's low-power-core scan off");
+@@ -2156,6 +2169,15 @@ main(int argc, char **argv, char **envp)
+ 			flash_root(dev);
+ 		}
+ 	}
++	if (!flash_root_mode) {
++		struct stat hal_st;
++
++		if (stat(in_image("/hal"), &hal_st) == 0 &&
++		    stat("/System/Library/Audio/Plug-Ins/HAL", &hal_st) == 0) {
++			check(bind_dir(in_image("/hal"), "/System/Library/Audio/Plug-Ins/HAL"),
++			    "audio HAL plug-ins from image (speaker + Bluetooth A2DP)");
++		}
++	}
+ 
+ 	show_system();
+ 	mount_writable();
+diff --git a/workbench/bt_hci_test.c b/workbench/bt_hci_test.c
+index f1ead3c..f031719 100644
+--- a/workbench/bt_hci_test.c
++++ b/workbench/bt_hci_test.c
+@@ -124,8 +124,9 @@ vendor_commands(void)
+ {
+ 	static const struct { uint16_t op; uint8_t sub; unsigned data; int first; } cases[] = {
+ 		{ 0xfd1b, 0, 64, 0x51 }, { 0xfce2, 0x15, 16, 0 }, { 0xfce2, 0x36, 16, 0 }, { 0xfce2, 0x0d, 8, 0 }, { 0xfce2, 0x2d, 4, 0 },
+-		{ 0xfce2, 0x05, 1, 0 }, { 0xfce2, 0x0a, 1, 0 }, { 0xfce2, 0x01, 0, 0 }, { 0xfd48, 0, 1, 0 }, { 0xfce9, 0, 0, 0 },
+-		{ 0xfc01, 0, 0, 0 }, { 0xfc6f, 0, 0, 0 },
++		{ 0xfce2, 0x05, 1, 0 }, { 0xfce2, 0x0a, 1, 0 }, { 0xfce2, 0x2a, 0, 0 }, { 0xfce2, 0x01, 2, 0x01 },
++		{ 0xfd48, 0, 1, 0 }, { 0xfdda, 0, 4, 0 }, { 0xfe0a, 0, 6, 0 }, { 0xfe3b, 0, 216, 0 },
++		{ 0xfce9, 0, 0, 0 }, { 0xfc01, 0, 0, 0 }, { 0xfc6f, 0, 0, 0 },
+ 	};
+ 	uint8_t c[16];
+ 
+@@ -184,13 +185,93 @@ supported_commands(void)
+ 	    "the reporting said only when it is answered");
+ }
+ 
++static void
++wcn_shim_tests(void)
++{
++	struct bt_shim_state st;
++	uint8_t pkt[80], out[64];
++
++	bt_shim_reset(&st);
++
++	/* 1. 0x2001 LE_Set_Event_Mask: clear bit 40 without PAwR, OR bit 6 (DLE) & bit 11 (PHY) when bit 0 set */
++	uint8_t le_mask[12] = { 1, 0x01, 0x20, 8, 0x1f, 0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00 };
++	bt_sanitize_tx(&st, le_mask, sizeof(le_mask), BT_Q_DEFAULT);
++	CHECK(le_mask[4] == 0x5fu && le_mask[5] == 0x18u && le_mask[6] == 0x00u && (le_mask[9] & 0x01u) == 0u,
++	    "0x2001 patched: %02x %02x %02x %02x", le_mask[4], le_mask[5], le_mask[6], le_mask[9]);
++	CHECK(st.le_mask_patched == 1u, "le_mask_patched=%u", st.le_mask_patched);
++
++	/* Learn PAwR support via 0x2003 CC -> bit 40 preserved */
++	uint8_t le_feat_cc[15] = { 4, 0x0e, 12, 1, 0x03, 0x20, 0x00, 0x20, 0x09, 0, 0, 0, 0x18, 0, 0 };
++	CHECK(bt_observe_rx(&st, le_feat_cc, sizeof(le_feat_cc), BT_Q_DEFAULT, 100) == sizeof(le_feat_cc), "0x2003 observed");
++	uint8_t le_mask_pawr[12] = { 1, 0x01, 0x20, 8, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00 };
++	bt_sanitize_tx(&st, le_mask_pawr, sizeof(le_mask_pawr), BT_Q_DEFAULT);
++	CHECK((le_mask_pawr[9] & 0x01u) == 0x01u, "bit 40 kept when PAwR supported");
++
++	/* 2. LE handle tracking + LE ACL PB=0b10 -> 0b00; Classic ACL PB=0b10 untouched */
++	uint8_t le_conn[22] = { 4, 0x3e, 19, 0x0a, 0x00, 0x40, 0x00, 0x00 };
++	CHECK(bt_observe_rx(&st, le_conn, sizeof(le_conn), BT_Q_DEFAULT, 200) == sizeof(le_conn), "LE Enh Conn tracked");
++	uint8_t le_acl[12] = { 2, 0x40, 0x20, 7, 0, 3, 0, 0x04, 0x00, 0x02, 0x17, 0x00 };
++	bt_sanitize_tx(&st, le_acl, sizeof(le_acl), BT_Q_DEFAULT);
++	CHECK((le_acl[2] & 0x30u) == 0x00u && st.le_acl_pb_fixed == 1u, "LE ACL PB=10 -> 00");
++	uint8_t br_acl[12] = { 2, 0x0c, 0x20, 7, 0, 3, 0, 0x40, 0x00, 0x01, 0x02, 0x03 };
++	bt_sanitize_tx(&st, br_acl, sizeof(br_acl), BT_Q_DEFAULT);
++	CHECK((br_acl[2] & 0x30u) == 0x20u, "Classic ACL PB=10 kept");
++
++	/* 3. Passive BLE 5.0 0x3e/0x04 -> 600ms DLE + 1200ms PHY fallback */
++	uint8_t le_conn2[22] = { 4, 0x3e, 19, 0x01, 0x00, 0x41, 0x00, 0x00 };
++	CHECK(bt_observe_rx(&st, le_conn2, sizeof(le_conn2), BT_Q_DEFAULT, 1000) == sizeof(le_conn2), "LE Conn2 tracked");
++	uint8_t rfeat[15] = { 4, 0x3e, 12, 0x04, 0x00, 0x41, 0x00, 0x20, 0x01, 0, 0, 0, 0, 0, 0 };
++	CHECK(bt_observe_rx(&st, rfeat, sizeof(rfeat), BT_Q_DEFAULT, 1000) == sizeof(rfeat), "RemoteFeat tracked");
++	CHECK(bt_shim_le_ready_tick(&st, 1400, out, sizeof(out)) == 0u, "no early synth at 400ms");
++	CHECK(bt_shim_le_ready_tick(&st, 1700, out, sizeof(out)) == 14u && out[1] == 0x3eu && out[3] == 0x07u && out[4] == 0x41u,
++	    "0x3e/0x07 synthesized at 700ms");
++	CHECK(bt_shim_le_ready_tick(&st, 2300, out, sizeof(out)) == 9u && out[1] == 0x3eu && out[3] == 0x0cu && out[5] == 0x41u,
++	    "0x3e/0x0c synthesized at 1300ms");
++	CHECK(bt_shim_le_ready_tick(&st, 3000, out, sizeof(out)) == 0u, "no repeat synth");
++	uint8_t disc[7] = { 4, 0x05, 4, 0x00, 0x40, 0x00, 0x13 };
++	CHECK(bt_observe_rx(&st, disc, sizeof(disc), BT_Q_DEFAULT, 3100) == sizeof(disc), "disconn observed");
++	CHECK(bt_shim_find_le(&st, 0x40) < 0, "handle 0x40 removed");
++
++	/* 4. 0x043d / 0x043e Enhanced SCO path PCM (0x01) -> HCI (0x00) */
++	memset(pkt, 0, sizeof(pkt));
++	pkt[0] = 1; pkt[1] = 0x3d; pkt[2] = 0x04; pkt[3] = 59;
++	pkt[4 + 46] = 0x02; pkt[4 + 47] = 0x02; pkt[4 + 50] = 0x01; pkt[4 + 51] = 0x01; pkt[4 + 52] = 0x10; pkt[4 + 53] = 0x10;
++	bt_sanitize_tx(&st, pkt, 63, BT_Q_DEFAULT);
++	CHECK(pkt[4 + 50] == 0x00u && pkt[4 + 51] == 0x00u && pkt[4 + 52] == 0x00u && pkt[4 + 53] == 0x00u && st.sco_path_fixed == 1u,
++	    "0x043d SCO path forced to HCI");
++	memset(pkt, 0, sizeof(pkt));
++	pkt[0] = 1; pkt[1] = 0x3e; pkt[2] = 0x04; pkt[3] = 63;
++	pkt[4 + 54] = 0x01; pkt[4 + 55] = 0x01;
++	bt_sanitize_tx(&st, pkt, 67, BT_Q_DEFAULT);
++	CHECK(pkt[4 + 54] == 0x00u && pkt[4 + 55] == 0x00u && st.sco_path_fixed == 2u, "0x043e SCO path forced to HCI");
++
++	/* 5. stripRandomOwnAddr + 0x200c clamp */
++	uint8_t scanp[11] = { 1, 0x0b, 0x20, 7, 1, 0x10, 0, 0x10, 0, 0x01, 0 };
++	bt_sanitize_tx(&st, scanp, sizeof(scanp), BT_Q_DEFAULT);
++	CHECK(scanp[4 + 5] == 0x00u && st.own_addr_stripped == 1u, "random own_addr stripped before 0x2005");
++	uint8_t setrand[10] = { 1, 0x05, 0x20, 6, 1, 2, 3, 4, 5, 0xc6 };
++	bt_sanitize_tx(&st, setrand, sizeof(setrand), BT_Q_DEFAULT);
++	scanp[4 + 5] = 0x01;
++	bt_sanitize_tx(&st, scanp, sizeof(scanp), BT_Q_DEFAULT);
++	CHECK(scanp[4 + 5] == 0x01u, "random own_addr preserved after 0x2005");
++
++	/* 6. Soft CC/CS rewrite for optional setup cmds; real connect error untouched */
++	uint8_t cc_ref[7] = { 4, 0x0e, 4, 1, 0x31, 0x20, 0x11 };
++	CHECK(bt_observe_rx(&st, cc_ref, sizeof(cc_ref), BT_Q_DEFAULT, 3200) == 7u && cc_ref[6] == 0x00u, "0x2031 0x11 -> 0x00");
++	uint8_t cs_conn[7] = { 4, 0x0f, 4, 0x01, 1, 0x05, 0x04 };
++	CHECK(bt_observe_rx(&st, cs_conn, sizeof(cs_conn), BT_Q_DEFAULT, 3300) == 7u && cs_conn[1] == 0x0fu && cs_conn[3] == 0x01u,
++	    "0x0405 CS error NOT rewritten");
++	uint8_t c207d[4] = { 1, 0x7d, 0x20, 0 };
++	CHECK(bt_answer_here(c207d, sizeof(c207d), BT_Q_DEFAULT, out, sizeof(out)) == 7u && out[6] == 0u, "0x207d answered locally");
++}
++
+ int
+ main(int argc, char **argv)
+ {
+ 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+ 		{ "lengths", lengths }, { "from_host", from_host }, { "to_the_controller", to_the_controller }, { "erroneous_data_reporting", erroneous_data_reporting },
+ 		{ "legacy_le", legacy_le }, { "vendor_commands", vendor_commands }, { "vendor_events", vendor_events },
+-		{ "supported_commands", supported_commands },
++		{ "supported_commands", supported_commands }, { "wcn_shim_tests", wcn_shim_tests },
+ 	};
+ 
+ 	if (argc < 2) {
+diff --git a/workbench/bt_host_test.c b/workbench/bt_host_test.c
+index 28872ce..c0f0057 100644
+--- a/workbench/bt_host_test.c
++++ b/workbench/bt_host_test.c
+@@ -33,6 +33,8 @@ void mbuf_freem(mbuf_t m __unused) { }
+ void read_random(void *buffer, u_int size) { memset(buffer, 0x5a, size); }
+ 
+ /* the service bluetoothd finds the controller by (iokit/Kernel/BoardBluetooth.cpp): nothing here */
++void proc_name(int pid, char *buf, int size);
++void proc_name(int pid __unused, char *buf, int size) { if (size > 0) buf[0] = 0; }
+ int board_bt_publish(void) { return 0; }
+ void board_bt_unpublish(void) { }
+ 
+diff --git a/workbench/bt_qca_test.c b/workbench/bt_qca_test.c
+index 2b49dfb..aaefecf 100644
+--- a/workbench/bt_qca_test.c
++++ b/workbench/bt_qca_test.c
+@@ -128,7 +128,7 @@ sanitize(void)
+ 	CHECK(file[tag17_off + 12] == 0x15 && file[tag17_off + 13] == 0x00 && file[tag17_off + 14] == 0x22,
+ 	    "Tag 17: IBS cleared, baud forced to 115200, byte 2 preserved (%#x %#x %#x)",
+ 	    file[tag17_off + 12], file[tag17_off + 13], file[tag17_off + 14]);
+-	CHECK(file[tag27_off + 12] == 0x00 && file[tag27_off + 13] == 0x01, "Tag 27: deep sleep bit cleared");
++	CHECK(file[tag27_off + 12] == 0x00 && file[tag27_off + 13] == 0x00, "Tag 27: deep sleep & WCN7861 IBS bits cleared");
+ 	CHECK(bt_qca_sanitize_nvm(file, off) == 0, "idempotent: already clean returns 0");
+ 	CHECK(bt_qca_sanitize_nvm_baud(file, off, 0x0e) == 1 && file[tag17_off + 13] == 0x0e && file[tag17_off + 12] == 0x15,
+ 	    "explicit 3 Mbps baud_code preserved with IBS off (%#x %#x)", file[tag17_off + 12], file[tag17_off + 13]);
+@@ -231,11 +231,26 @@ answers(void)
+ 	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0x0e, 5, 1, 0x00, 0xfc, 0x00 }, 7) == 1, "one that says more than came: status");
+ }
+ 
++static void
++bdaddr_patch(void)
++{
++	uint8_t nv[4 + 18] = {
++		0x02, 18, 0, 0,
++		0x02, 0x00, 0x06, 0x00, 0, 0, 0, 0, 0, 0, 0, 0,
++		0xad, 0x5a, 0x01, 0x00, 0x55, 0x78,
++	};
++	const uint8_t want_msb[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
++	const uint8_t expect_lsb[6] = { 0x55, 0x44, 0x33, 0x22, 0x11, 0x02 };
++
++	CHECK(bt_qca_patch_nvm_bdaddr(nv, sizeof(nv), want_msb) == 1, "Tag 2 BD_ADDR patched");
++	CHECK(memcmp(nv + 16, expect_lsb, 6) == 0, "Tag 2 BD_ADDR written LSB-first");
++}
++
+ int
+ main(int argc, char **argv)
+ {
+ 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+-		{ "kinds", kinds }, { "sanitize", sanitize }, { "segments", segments }, { "answered", answered }, { "answers", answers },
++		{ "kinds", kinds }, { "sanitize", sanitize }, { "bdaddr_patch", bdaddr_patch }, { "segments", segments }, { "answered", answered }, { "answers", answers },
+ 	};
+ 
+ 	if (argc < 2) {
+diff --git a/workbench/bt_uart_test.c b/workbench/bt_uart_test.c
+index 356f807..e5f8234 100644
+--- a/workbench/bt_uart_test.c
++++ b/workbench/bt_uart_test.c
+@@ -19,7 +19,7 @@ static uint32_t engine[0x1000], clocks[0x1f5000 / 4], aoss_mem[0x400 / 4];
+ static unsigned touches, mappings, unexpected, pmic_reads, tx_commands, read_starts, rpmh_count;
+ static unsigned loopbacks, rx_cancels, rx_aborts, qmp_msgs_seen;
+ static bool s_cancel_stuck;
+-static char qmp_msgs[4][64];
++static char qmp_msgs[16][64];
+ static unsigned rpmh_locks, spmi_locks, lock_at_return, power_steps;
+ static bool in_return, silent, wrong_protocol, stuck_clock, stuck_tx, bad_reset, short_version, cc_version, garbled;
+ /* the engine's clocks off until the driver votes for them, and its registers read meanwhile (none is to be: such a read
+@@ -123,6 +123,15 @@ peer(void)
+ 	/* Ganges / WCN786x 21-byte CC GETVER: [7]=rtype(0x19), [8]=status(0), [9..20]=prod(0x21),patch(0x959e),rom(0x0200),soc(0x40200200) */
+ 	static const uint8_t ganges_complete[] = { 4, 0x0e, 18, 1, 0, 0xfc, 0, 0x19, 0x00, 0x21, 0x00, 0x00, 0x00, 0x9e, 0x95, 0x00, 0x02, 0x00, 0x02, 0x20, 0x40 };
+ 	bool loopback = (engine[0x22c / 4] & 1) != 0;
++	if (on_spmi_v8_bus1 && tx_size == 5 && tx[0] == 1 && tx[1] == 0x00 && tx[2] == 0xfc && tx[4] == 0x20) {
++		static const uint8_t bld_evt[] = { 4, 0x0e, 10, 1, 0, 0xfc, 0, 0x20, 4, 'M', 'O', 'C', 'K' };
++
++		memcpy(rx, bld_evt, sizeof(bld_evt));
++		rx_size = sizeof(bld_evt);
++		rx_pos = 0;
++		engine[0x610 / 4] = 1;
++		return;
++	}
+ 	if (on_spmi_v8_bus1 && tx_size == 5 && tx[0] == 1 && tx[1] == 0x00 && tx[2] == 0xfc && tx[4] == 0x23) {
+ 		static const uint8_t bid_evt[] = { 4, 0x0e, 8, 1, 0, 0xfc, 0, 0x23, 0, 0x00, 0x33 };
+ 
+@@ -479,7 +488,7 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
+ 				CHECK(rsc.data[0] == (i == 6 ? 1 : b->bluetooth.supply_mv[i]), "supply/RF value %u", i);
+ 				if (i != 6) {
+ 					CHECK(rsc.address[1] == base + 4 && rsc.data[1] == 1, "supply enable");
+-					CHECK(rsc.enabled == (b->bluetooth.supplies[i][0] == 'L' ? 7u : 3u), "LDO HPM only");
++					CHECK(rsc.enabled == ((b->bluetooth.supplies[i][0] == 'L' || b->bluetooth.enable_spmi_bus != 0) ? 7u : 3u), "LDO HPM only");
+ 					if (rsc.enabled == 7) {
+ 						CHECK(rsc.address[2] == base + 8 && rsc.data[2] == 7, "HPM mode");
+ 					}
+@@ -503,7 +512,7 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
+ 			} else if (aoss_mem[0x18 / 4] == 0x0000ffffu && aoss_mem[0x30 / 4] != 0x0000ffffu) {
+ 				aoss_mem[0x30 / 4] = 0x0000ffffu;
+ 			} else if (aoss_mem[0x40 / 4] == 64u) {
+-				if (qmp_msgs_seen < 4) {
++				if (qmp_msgs_seen < 16) {
+ 					memcpy(qmp_msgs[qmp_msgs_seen], &aoss_mem[0x44 / 4], 64);
+ 					qmp_msgs[qmp_msgs_seen][63] = '\0';
+ 				}
+@@ -542,6 +551,12 @@ hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_o
+ 
+ /* the side Darwin talks to (board/bt_host.c): what it was handed, and an error to give back when asked to */
+ static const struct board_bt_controller *handed;
++bool
++board_bt_loader_address(uint8_t address[6])
++{
++	(void)address;
++	return false;
++}
+ static int start_error;
+ 
+ int
+@@ -753,7 +768,7 @@ firmware_checks(const char *scenario)
+ 		CHECK(fw[1].came[8 + 18 + 12] == 0x15 && fw[1].came[8 + 18 + 13] == 0x00 && fw[1].came[8 + 18 + 14] == 0x22,
+ 		    "transmitted Tag 17 sanitized (%#x %#x %#x)",
+ 		    fw[1].came[8 + 18 + 12], fw[1].came[8 + 18 + 13], fw[1].came[8 + 18 + 14]);
+-		CHECK(fw[1].came[8 + 18 + 18 + 12] == 0x00 && fw[1].came[8 + 18 + 18 + 13] == 0x01,
++		CHECK(fw[1].came[8 + 18 + 18 + 12] == 0x00 && fw[1].came[8 + 18 + 18 + 13] == 0x00,
+ 		    "transmitted Tag 27 sanitized (%#x %#x)",
+ 		    fw[1].came[8 + 18 + 18 + 12], fw[1].came[8 + 18 + 18 + 13]);
+ 		CHECK(logged("sanitized 2 NVM tag(s) for 115200 baud"), "sanitization logged: %s", log_text);
+@@ -1094,11 +1109,10 @@ main(int argc, char **argv)
+ 					    logged("/fw-bt/msnv11.b33 taken") && handed != NULL,
+ 					    "ganges ELF .mbn + .b33 NVM firmware flow: %s", log_text);
+ 				}
+-				CHECK(qmp_msgs_seen == 4 && logged("AOP QMP wlan_pdc init: 4/4 messages taken"),
+-				    "sent 4 AOP QMP S2J1 messages (%u): %s", qmp_msgs_seen, log_text);
+-				CHECK(!strcmp(qmp_msgs[0], "{class: wlan_pdc, ss: rf, res: S2J1.m, enable: 1}") &&
+-				    !strcmp(qmp_msgs[3], "{class: wlan_pdc, ss: rf, res: S2J1.v, dwnval: 876}"),
+-				    "exact S2J1 QMP payloads (%s | %s)", qmp_msgs[0], qmp_msgs[3]);
++				CHECK(qmp_msgs_seen == 15 && logged("AOP QMP wlan_pdc init: 15/15 messages taken"),
++				    "sent 15 AOP QMP wlan_pdc messages (%u): %s", qmp_msgs_seen, log_text);
++				CHECK(!strcmp(qmp_msgs[0], "{class: wlan_pdc, ss: rf, res: S2J1.m, enable: 1}") && !strcmp(qmp_msgs[3], "{class: wlan_pdc, ss: rf, res: S2J1.v, upval: 920}") && !strcmp(qmp_msgs[13], "{class: wlan_pdc, ss: rf, res: L3K1.m, enable: 1}") && !strcmp(qmp_msgs[14], "{class: wlan_pdc, ss: rf, res: L3K1.m, dwnval: 2}"),
++				    "exact S2J1+L3K1 QMP payloads (%s | %s)", qmp_msgs[0], qmp_msgs[14]);
+ 				CHECK(!s_cancel_stuck || rx_aborts >= 1, "stuck S_CMD_CANCEL fell back to S_CMD_ABORT (%u)", rx_aborts);
+ 				CHECK(engine[0x240 / 4] == 0x431c, "SE_UART_IO_MACRO_CTRL set to 0x431c (%#x)", engine[0x240 / 4]);
+ 			} else {

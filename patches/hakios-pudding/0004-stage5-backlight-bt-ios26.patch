@@ -1,5 +1,5 @@
 diff --git a/components/brightness/inject_backlight.c b/components/brightness/inject_backlight.c
-index 91581a8..d2270fc 100644
+index 91581a8..fbb4f51 100644
 --- a/components/brightness/inject_backlight.c
 +++ b/components/brightness/inject_backlight.c
 @@ -42,6 +42,7 @@
@@ -55,8 +55,8 @@ index 91581a8..d2270fc 100644
 +	}
 +	power = power_for(mode);
 +	mine = __atomic_add_fetch(&transitions, 1, __ATOMIC_SEQ_CST);
-+	if (power > 0) {
-+		set_power(power);               /* lit or dimmed from the start of the ramp */
++	if (power >= 0) {
++		set_power(power);               /* lit, dimmed, or smooth fade-off from the start of the ramp */
 +	}
 +	original_transition(self, selector, mode, duration, curve_changed);
 +	schedule_completion(self, mode, duration, power, mine);
@@ -73,7 +73,7 @@ index 91581a8..d2270fc 100644
 +	}
 +	power = power_for(mode);
 +	mine = __atomic_add_fetch(&transitions, 1, __ATOMIC_SEQ_CST);
-+	if (power > 0) {
++	if (power >= 0) {
 +		set_power(power);
 +	}
 +	original_transition2(self, selector, mode, duration);
@@ -285,132 +285,207 @@ index 9a37cf9..a3341d4 100644
  	trace_key("copy", which, (CFTypeRef)key, (CFTypeRef)theirs);
  	return theirs;
  }
-diff --git a/drivers/board/bt_uart.c b/drivers/board/bt_uart.c
-index a05b212..cd7d46b 100644
---- a/drivers/board/bt_uart.c
-+++ b/drivers/board/bt_uart.c
-@@ -1411,34 +1411,98 @@ firmware(void)
+diff --git a/drivers/board/backlight.c b/drivers/board/backlight.c
+index 43f4f71..e45bbb1 100644
+--- a/drivers/board/backlight.c
++++ b/drivers/board/backlight.c
+@@ -524,12 +524,15 @@ apply_dark(void)
+ #define BL_DIMMED_MAX   150
+ 
+ #define TICK_MS         50
++#define FADE_TICK_MS    16      /* ~60 Hz hardware DCS ramp for lock/wake fade and manual brightness slider */
++#define OFF_FADE_STEPS  11u     /* ~176 ms perceptual fade-out, matching iOS DisplayBrightnessFadePeriod (0.185 s) */
+ 
+ static void
+ bl_thread(__unused void *argument, __unused wait_result_t result)
+ {
+ 	uint32_t now = user_level << 10;        /* in 1024ths of a level */
+ 	uint32_t reference_mlx = ambient_mlx, target = automatic ? bl_auto_target(ambient_mlx, auto_offset) : user_level;
++	uint32_t off_step = 0;
+ 	bool dark = false;
+ 	bool behind = !apply(user_level);       /* the panel not told what `now' is: to be tried again */
+ 
+@@ -544,15 +547,33 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
+ 
+ 		want = by_hand ? user_level : bl_auto_target(lux, auto_offset);
+ 		if (on == 0) {
+-			/* dark once the panel was told; until then tried again every tick (no use once broken) */
++			/*
++			 * Smoothly fade brightness down to 0 over ~176 ms (~60 Hz DCS steps) before sending
++			 * raw 0 (apply_dark), so power-button sleep fades like an iPhone instead of snapping off.
++			 * Leaving `now == 0' also makes wake-up smoothly fade back up to `goal'.
++			 */
+ 			if (!dark) {
+-				dark = apply_dark();
++				if (now > 0 && !broken) {
++					if (off_step == 0) {
++						off_step = (now + OFF_FADE_STEPS - 1u) / OFF_FADE_STEPS;
++						if (off_step < (1u << 10)) {
++							off_step = 1u << 10;
++						}
++					}
++					now = now > off_step ? now - off_step : 0;
++				}
++				if (now > 0 && !broken) {
++					(void)apply((now + 512) >> 10);
++				} else {
++					now = 0;
++					dark = apply_dark();
++				}
+ 			}
+-			behind = true;                  /* lit again at once, where it was, when it is switched on */
++			behind = true;
+ 			if (dark || broken) {
+ 				assert_wait(&poke, THREAD_UNINT);
+ 			} else {
+-				assert_wait_timeout(&poke, THREAD_UNINT, TICK_MS, NSEC_PER_MSEC);
++				assert_wait_timeout(&poke, THREAD_UNINT, FADE_TICK_MS, NSEC_PER_MSEC);
+ 			}
+ 			if (pokes != seen) {
+ 				clear_wait(current_thread(), THREAD_AWAKENED);  /* (as at the loop's end: poked since `power' was read) */
+@@ -561,6 +582,7 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
+ 			thread_block(THREAD_CONTINUE_NULL);
+ 			continue;
+ 		}
++		off_step = 0;
+ 		dark = false;
+ 
+ 		if (by_hand) {
+@@ -573,9 +595,9 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
+ 		goal = on == 2 && target > BL_DIMMED_MAX ? BL_DIMMED_MAX : target;
+ 		goal = goal > cap ? cap : goal;
+ 		if (now != goal << 10) {
+-			/* by hand: there in a fifth of a second; automatic: bl_step()'s pace */
+-			now = by_hand ? (now < goal << 10 ? now + ((goal << 10) - now + 3) / 4 :
+-			    now - (now - (goal << 10) + 3) / 4) : bl_step(now, goal << 10);
++			/* by hand / wake fade: ~60 Hz smooth ramp; automatic: bl_step()'s pace */
++			now = by_hand ? (now < goal << 10 ? now + ((goal << 10) - now + 4) / 5 :
++			    now - (now - (goal << 10) + 4) / 5) : bl_step(now, goal << 10);
+ 			behind = true;
+ 		}
+ 		if (behind) {
+@@ -585,7 +607,8 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
+ 		if (now == goal << 10 && by_hand && (!behind || broken)) {
+ 			assert_wait(&poke, THREAD_UNINT);
+ 		} else {
+-			assert_wait_timeout(&poke, THREAD_UNINT, TICK_MS, NSEC_PER_MSEC);
++			uint32_t wait_ms = (by_hand && now != goal << 10) ? FADE_TICK_MS : TICK_MS;
++			assert_wait_timeout(&poke, THREAD_UNINT, wait_ms, NSEC_PER_MSEC);
+ 		}
+ 		/*
+ 		 * A poke that came after this turn read what it acted on and before the wait above was
+diff --git a/drivers/board/haptic_qcom.c b/drivers/board/haptic_qcom.c
+index 50d9758..74f4b9e 100644
+--- a/drivers/board/haptic_qcom.c
++++ b/drivers/board/haptic_qcom.c
+@@ -265,7 +265,7 @@ spmi_write_raw(const struct qhap_periph *p, uint8_t reg, const uint8_t *bytes, u
+ /* Safety limits: Xiaomi 17 phone.dts custom_vmax_mv = 8000 mV, over-drive-mv = 8700 mV,
+  * effect_0..5 qcom,wf-vmax-mv = 3600 mV. Default 4800 mV (hard cap 6000 mV) gives crisp HV LRA feel. */
+ #define HAPTIC_VMAX_CAP_MV              6000u           /* hard safety ceiling (< stock custom_vmax_mv 8000 mV) */
+-#define HAPTIC_VMAX_DEFAULT_MV          4800u           /* default waveform voltage on HAP530_HV */
++#define HAPTIC_VMAX_DEFAULT_MV          3600u           /* exact byron_live.dts effect_0..5 qcom,wf-vmax-mv (0xe10) */
+ #define HAPTIC_VMAX_MIN_MV              100u
+ #define HAPTIC_MAX_MS                   1000u           /* hard cap on any continuous vibration */
+ #define HAPTIC_TAP_GAIN_MAX             0x80u           /* matches haptic.c / haptic_tap_gain= */
+@@ -450,10 +450,17 @@ healthy(const char *when)
+ 		return false;
  	}
- 	if (W->enable_spmi_bus != 0) {
- 		uint8_t b = 0;
--		uint64_t dl;
--		unsigned skipped = 0;
-+		uint64_t dl, total_dl;
-+		unsigned drained = 0, acl_skipped = 0, stray_skipped = 0;
+ 	if (fault & FAULT_ANY_MASK) {
+-		say("haptic_qcom: %s: FAULT_STATUS=%#x:%s%s%s\n", when, fault,
++		bool fatal = (fault & (FAULT_SC_BIT | FAULT_HPWR_RDY_BIT)) != 0;
++
++		say("haptic_qcom: %s: FAULT_STATUS=%#x:%s%s%s%s\n", when, fault,
+ 		    (fault & FAULT_SC_BIT) ? " SHORT-CIRCUIT" : "",
+ 		    (fault & FAULT_AUTO_RES_BIT) ? " AUTO-RES-ERR" : "",
+-		    (fault & FAULT_HPWR_RDY_BIT) ? " HPWR-RDY-FAULT" : "");
++		    (fault & FAULT_HPWR_RDY_BIT) ? " HPWR-RDY-FAULT" : "",
++		    fatal ? "" : " (clearing)");
++		if (!fatal) {
++			(void)clear_faults();
++			return true;
++		}
+ 		give_up("hardware fault reported");
+ 		return false;
+ 	}
+@@ -870,7 +877,7 @@ start_direct_play(uint8_t amplitude)
+ {
+ 	if (!healthy("before direct play") ||
+ 	    !put_reg(&cfg_p, HAP_CFG_SPMI_PLAY, 0x00, true) ||
+-	    !put_bits(&cfg_p, HAP_CFG_AUTORES_CFG, AUTORES_EN_BIT, AUTORES_EN_BIT) ||
++	    !put_bits(&cfg_p, HAP_CFG_AUTORES_CFG, AUTORES_EN_BIT, 0) || /* open-loop (matches byron_live.dts wf-auto-res-disable) */
+ 	    !clear_faults() ||
+ 	    !enable_module(true) ||
+ 	    !put_reg(&ptn_p, HAP_PTN_DIRECT_PLAY, amplitude, true) ||
+@@ -894,10 +901,10 @@ stop_play_and_idle(void)
  
--		/* Let Ganges apply patch+NVM and drain any unsolicited vendor/diag bytes before HCI_Reset. */
-+		/*
-+		 * Let Ganges (WCN786x) apply patch+NVM and emit its initial diagnostic ACL packets
-+		 * (handle 0x0edc, 02 dc 2e <len_lo> <len_hi> ..., often 500+ bytes total).
-+		 * Drain until the UART has been quiet for 30 ms (capped at 500 ms / 8192 bytes)
-+		 * so we do not stop mid-packet before sending HCI_Reset.
-+		 */
- 		sleep_ms(50);
--		dl = now_us() + 20000;
--		while (skipped < 64 && receive_byte(&b, dl)) {
--			if (skipped < 16) {
--				hakios_say("bt-uart: post-nvm drain[%u]=%#x\n", skipped, b);
-+		total_dl = now_us() + 500000;
-+		while (drained < 8192 && now_us() < total_dl) {
-+			uint64_t quiet_dl = now_us() + 30000;
-+			if (quiet_dl > total_dl) {
-+				quiet_dl = total_dl;
-+			}
-+			if (!receive_byte(&b, quiet_dl)) {
-+				break;
-+			}
-+			if (drained < 16) {
-+				hakios_say("bt-uart: post-nvm drain[%u]=%#x\n", drained, b);
- 			}
--			skipped++;
-+			drained++;
- 		}
--		hakios_say("bt-uart: sending HCI_Reset after the firmware (drained %u)\n", skipped);
-+		hakios_say("bt-uart: sending HCI_Reset after the firmware (drained %u)\n", drained);
- 		if (!transmit(reset, sizeof(reset))) {
- 			return false;
- 		}
--		/* Resync to H4 Event (0x04) in case Ganges emits leading diag/0x00/0x02/0xdc bytes during reset. */
--		dl = now_us() + 1500000;
--		for (unsigned tries = 0; tries < 64; tries++) {
-+		/*
-+		 * Frame incoming H4 packets properly while waiting for HCI_Reset Command Complete
-+		 * (04 0e 04 01 03 0c 00): WCN786x continues emitting unsolicited QCA diag ACL packets
-+		 * (0x02 dc 2e <len>) whose payloads can contain 0x04 bytes, so naive byte scanning
-+		 * mis-syncs inside the diag payload.
-+		 */
-+		dl = now_us() + 2000000;
-+		for (unsigned pkts = 0; pkts < 128 && now_us() < dl; ) {
- 			uint8_t ev[258];
+ /* ---- haptic=5: /dev/hakios-haptic service for Darwin ----------------------------------------------- */
  
- 			if (!receive_byte(&ev[0], dl)) {
--				hakios_say("bt-uart: post-fw HCI_Reset timed out\n");
-+				hakios_say("bt-uart: post-fw HCI_Reset timed out (acl_skipped=%u stray=%u)\n",
-+				    acl_skipped, stray_skipped);
- 				return false;
- 			}
--			if (ev[0] != 4) {
--				if (tries < 16) {
--					hakios_say("bt-uart: post-fw skip byte %#x\n", ev[0]);
-+			if (ev[0] == BT_H4_ACL || ev[0] == BT_H4_ISO) {
-+				uint8_t hdr[4];
-+				for (unsigned i = 0; i < 4; i++) {
-+					if (!receive_byte(&hdr[i], dl)) {
-+						hakios_say("bt-uart: post-fw truncated ACL/ISO header\n");
-+						return false;
-+					}
-+				}
-+				uint16_t handle = (uint16_t)hdr[0] | ((uint16_t)(hdr[1] & 0x0fu) << 8);
-+				unsigned plen = (unsigned)hdr[2] | ((unsigned)hdr[3] << 8);
-+				if (ev[0] == BT_H4_ISO) {
-+					plen &= 0x3fffu;
-+				}
-+				for (unsigned i = 0; i < plen; i++) {
-+					if (!receive_byte(&b, dl)) {
-+						hakios_say("bt-uart: post-fw truncated ACL/ISO payload (%u/%u)\n", i, plen);
-+						return false;
-+					}
-+				}
-+				if (acl_skipped < 8) {
-+					hakios_say("bt-uart: post-fw skipped H4 type %u handle %#x len %u\n", ev[0], handle, plen);
-+				}
-+				acl_skipped++;
-+				pkts++;
-+				continue;
-+			}
-+			if (ev[0] == BT_H4_SCO) {
-+				uint8_t hdr[3];
-+				for (unsigned i = 0; i < 3; i++) {
-+					if (!receive_byte(&hdr[i], dl)) {
-+						return false;
-+					}
-+				}
-+				for (unsigned i = 0; i < hdr[2]; i++) {
-+					if (!receive_byte(&b, dl)) {
-+						return false;
-+					}
-+				}
-+				pkts++;
-+				continue;
-+			}
-+			if (ev[0] != BT_H4_EVENT) {
-+				if (stray_skipped < 16) {
-+					hakios_say("bt-uart: post-fw skip stray byte %#x\n", ev[0]);
-+				}
-+				stray_skipped++;
-+				if (stray_skipped >= 512) {
-+					hakios_say("bt-uart: post-fw too many stray bytes\n");
-+					return false;
+-#define ACTIVE_US               30000u          /* non-silent write counts for this long */
++#define ACTIVE_US               20000u          /* non-silent write counts for this long */
+ #define SILENT_BELOW            64u             /* of 32768: samples no larger are silence */
+-#define TAP_US                  60000u          /* longer than this -> continuous vibration */
+-#define SETTLE_US               8000u           /* listen window before choosing tap strength */
++#define TAP_US                  90000u          /* longer than this -> continuous vibration */
++#define SETTLE_US               3000u           /* listen window before choosing tap strength */
+ #define FOLLOW_US               20000u          /* how often vibration amplitude tracks Darwin */
+ #define TOLD_EVENTS             24u
+ 
+@@ -995,7 +1002,7 @@ static const struct cdevsw haptic_qcom_cdevsw = {
+ static uint8_t
+ gain_for(uint32_t peak)
+ {
+-	uint32_t top = HAPTIC_TAP_GAIN_MAX, low = top * 5 / 8, third = 32767u / 3;
++	uint32_t top = HAPTIC_TAP_GAIN_MAX, low = top * 3 / 8, third = 32767u / 2;
+ 
+ 	return (uint8_t)(peak >= third ? top : low + (top - low) * peak / third);
+ }
+@@ -1009,13 +1016,14 @@ fifo_amp_for(uint8_t gain)
+ 	return (uint8_t)(amp == 0 ? 1 : amp > 0x7fu ? 0x7fu : amp);
+ }
+ 
+-/* Convert gain (1..0x80) to DIRECT_PLAY amplitude (1..0xff). */
++/* Convert gain (1..0x80) to signed positive DIRECT_PLAY amplitude (1..0x58, DRV_WF_FMT_BIT=0 is 2s complement!). */
+ static uint8_t
+ direct_amp_for(uint8_t gain)
+ {
+-	uint32_t amp = ((uint32_t)gain * 0xffu + 0x40u) / HAPTIC_TAP_GAIN_MAX;
++	/* Scale continuous DIRECT_PLAY to <= 0x44 (~1700 mV RMS at 3200 mV VMAX, under 2150 mV rating). */
++	uint32_t amp = ((uint32_t)gain * 0x50u + 0x40u) / HAPTIC_TAP_GAIN_MAX;
+ 
+-	return (uint8_t)(amp == 0 ? 1 : amp > 0xffu ? 0xffu : amp);
++	return (uint8_t)(amp == 0 ? 1 : amp > 0x50u ? 0x50u : amp);
+ }
+ 
+ static void
+@@ -1036,7 +1044,7 @@ serve(void)
+ 	/* Short boot-ready confirmation pulse (~28 ms) so user can physically confirm motor bring-up. */
+ 	{
+ 		uint32_t boot_tap = 1;
+-		static const uint8_t ready_pulse[5] = { 0x7f, 0x7f, 0x7f, 0x7f, 0x7f };
++		static const uint8_t ready_pulse[2] = { 0x60, 0xe8 }; /* gentle 1-cycle X-axis tap + 25% active damping */
+ 
+ 		(void)PE_parse_boot_argn("haptic_boot_tap", &boot_tap, sizeof(boot_tap));
+ 		if (boot_tap != 0) {
+@@ -1063,7 +1071,8 @@ serve(void)
+ 			if (active && onset_us != tap_onset && now - onset_us >= settle) {
+ 				uint64_t began = onset_us;
+ 				uint8_t amp = fifo_amp_for(tap);
+-				uint8_t click[3] = { amp, amp, amp }; /* 3 LRA cycles (~17 ms click, matching phone.dts effect_3) */
++				uint8_t brake = (uint8_t)(-(int8_t)((amp + 2u) / 3u));
++				uint8_t click[2] = { amp, brake }; /* 1 resonant LRA cycle + 33% active damping (~11.8 ms crisp tap) */
+ 
+ 				if (state == TAP && !stop_play_and_idle()) {
+ 					break;
+@@ -1086,8 +1095,8 @@ serve(void)
+ 					    hpwr, bst, safe_vmax_mv);
  				}
- 				continue;
- 			}
-@@ -1454,6 +1518,7 @@ firmware(void)
- 			}
- 			hakios_say("bt-uart: post-fw H4 event 0x%02x len %u (b3=%#x b4=%#x b5=%#x b6=%#x)\n",
- 			    ev[1], len, len > 3 ? ev[3] : 0, len > 4 ? ev[4] : 0, len > 5 ? ev[5] : 0, len > 6 ? ev[6] : 0);
-+			pkts++;
- 			if (ev[1] == 0x0e && len >= 7 && ev[4] == 0x03 && ev[5] == 0x0c) {
- 				return ev[6] == 0;
+ 				if (taps + loops <= TOLD_EVENTS) {
+-					say("haptic_qcom: tap %u: Darwin peak %u -> 3-cycle FIFO click (amp=0x%02x, gain=0x%02x)\n",
+-					    taps, peak, amp, tap);
++					say("haptic_qcom: tap %u: Darwin peak %u -> braked LRA click (amp=0x%02x, brake=0x%02x, gain=0x%02x)\n",
++					    taps, peak, amp, brake, tap);
+ 				}
+ 				break;
  			}
 diff --git a/workbench/brightness_slider_test.c b/workbench/brightness_slider_test.c
 index bebbe6d..c61e676 100644

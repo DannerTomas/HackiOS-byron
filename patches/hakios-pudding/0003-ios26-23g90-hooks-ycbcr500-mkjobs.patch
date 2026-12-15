@@ -181,6 +181,25 @@ index 636c60b..352695d 100755
  $DYN -dynamiclib -install_name /hakios/lib/libhakios.dylib -framework CoreFoundation -framework IOKit -lobjc -o "$O/libhakios.dylib" "$O/src/inject.c"
  # the status bar's clock past the hole punch: components/statusbar/inject_statusbar.c (16.5's statusbar.c checks 16.5's addresses)
  # (what it knows of each board, user_boards.h, is made from the device packages that are there now)
+diff --git a/drivers/iokit/MiniIOMobileFramebuffer.cpp b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+index 2b2e628..0b58396 100644
+--- a/drivers/iokit/MiniIOMobileFramebuffer.cpp
++++ b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+@@ -757,8 +757,12 @@ IOMobileFramebuffer::start(IOService * provider)
+ 		static const char * const places[][2] = { { "/chosen", "display-scale" }, { "/product", "artwork-scale-factor" } };
+ 		uint32_t scale = gFBScale;
+ 
+-		fWidth = fWidth / ownScale * scale;
+-		fHeight = fHeight / ownScale * scale;
++		if (gFBWidth == kFBNotGiven) {
++			fWidth = fWidth / ownScale * scale;
++		}
++		if (gFBHeight == kFBNotGiven) {
++			fHeight = fHeight / ownScale * scale;
++		}
+ 		/* what the loader's device tree says about the scale is where MobileGestalt has it from */
+ 		for (unsigned i = 0; i < sizeof(places) / sizeof(places[0]); i++) {
+ 			IORegistryEntry * node = IORegistryEntry::fromPath(places[i][0], gIODTPlane);
 diff --git a/userland/userland/mkjobs.py b/userland/userland/mkjobs.py
 index db5c02a..39d2e62 100755
 --- a/userland/userland/mkjobs.py

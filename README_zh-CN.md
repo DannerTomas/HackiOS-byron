@@ -17,7 +17,7 @@
 | **Stage 2：XNU 12377 内核 + 多核 + 板级驱动（纯内存）** | **实机验证通过** — `Darwin Kernel Version 12377.121.6` 通过 `xnuloader` 启动成功（`7/7` SMP 核心在线、`7935 MB` 内存窗口、挂载 APFS ramdisk 并运行 PID 1 `/sbin/launchd`；`display-scan` 121.4 Hz、`scmi-perf` 双集群满频、`ddr-rpmh`、`buttons-pmic` 628/628 零失败、`PMK8850 RTC`、`Synaptics S3910` 触控 SPI 1200×2608 全部实机跑通并干净返回 `xnuloader`） |
 | **Stage 3：Adreno 840v2 GPU 与 iOS 26.6.2（`23G90`）用户态（纯内存）** | **实机验证通过** — Adreno 840v2 GPU 15 级 Bringup 一次全通（`chip 0x44050a31`，GMU/HFI/SQE/ZAP PAS 13/DCVS 160–1200 MHz）；**iOS 26.6.2（`23G90`）纯内存成功启动至 SpringBoard 桌面与 App 资源库**（USB 3.0 仅用 17.1 秒传输 3.6 GiB `system26-prune.apfs`、FIPSPOST 23/23 全通过、`4,971+` 帧 120 Hz 刷新、触控与按键可用、退出后干净返回 `xnuloader`） |
 | **Stage 4：Adreno 840v2（`0x44050a31`）硬件 Metal 与 Liquid Glass** | **实机验证通过** — Mesa 26.2.5（`libhakios-air.dylib`，含 A8xx CCU/缓存屏障与 `pixlodenable` 修复）+ `metal_driver.m`（`HakiosMetal.bundle`）+ `RELEASE` 版 UEFI（`byron-usb-hakios-release.img`，彻底消除 `DwcGetNextEvent` 黑条）：**Liquid Glass 毛玻璃效果基本正常**，Adreno 840v2 峰值达 `9,461` 次提交 / 5 秒（平均 `180 µs`/次），`21,370+` 帧 120 Hz 刷新，`backboardd`/`SpringBoard` 零崩溃 |
-| **Stage 5：外设适配（背光 / 蓝牙 / 震动 / ADSP / 温控）** | **进行中（Stage 5a+5b 65 秒实机诊断日志全通）** — MIPI DCS 硬件背光（`7..8191`）+ iOS 26 `CFDictionary` 亮度滑块 + `BLSHBacklightOSInterfaceProvider` 电源键息屏/亮屏；WCN7860 蓝牙（`gngbtfw20.mbn` + `gngbtnv20.bin` + `HCI_Reset` + `BlueTool` shim + `bluetoothd` `state On`）；SM8850 双镜像 ADSP（`adsp_dtb` PAS `0x24` + `adsp` PAS `1` + GLINK `IPCRTR`/`adsp_apps` + GPR/SPF 11 项音频服务上线）；PMIH010x 线性马达（`/dev/hakios-haptic` + `AHSFirmwareReadyNotifier`）；待机温度降至 `45–48 °C`（`ddr=0`、`gpu_perf_max=11`、`scmi_perf=3`） |
+| **Stage 5：外设适配（背光 / 震动 / ADSP / Wi-Fi 7 / 蓝牙 / 温控）** | **进行中（Wi-Fi 7 / 背光 / 震动 / ADSP 已实机验证，蓝牙扫描与基础连接已通）** — **WCN786x（"Peach" `17cb:110e`）Wi-Fi 7** 完成 SM8850 PCIe0 + AOP QMP `wlan_pdc`（15/15）+ `wifi_peach.c` 桥接 + iOS 26 `Apple80211`，实机跑通扫描（43 BSS）、WPA2/WPA3 关联、DHCP 与 Safari 上网；MIPI DCS 硬件背光（`7..8191`）与电源键息屏/亮屏实机通过；PMIH010x 线性马达与 SM8850 双镜像 ADSP 正常；**WCN7861（"Brahma"）蓝牙** 已完成 `brhbtfw20`/`brhbtnv20` 加载、`/chosen` Tag 2 `BD_ADDR` 同步、HCI 兼容层与 `BTAudioHALPlugin.driver` 挂载，扫描正常且 AirPods 不再报“未验证”，但 AirPods 出盒续航断连与 `iOS -> 安卓` 主动配对仍在排查修复中 |
 
 ## 硬件工作情况
 
@@ -34,14 +34,14 @@
 | **实时时钟（RTC）** | PMK8850 RTC（`0x6100`） | **正常工作** | 启动自动读取并同步宿主机时间戳 |
 | **USB（引导传输）** | Qualcomm DWC3（`0xa600000`） | **正常工作** | `xnuloader` 支持 USB 3.0 超高速 fastboot，传输 3.6 GiB `system26-prune.apfs` 仅需 **17.1 秒**（~215 MB/s） |
 | **看门狗保护** | Qualcomm Haven Hypervisor 虚拟看门狗 | **正常工作** | 异常卡死或空闲超时可自动冷重启回原厂 Android |
-| **硬件背光与息屏/亮屏** | 面板 MIPI DCS `0x51`（`7..8191`，2 字节大端，Command 模式） | **诊断日志全通（待交互复测）** | `backlight=2` 已接管 DSI `0x9ac0000` v2.10；`libhakios-brightness.dylib` 已适配 iOS 26 `DisplayBrightness` `CFDictionary` 并启用 `CBBrightnessControlAvailable`；`libhakios-backlight.dylib` 已适配 `BLSHBacklightOSInterfaceProvider`（`v@:qd`）修复按电源键卡死 |
-| **蓝牙** | WCN7860 "Ganges"（QUP3 SE5 UART `0x1994000`） | **诊断日志全通（待交互扫描配对）** | `bt=2` + `exec_swap=BlueTool:/hakios/bin/bluetool`：7 路供电 + `C1A_E0` + AOP QMP + `gngbtfw20.mbn`（1374/1374）+ `gngbtnv20.bin`（57/57）+ H4 帧头过滤 QCA 诊断 ACL 包（`0x0edc`）+ `HCI_Reset` + Skywalk 管道接入 `bluetoothd`（`state On`） |
-| **线性马达（震动）** | PMIH010x HV-Haptics（`HAP530_HV`，SPMI bus 1 `0x7f0/0x7f1/0x7f2`） | **驱动与通道就绪（待交互手感验证）** | `haptic=5`：三通道全部可写、`cal_done=1`、`fault=0`、`hpwr=0x3`、`AHSFirmwareReadyNotifier` 已注册且 `/dev/hakios-haptic` 已被 `audiomxd` 打开 |
+| **硬件背光与息屏/亮屏** | 面板 MIPI DCS `0x51`（`7..8191`，2 字节大端，Command 模式） | **正常工作** | `backlight=2` 接管 DSI `0x9ac0000` v2.10；`libhakios-brightness.dylib`（iOS 26 `CFDictionary` 滑块）与 `libhakios-backlight.dylib`（`BLSHBacklightOSInterfaceProvider` 电源键息屏/亮屏）均已实机通过 |
+| **Wi-Fi 7** | WCN786x "Peach"（`17cb:110e`，SM8850 PCIe0） | **正常工作** | `pcie_wifi=4`：SM8850 PCIe0 + AOP QMP `wlan_pdc`（15/15）+ `wifi_peach.c`（弱符号桥接本地构建的 `ath12k.o`）+ iOS 26 `Apple80211` + `KEV_IEEE80211_CLASS` `MCLBYTES` 修复；实机已验证扫描（43 BSS）、WPA2/WPA3 关联、DHCP、Safari 上网（零丢包、零 DMA 失败）及与蓝牙共存 |
+| **蓝牙** | WCN7861 "Brahma"（QUP3 SE5 UART `0x1994000`） | **部分工作（持续修复中）** | `bt=2 bt_delay=4`：8 路供电（含 `L3K_E1`）+ `C1A_E0` + `brhbtfw20.tlv`/`brhbtnv20.b36` + `/chosen` Tag 2 `BD_ADDR` 同步 + WCN7861 HCI 兼容层（LE ACL `PB` 清零、`0x2001` 清 bit 40 `PAwR` 保留 DLE/PHY、`Enhanced_SCO` 走 HCI）+ `BTAudioHALPlugin.driver` 挂载；**扫描正常、AirPods Pro 不再报“无法验证”**；**已知问题**：AirPods 出盒一段时间后仍会断连、`iOS -> 安卓` 主动发起配对失败（实时日志已抓到大量 `0x2039`/`0x207f` `status=0x0c`，待下轮修复） |
+| **线性马达（震动）** | PMIH010x HV-Haptics（`HAP530_HV`，SPMI bus 1 `0x7f0/0x7f1/0x7f2`） | **正常工作** | `haptic=5`（`lra-period-us=5882`）：三通道校准与驱动就绪，`AHSFirmwareReadyNotifier` 与 `/dev/hakios-haptic` 实机已可用 |
 | **ADSP（音频 DSP）** | SM8850 双镜像 PAS（`adsp_dtb` `0x24` + `adsp` `1`） | **正常工作** | `adsp=1`：TrustZone 双镜像验签通过并在 5.1 秒内上线，GLINK `IPCRTR`/`adsp_apps` 联通、11 个 QRTR 服务与 GPR/SPF 音频服务就绪，退出干净关闭 |
-| **麦克风** | WCD939x（VA SoundWire v2.0 `0x7630000`，复位 GPIO 161） | **待启用（Stage 5c）** | 真机设备树参数与 `mic_wcd939x.c` 100% 匹配，ADSP GPR/SPF 已就绪 |
+| **麦克风** | WCD939x（VA SoundWire v2.0 `0x7630000`，复位 GPIO 161） | **待启用** | 真机设备树参数与 `mic_wcd939x.c` 100% 匹配，ADSP GPR/SPF 已就绪 |
 | **扬声器** | 双 NXP TFA98xx（`i2c13@1980000`，`0x34`/`0x35`） | **暂不支持** | `byron` 采用 NXP TFA98xx（非 Cirrus CS35L43），需单独编写功放驱动 |
 | **电池 / 电量计** | SM8850 SOCCP `PMIC_RTR_SOCCP_APPS` / TI BQ27Z561 | **暂不支持** | SM8850 已将 `pmic_glink` 从 ADSP 迁至 SOCCP（`PMIC_RTR_SOCCP_APPS`），ADSP 不再提供 `PMIC_RTR_ADSP_APPS` |
-| **Wi-Fi** | WCN7860 "Peach v2"（`qcom,cnss-peach`，PCIe） | **暂未跑通** | `wifi=0 pcie_wifi=0`（SM8850 PCIe0 bringup 存在 SError 待排查） |
 | **摄像头** | S5KHP9 / OV50M / IMX882 / OV32D40 | **暂未启用** | `cam=0 cam8850=0` |
 | **蜂窝基带** | SM8850 MPSS | **暂未启用** | `modem=0` |
 | **传感器** | ADSP / SSC 传感器 | **暂未启用** | `sensors=0` |
@@ -69,6 +69,8 @@
 ├── docs/
 │   ├── hardware-byron.md      脱敏硬件参数与内存布局记录
 │   └── porting-plan.md        WSL 构建步骤与 Stage 1–5 路线图
+├── patches/
+│   └── hakios-pudding/        按阶段整理的 HakiOS 内核与用户态干净补丁（0001–0006，不含闭源固件与外部 GPL 目标文件）
 ├── scripts/
 │   ├── check-privacy.py       提交前隐私检查脚本（阻止提交设备指纹与私有文件）
 │   └── install-hooks.sh       安装本地 pre-commit 隐私检查钩子
