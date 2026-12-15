@@ -225,19 +225,24 @@ Verified locally in QEMU (`ramfb`, 0 crashes, FIPSPOST 23/23, `backboardd` +
   `4,971+` framebuffer swaps at `1200×2608 @ 120 Hz`, working Synaptics S3910P
   touch and physical buttons, and clean return to `xnuloader` with zero panics.
 
-### Open Stage 4 Items
-- **Liquid Glass / GPU hardware rendering**: Kernel `adreno_gen8.c` (`0x44050a31`)
-  and `HakiosGPU` are ready, but upstream `components/metal/plugin/` (`HakiosMetal.bundle`)
-  only ships Adreno 6xx (`0x6030500`, `a6xx.hpp`) tables and refuses `0x44050a31`,
-  falling back to CoreAnimation software rendering (which leaves Liquid Glass /
-  folder vibrancy blur unrendered and can abort `backboardd` when `metal=1` is left on).
-  Next step: add an A8xx (`0x44050a31`) backend or wire `metal2vulkan` over Mesa Turnip A8xx.
-- **Clean display during USB telemetry**: Boot `byron-usb-hakios-release.img`
-  (`RELEASE` UEFI) instead of the `DEBUG` UEFI build so `UsbDeviceDxe` does not
-  print `DwcGetNextEvent` debug messages onto the framebuffer.
-- **Interactive session duration**: Use `loader_return_after=0` for open-ended
-  testing (instead of timed `loader_return_after=300`, which cleanly halts XNU
-  and freezes the last frame upon returning to `xnuloader`).
+### Stage 4 — Adreno 840v2 (`0x44050a31`) Hardware Metal & Liquid Glass — VERIFIED
+- Built **Mesa 26.2.5** (`components/metal/tools/mk-mesa26-linux.sh` after fixing
+  a malformed context/added line at hunk `fd6_emit.cc` lines 728/748 of
+  `components/metal/tools/mesa26/darwin.patch`) → `libhakios-air.dylib` (13 MB,
+  arm64e chained fixups, 51 `rwa_*` functions, with A8xx CCU/cache barriers,
+  `FLUSH_PER_OVERLAP_AND_OVERWRITE`, and `pixlodenable`).
+- Built **`metal_driver.m` + `drawable.m`** (`components/metal/tools/mk-metal-linux.sh`)
+  → `HakiosMetal.bundle/HakiosMetal` (304 KB, loads `/hakios/lib/libhakios-air.dylib`
+  over `HakiosGPU` instead of the A6xx-only `components/metal/plugin/` driver).
+- Booted with **`RELEASE` UEFI** (`byron-usb-hakios-release.img`, eliminating
+  `DwcGetNextEvent` debug prints on the framebuffer) and `loader_return_after=0`:
+  - **Liquid Glass rendering verified working** on real Xiaomi 17 Max (`byron`).
+  - Up to `9,461` Adreno 840v2 hardware GPU submissions / 5 s (`180 µs` avg GPU
+    work per submission), `21,370+` framebuffer swaps @ 120 Hz, `0` `backboardd`
+    or `SpringBoard` crashes over a 6-minute interactive session.
+- **Next (Stage 5)**: Enable and verify remaining SM8850 peripherals (`battery=1`
+  to avoid low-battery shutdown warning, `backlight`, `haptic`, `bt`, `adsp`/audio,
+  and `pcie_wifi`).
 
 ## Privacy
 

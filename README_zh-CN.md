@@ -16,7 +16,34 @@
 | **Stage 1：纯内存 UEFI + `loader.efi` USB fastboot** | **实机验证通过** — 完整 DXE 初始化 → Project Silicium Logo → `XNULOADER v3 \| UEFI recovery`（`1200×2608 @ 0xFC800000`、`watchdog enable=0`、枚举 `xnuloader` `18D1:D00D` 并通过 `get_staged` 拉取实时日志） |
 | **Stage 2：XNU 12377 内核 + 多核 + 板级驱动（纯内存）** | **实机验证通过** — `Darwin Kernel Version 12377.121.6` 通过 `xnuloader` 启动成功（`7/7` SMP 核心在线、`7935 MB` 内存窗口、挂载 APFS ramdisk 并运行 PID 1 `/sbin/launchd`；`display-scan` 121.4 Hz、`scmi-perf` 双集群满频、`ddr-rpmh`、`buttons-pmic` 628/628 零失败、`PMK8850 RTC`、`Synaptics S3910` 触控 SPI 1200×2608 全部实机跑通并干净返回 `xnuloader`） |
 | **Stage 3：Adreno 840v2 GPU 与 iOS 26.6.2（`23G90`）用户态（纯内存）** | **实机验证通过** — Adreno 840v2 GPU 15 级 Bringup 一次全通（`chip 0x44050a31`，GMU/HFI/SQE/ZAP PAS 13/DCVS 160–1200 MHz）；**iOS 26.6.2（`23G90`）纯内存成功启动至 SpringBoard 桌面与 App 资源库**（USB 3.0 仅用 17.1 秒传输 3.6 GiB `system26-prune.apfs`、FIPSPOST 23/23 全通过、`4,971+` 帧 120 Hz 刷新、触控与按键可用、退出后干净返回 `xnuloader`） |
-| **Stage 4：Adreno Gen8（`0x44050a31`）Metal / Liquid Glass 与外设完善** | 下一步 — 适配 A8xx Metal 渲染后端（或 Turnip Vulkan `metal2vulkan` 桥接）以启用 Liquid Glass 毛玻璃材质（当前上游 `HakiosMetal.bundle` 仅含 A6xx `0x6030500` 表），并跟进 Wi-Fi / 蓝牙 / 音频 / 背光 |
+| **Stage 4：Adreno 840v2（`0x44050a31`）硬件 Metal 与 Liquid Glass** | **实机验证通过** — Mesa 26.2.5（`libhakios-air.dylib`，含 A8xx CCU/缓存屏障与 `pixlodenable` 修复）+ `metal_driver.m`（`HakiosMetal.bundle`）+ `RELEASE` 版 UEFI（`byron-usb-hakios-release.img`，彻底消除 `DwcGetNextEvent` 黑条）：**Liquid Glass 毛玻璃效果基本正常**，Adreno 840v2 峰值达 `9,461` 次提交 / 5 秒（平均 `180 µs`/次），`21,370+` 帧 120 Hz 刷新，`backboardd`/`SpringBoard` 零崩溃 |
+| **Stage 5：外设适配（Wi-Fi / 蓝牙 / 音频 / 震动 / 电池 / 背光）** | 下一步 — 逐项启用并实机验证 `board.dts` 中已映射的 SM8850 外设驱动 |
+
+## 硬件工作情况
+
+基于 **小米 17 Max（`byron`，SM8850）** 纯内存运行 **iOS 26.6.2（`23G90`）** 的实机硬件状态总览：
+
+| 子系统 | 硬件规格 | 当前状态 | 说明 |
+| --- | --- | --- | --- |
+| **CPU 与调频** | SM8850 Oryon（XNU 内 5× Oryon-M + 2× Oryon-L Prime；Core 0 归 `xnuloader`） | **正常工作** | 7/7 核心在线；SCMI 4.0 稳定拉满 Domain 0（3.63 GHz，lvl 27）与 Domain 1（4.40+ GHz，lvl 28） |
+| **内存与 DDR 带宽** | 16 GB LPDDR5X（XNU 可用窗口 `7935 MB`） | **正常工作** | RPMh DDR 带宽投票 `16383`（`ddr=2`），退出时自动恢复 `1024` |
+| **屏幕显示** | 1200×2608 120 Hz DSC OLED（`0xFC800000`） | **正常工作** | `MiniIOMobileFramebuffer` + `display-scan`（实测 ~121.4 Hz），实机连续跑通 `21,370+` 帧；`RELEASE` 版 UEFI 画面纯净无黑条 |
+| **GPU 与 Metal 加速** | Adreno 840v2（`0x44050a31`，Gen8.2.1） | **正常工作** | 内核 L1–L15（GMU/HFI/SQE/ZAP PAS 13/DCVS 160–1200 MHz）+ Mesa 26.2.5（`libhakios-air.dylib`）+ `HakiosMetal.bundle` 全通；**Liquid Glass 与桌面图标硬件渲染基本正常**，峰值 9,461 次 GPU 提交 / 5 秒，`backboardd` 零崩溃 |
+| **触控屏** | Synaptics S3910P（`synaptics,tcm-spi`，QUPv3 wrap4 SE0 / GPII 1） | **正常工作** | 1200×2608（18×39 阵面）9.6 MHz SPI + SMMU SMR 5/6，系统内正常滑动点击操作 |
+| **物理按键** | PMK8850 PON Gen3 + TLMM GPIO 101 | **正常工作** | 电源键、音量下、音量上通过 SPMI Arbiter v8 与 GPIO 正常工作 |
+| **实时时钟（RTC）** | PMK8850 RTC（`0x6100`） | **正常工作** | 启动自动读取并同步宿主机时间戳 |
+| **USB（引导传输）** | Qualcomm DWC3（`0xa600000`） | **正常工作** | `xnuloader` 支持 USB 3.0 超高速 fastboot，传输 3.6 GiB `system26-prune.apfs` 仅需 **17.1 秒**（~215 MB/s） |
+| **看门狗保护** | Qualcomm Haven Hypervisor 虚拟看门狗 | **正常工作** | 异常卡死或空闲超时可自动冷重启回原厂 Android |
+| **硬件背光（DCS）** | 面板 DCS `0x51`（最大值 `0x3fff`） | **暂未启用** | 当前 `backlight=0`（软件调光），保持 bootloader 进入时的屏幕亮度 |
+| **电池 / 电量计** | TI BQ27Z561（`0x55`）/ SC8585（`0x6e`） | **暂未启用** | 当前 `battery=0`，状态栏暂显示空电图标（长时间运行可能触发低电关机提示） |
+| **Wi-Fi** | WCN7860 "Peach v2"（`qcom,cnss-peach`，PCIe） | **暂未启用** | 当前 `wifi=0 pcie_wifi=0` |
+| **蓝牙** | WCN7860 "Ganges"（QUP3 SE5 UART） | **暂未启用** | 当前 `bt=0`（引脚与供电已在 `board.dts` 中映射） |
+| **音频（扬声器 / 麦克风）** | SM8850 ADSP + CS35L43 功放 + WCD939x 编解码器 | **暂未启用** | 当前 `adsp=0 sound=0 mic=0` |
+| **线性马达（震动）** | PMIH010x HV-Haptics（SPMI bus 1） | **暂未启用** | 当前 `haptic=0`（SPMI 总线与 LRA 参数已在 `board.dts` 中映射） |
+| **摄像头** | S5KHP9 / OV50M / IMX882 / OV32D40 | **暂未启用** | 当前 `cam=0 cam8850=0` |
+| **蜂窝基带** | SM8850 MPSS | **暂未启用** | 当前 `modem=0` |
+| **传感器** | ADSP / SSC 传感器 | **暂未启用** | 当前 `sensors=0` |
+| **UFS 存储** | 512 GB UFS 4.1（`ufshc@1d84000`） | **只读 / 纯内存模式** | UEFI `UFSDxe` 补丁已通；iOS 100% 驻留 RAM 运行，零写入物理分区 |
 
 ### Stage 1 实机点亮关键修复（SM8850 / `byron`）
 

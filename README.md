@@ -22,7 +22,34 @@ porting model and builds on SM8850 community bringup experience (`infiniti` /
 | **Stage 1: RAM-only UEFI + `loader.efi` USB fastboot** | **Verified on real hardware** — full DXE bringup → Project Silicium logo → `XNULOADER v3 \| UEFI recovery` (`1200×2608 @ 0xFC800000`, `watchdog enable=0`, `xnuloader` `18D1:D00D` USB fastboot + `get_staged` log OK) |
 | **Stage 2: XNU 12377 kernel + SMP + board drivers (RAM-only)** | **Verified on real hardware** — `Darwin Kernel Version 12377.121.6` booted over `xnuloader` (`7/7` SMP cores online, `7935 MB` RAM window, APFS ramdisk mounted, PID 1 `/sbin/launchd` shell reached; `display-scan` 121.4 Hz, `scmi-perf` domains 0/1 max level, `ddr-rpmh`, `buttons-pmic` 0/628 failed, `PMK8850 RTC`, and `Synaptics S3910` TouchComm SPI 1200×2608 all verified + clean return to `xnuloader`) |
 | **Stage 3: Adreno 840v2 GPU & iOS 26.6.2 (`23G90`) user space (RAM-only)** | **Verified on real hardware** — Adreno 840v2 L1–L15 bringup passed (`chip 0x44050a31`, GMU/HFI/SQE/ZAP PAS 13/DCVS 160–1200 MHz); **iOS 26.6.2 (`23G90`) booted purely in RAM to SpringBoard Home Screen & App Library** (3.6 GiB `system26-prune.apfs` staged in 17.1 s over USB 3.0, FIPSPOST 23/23 passed, `4,971+` framebuffer swaps @ 120 Hz, live Synaptics touch + buttons, clean return to `xnuloader`) |
-| **Stage 4: Adreno Gen8 (`0x44050a31`) Metal / Liquid Glass & Peripherals** | Next — A8xx Metal backend (or Turnip Vulkan `metal2vulkan` bridge) for Liquid Glass/vibrancy blur (current `HakiosMetal.bundle` targets A6xx `0x6030500`), plus Wi-Fi/BT/Audio/Backlight |
+| **Stage 4: Adreno 840v2 (`0x44050a31`) Hardware Metal & Liquid Glass** | **Verified on real hardware** — Mesa 26.2.5 (`libhakios-air.dylib` with A8xx CCU/cache barriers & `pixlodenable`) + `metal_driver.m` (`HakiosMetal.bundle`) + `RELEASE` UEFI (`byron-usb-hakios-release.img`, zero `DwcGetNextEvent` overlay): **Liquid Glass rendering working**, up to `9,461` GPU submissions / 5 s (`180 µs` avg), `21,370+` framebuffer swaps @ 120 Hz, `0` `backboardd`/`SpringBoard` crashes |
+| **Stage 5: Peripherals (Wi-Fi / BT / Audio / Haptics / Battery / Backlight)** | Next — enable and validate remaining SM8850 peripherals already mapped in `board.dts` |
+
+## Hardware Status
+
+Real-hardware bringup status on **Xiaomi 17 Max (`byron`, SM8850)** running **iOS 26.6.2 (`23G90`)** purely in RAM:
+
+| Subsystem | Hardware | Status | Notes |
+| --- | --- | --- | --- |
+| **CPU & Frequency** | SM8850 Oryon (`5× Oryon-M + 2× Oryon-L Prime` in XNU; Core 0 held by `xnuloader`) | **Working** | 7/7 SMP cores online; SCMI 4.0 boosts Domain 0 to 3.63 GHz (lvl 27) and Domain 1 to 4.40+ GHz (lvl 28) |
+| **Memory & DDR** | 16 GB LPDDR5X (`7935 MB` XNU RAM window) | **Working** | RPMh DDR bandwidth vote `16383` on `MC0`/`SH0` (`ddr=2`); cleanly restored to `1024` on exit |
+| **Display** | 1200×2608 120 Hz DSC AMOLED (`0xFC800000`) | **Working** | `MiniIOMobileFramebuffer` + `display-scan` (~121.4 Hz readout); `21,370+` swaps verified; clean screen with `RELEASE` UEFI |
+| **GPU & Metal** | Adreno 840v2 (`0x44050a31`, Gen8.2.1) | **Working** | Full L1–L15 kernel bringup (GMU/HFI/SQE/ZAP PAS 13/DCVS 160–1200 MHz) + Mesa 26.2.5 (`libhakios-air.dylib`) + `HakiosMetal.bundle`; **Liquid Glass & icons hardware-rendered**, up to 9,461 submissions / 5 s, 0 `backboardd` crashes |
+| **Touchscreen** | Synaptics S3910P (`synaptics,tcm-spi`, QUPv3 wrap4 SE0 / GPII 1) | **Working** | Live multi-touch at 1200×2608 (18×39 sensor) over 9.6 MHz SPI + SMMU SMR 5/6 |
+| **Physical Buttons** | PMK8850 PON Gen3 + TLMM GPIO 101 | **Working** | Power, Volume Down, and Volume Up via SPMI Arbiter v8 + GPIO |
+| **RTC** | PMK8850 RTC (`0x6100`) | **Working** | Read at boot; wall-clock offset synced with host epoch |
+| **USB (Loader)** | Qualcomm DWC3 (`0xa600000`) | **Working** | USB 3.0 Super-Speed fastboot in `xnuloader`; stages 3.6 GiB `system26-prune.apfs` in **17.1 s** (~215 MB/s) |
+| **Watchdog** | Qualcomm Haven Hypervisor virtual WDT | **Working** | Keeps device recoverable; dead-man switch safely cold-reboots back to Android when idle |
+| **Backlight (Hardware DCS)** | Panel DCS `0x51` (`0x3fff` max) | **Not enabled yet** | `backlight=0` (software dimming); panel stays at bootloader brightness |
+| **Battery / Fuel Gauge** | TI BQ27Z561 (`0x55`) / SC8585 (`0x6e`) | **Not enabled yet** | `battery=0`; iOS shows empty battery icon until enabled |
+| **Wi-Fi** | WCN7860 "Peach v2" (`qcom,cnss-peach`, PCIe) | **Not enabled yet** | `wifi=0 pcie_wifi=0` |
+| **Bluetooth** | WCN7860 "Ganges" (QUP3 SE5 UART) | **Not enabled yet** | `bt=0` (pins/supplies mapped in `board.dts`) |
+| **Audio (Speakers / Mic)** | SM8850 ADSP + CS35L43 amps + WCD939x codec | **Not enabled yet** | `adsp=0 sound=0 mic=0` |
+| **Haptics** | PMIH010x HV-Haptics (SPMI bus 1) | **Not enabled yet** | `haptic=0` (SPMI bus 1 / LRA params mapped in `board.dts`) |
+| **Cameras** | S5KHP9 / OV50M / IMX882 / OV32D40 | **Not enabled yet** | `cam=0 cam8850=0` |
+| **Cellular Modem** | SM8850 MPSS | **Not enabled yet** | `modem=0` |
+| **Sensors** | ADSP / SSC sensors | **Not enabled yet** | `sensors=0` |
+| **UFS Storage** | 512 GB UFS 4.1 (`ufshc@1d84000`) | **Read-only / RAM-only** | UEFI `UFSDxe` patched and working; iOS runs 100% in RAM with zero writes to phone storage |
 
 ### Key Stage 1 Bringup Fixes (SM8850 / `byron`)
 
