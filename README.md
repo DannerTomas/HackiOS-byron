@@ -1,107 +1,138 @@
 # HakiOS / HackiOS on Xiaomi 17 Max (`byron`)
 
+**English** | [简体中文](README_zh-CN.md)
+
 Porting workspace for bringing **HakiOS / HackiOS** (Apple's XNU kernel plus a
 Darwin user space laid out from an IPSW) to the **Xiaomi 17 Max**, codename
-`byron`, model `2605EPN8EC` (Qualcomm SM8850 "Canoe", Adreno 840v2).
+`byron`, model `2605EPN8EC` (Qualcomm SM8850 "Canoe", Adreno 840v2, 1200×2608
+120 Hz DSC display).
 
 The work follows the [HakiOS](https://github.com/oosexgang/hakios-xnu-kernel)
-porting model and borrows heavily from the SM8850 Xiaomi 17 (`pudding`) and
-Redmi K90 Pro Max (`myron`) community ports. The first target is a **RAM-only
-UEFI + loader boot** (`fastboot boot`), with no partition writes.
+porting model and builds on SM8850 community bringup experience (`infiniti` /
+`pudding` / `myron`). All early bringup stages run **RAM-only** via
+`fastboot boot` with zero writes to phone storage.
 
 ## Status
 
-| Item | State |
+| Stage / Item | State |
 | --- | --- |
-| Phone identity / hardware inventory | captured; see `docs/hardware-byron.md` |
-| HakiOS board package (`board.dts`, `soc.dtsi`) | written; `tools/boards.py check` passes |
-| Mu-Silicium UEFI package for byron | written; memory map validated |
-| UEFI / loader build | **pending**; needs the Linux/WSL build environment |
-| First `fastboot boot` | not attempted |
-| Kernel / Darwin user space | not started |
+| Hardware inventory & reserved-memory audit | **Done** — 50/50 reserved ranges covered, 0 overlaps ([`docs/hardware-byron.md`](docs/hardware-byron.md)) |
+| HakiOS board package (`board.dts`, `soc.dtsi`) | **Done** — `tools/boards.py check` passes |
+| Mu-Silicium UEFI (`byronPkg`) + DXE patcher | **Done** — both `DEBUG` and `RELEASE` builds pass (`tools/patch_byron_dxe.py`, `tools/pack_byron_boot.py`) |
+| **Stage 1: RAM-only UEFI + `loader.efi` USB fastboot** | **Verified on real hardware** — full DXE bringup → Project Silicium logo → `XNULOADER v3 \| UEFI recovery` (`1200×2608 @ 0xFC800000`, `watchdog enable=0`, `xnuloader` `18D1:D00D` USB fastboot + `get_staged` log OK) |
+| **Stage 2: XNU kernel build & RAM-only boot** | **In progress** |
+| Stage 3: Darwin user space / iOS 26.6.2 (`23G90`) | Pending Stage 2 |
 
-The UEFI memory map was checked against byron's own `reserved-memory`:
-**50 reserved ranges, 0 uncovered** (see `docs/hardware-byron.md`).
+### Key Stage 1 Bringup Fixes (SM8850 / `byron`)
+
+- **SMMUv2 handoff (`PlatformSecLib`)**: Enabled `ArmSmmuDetach` while
+  preserving all 11 `NAMEDNODE_Display` MDP stream IDs, clearing stale ABL
+  SMRGs (e.g. UFS `0x60`, USB0 `0x40`) so `HALIOMMU` does not create duplicate
+  SMR entries (`MULTI-HIT` DMA fault).
+- **XPU-locked SPMI guard (`SpmiGuardDxe`)**: Wraps Qualcomm `SPMI` protocol
+  calls so XPU-protected channels fail gracefully instead of causing synchronous
+  aborts during `SPSSDxe` / `UsbConfigDxe`.
+- **Vendor DXE binary patcher (`tools/patch_byron_dxe.py`)**: Deterministic,
+  opcode-verified patcher generating `.patched.efi` locally without modifying
+  stock binaries:
+  - `UFSDxe`: exit UniPro HIBERN8 before `DME_PEER_GET(0x0002)`, ignore stale
+    software hibern8 state, and wake W-LU `0xD0` via `START STOP UNIT` (Active).
+  - `TzDxeLA`: mark `LoadSecureAppsDone = 1` to avoid reloading TA apps on
+    chainloaded boot.
+  - `UsbConfigDxe`: skip `HAL_IOMMU` `"USB0"` detach during handoff.
+  - `ButtonsDxe`: map scan code `0x102` → Enter (`0x0d`).
+- **SMBIOS / `DDRInfoDxe` ABI mismatch (`byron.dsc`)**: SM8850 `DDRInfoDxe`
+  exposes protocol revision `0x80000` with shifted vtable slots relative to
+  rev `0x70000` `EFIDDRGetConfig.h`; switching `SmBiosTableLib` to
+  `SmBiosTableLibNull` prevents stack corruption in `SmBiosTableDxe`.
+- **Read-only Stage 1 safety**: `XnuLoader` and `loader.efi`
+  (`-DLOADER_NO_LOGDUMP_WRITE`) keep all logs in RAM; nothing is written to UFS.
 
 ## Layout
 
-```
+```text
 .
 ├── device/
 │   ├── hakios/byron/          HakiOS device package: board.dts, soc.dtsi, notes
-│   └── uefi/byron/            Mu-Silicium platform package (source only)
+│   └── uefi/byron/            Mu-Silicium platform package (byronPkg, source only)
 ├── docs/
-│   ├── hardware-byron.md      sanitized hardware notes
-│   └── porting-plan.md        build order, first-boot plan, open items
+│   ├── hardware-byron.md      sanitized hardware & memory-map notes
+│   └── porting-plan.md        WSL build instructions, Stage 1–5 roadmap
 ├── scripts/
-│   └── check-privacy.py       refuses to commit device-identifying material
-├── tools/                     FDT/DTBO parsers, memory-map checker, generators
-├── .gitignore                 private dumps, firmware, images, upstream clones
-└── README.md
+│   ├── check-privacy.py       refuses to commit device-identifying material
+│   └── install-hooks.sh       installs the local pre-commit privacy hook
+├── tools/
+│   ├── patch_byron_dxe.py     deterministic SM8850 vendor DXE patcher
+│   ├── pack_byron_boot.py     Android boot v0 packer & verifier (BootShim + FD + XNUP + DTB)
+│   ├── check_reserved_ranges.py  UEFI MemoryMapLib vs reserved-memory validator
+│   └── ...                    FDT/DTBO parsers and helpers
+├── .gitignore                 ignores private dumps, firmware, images, upstream clones
+├── README.md
+└── README_zh-CN.md
 ```
 
-`upstream/` (cloned HakiOS / Mu-Silicium bases), `device-dump/` (everything
-pulled from the phone) and `notes/` are **local only** and ignored. They are
-needed for a build but must never be pushed.
+`upstream/` (cloned HakiOS / Mu-Silicium trees), `device-dump/` (everything
+pulled from the phone) and `notes/` are **local only** and gitignored. They are
+required locally for builds but must never be pushed.
 
 ## Privacy rule
 
-This repository intentionally contains **no unit-specific fingerprint**:
+This repository intentionally contains **no unit-specific fingerprint** and **no
+proprietary vendor binaries**:
 
 - no serial number, IMEI/MEID, Wi-Fi or Bluetooth MAC address;
 - no panel cell ID / OLED write-protection data;
 - no exact build fingerprint or system identity string;
-- no live DTB/DTS, props dump, boot/vendor_boot image, modem/bluetooth image or
-  vendor firmware.
+- no live DTB/DTS, props dump, boot/vendor_boot image, modem/bluetooth image, or
+  vendor `.efi`/`.depex` firmware.
 
-Those stay in `device-dump/` and are gitignored. Before committing, run:
+Before committing, run:
 
 ```sh
 python3 scripts/check-privacy.py
 ```
 
-It checks the staged file list and the staged contents for private paths, MAC
-addresses and the usual serial/identity property names. Install the tracked
-pre-commit hook once per clone:
+Install the tracked pre-commit hook once per clone:
 
 ```sh
 sh scripts/install-hooks.sh
 ```
 
-The hook runs the same check on every commit.
+## Build & Boot Overview
 
-## Build plan
+1. Set up WSL2 + Ubuntu 24.04 with `clang-19`/`20`, `lld`, `nasm`, `dtc`, and
+   `theos` + `iPhoneOS16.5.sdk`.
+2. Patch local `byron` vendor DXEs with `tools/patch_byron_dxe.py` and build
+   `SILICIUM_UEFI.fd` (`DEBUG` or `RELEASE`) from `device/uefi/byron`.
+3. Build HakiOS `loader.efi` (with `-DLOADER_NO_LOGDUMP_WRITE` for Stage 1
+   RAM-only testing) and pack `BootShim + SILICIUM_UEFI.fd + byron-usb.payload +
+   device-tree.dtb` via `tools/pack_byron_boot.py`.
+4. Boot purely in RAM:
+   ```powershell
+   adb reboot bootloader
+   fastboot boot device-dump\build\uefi\byron-usb-hakios.img
+   fastboot -s xnuloader get_staged xnuloader-log.txt
+   ```
+5. Next (Stage 2): build the HakiOS XNU kernel for `byron` and boot it in RAM
+   over `xnuloader` USB fastboot.
 
-1. Enable WSL2 + Ubuntu 24.04 (this machine has the Windows features enabled;
-   a reboot is pending).
-2. Install clang 19+/20, lld, theos + `iPhoneOS16.5.sdk`, Mu-Silicium build
-   dependencies.
-3. Build the byron UEFI (`SILICIUM_UEFI.fd`) from the `device/uefi/byron`
-   package and the phone's own DTB (supplied locally, never committed).
-4. Build the HakiOS loader with the default `PAYLOAD_BASE=0xF0000000`; pack
-   `BootShim + UEFI + loader` into a boot image with
-   `arch/arm64/boot/mkboot.py --board byron`.
-5. `fastboot boot` the image and confirm the framebuffer/menu. No writes.
-6. Only after that: kernel, Darwin image, drivers, dual-boot.
-
-Details and the exact commands are in [`docs/porting-plan.md`](docs/porting-plan.md).
+Full step-by-step commands are documented in [`docs/porting-plan.md`](docs/porting-plan.md).
 
 ## Target
 
-- First verified target: **iOS 26.6.2 (23G90)**, arm64e, matching the K90
-  reference port.
-- The board package follows HakiOS' device-package format, so the same package
-  can also be built against the Linux HakiOS tree without macOS. The K90
-  Xcode-only workflow is not used as the base.
+- Target Darwin / iOS userland: **iOS 26.6.2 (23G90)**, arm64e, matching the
+  SM8850 community reference ports.
+- Uses HakiOS' Linux-buildable device-package layout (`board.dts` + `soc.dtsi`),
+  requiring no macOS host.
 
 ## Licensing
 
-- The HakiOS board-package text follows the upstream HakiOS/MIT terms and the
+- The HakiOS board-package text follows upstream HakiOS/MIT terms, and
   XNU-derived parts keep APSL 2.0.
 - The Mu-Silicium platform package follows BSD-2-Clause-Patent.
-- No Apple file, vendor firmware or phone-specific binary is distributed here.
-  You supply your own IPSW and firmware from your own device.
+- No Apple file, vendor firmware, or phone-specific binary is distributed here;
+  supply your own IPSW and firmware from your own device.
 
-HakiOS is an independent research project, not affiliated with Apple, Qualcomm
-or Xiaomi. "Apple", "iOS", "XNU" and "iPhone" are named only to describe what
+HakiOS is an independent research project, not affiliated with Apple, Qualcomm,
+or Xiaomi. "Apple", "iOS", "XNU", and "iPhone" are named only to describe what
 the code works with.
