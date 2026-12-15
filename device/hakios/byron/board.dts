@@ -53,8 +53,8 @@
 		type = "dcs";
 		panel-mode = "command";
 		min = <7>;
-		max = <0x3fff>;
-		restore = <608>;
+		max = <0x1fff>;
+		restore = <0x394>;
 		bytes = <2>;
 		byte-order = "msb-first";
 	};

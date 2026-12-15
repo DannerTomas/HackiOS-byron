@@ -17,7 +17,7 @@
 | **Stage 2：XNU 12377 内核 + 多核 + 板级驱动（纯内存）** | **实机验证通过** — `Darwin Kernel Version 12377.121.6` 通过 `xnuloader` 启动成功（`7/7` SMP 核心在线、`7935 MB` 内存窗口、挂载 APFS ramdisk 并运行 PID 1 `/sbin/launchd`；`display-scan` 121.4 Hz、`scmi-perf` 双集群满频、`ddr-rpmh`、`buttons-pmic` 628/628 零失败、`PMK8850 RTC`、`Synaptics S3910` 触控 SPI 1200×2608 全部实机跑通并干净返回 `xnuloader`） |
 | **Stage 3：Adreno 840v2 GPU 与 iOS 26.6.2（`23G90`）用户态（纯内存）** | **实机验证通过** — Adreno 840v2 GPU 15 级 Bringup 一次全通（`chip 0x44050a31`，GMU/HFI/SQE/ZAP PAS 13/DCVS 160–1200 MHz）；**iOS 26.6.2（`23G90`）纯内存成功启动至 SpringBoard 桌面与 App 资源库**（USB 3.0 仅用 17.1 秒传输 3.6 GiB `system26-prune.apfs`、FIPSPOST 23/23 全通过、`4,971+` 帧 120 Hz 刷新、触控与按键可用、退出后干净返回 `xnuloader`） |
 | **Stage 4：Adreno 840v2（`0x44050a31`）硬件 Metal 与 Liquid Glass** | **实机验证通过** — Mesa 26.2.5（`libhakios-air.dylib`，含 A8xx CCU/缓存屏障与 `pixlodenable` 修复）+ `metal_driver.m`（`HakiosMetal.bundle`）+ `RELEASE` 版 UEFI（`byron-usb-hakios-release.img`，彻底消除 `DwcGetNextEvent` 黑条）：**Liquid Glass 毛玻璃效果基本正常**，Adreno 840v2 峰值达 `9,461` 次提交 / 5 秒（平均 `180 µs`/次），`21,370+` 帧 120 Hz 刷新，`backboardd`/`SpringBoard` 零崩溃 |
-| **Stage 5：外设适配（Wi-Fi / 蓝牙 / 音频 / 震动 / 电池 / 背光）** | 下一步 — 逐项启用并实机验证 `board.dts` 中已映射的 SM8850 外设驱动 |
+| **Stage 5：外设适配（背光 / 蓝牙 / 震动 / ADSP / 温控）** | **进行中（Stage 5a+5b 65 秒实机诊断日志全通）** — MIPI DCS 硬件背光（`7..8191`）+ iOS 26 `CFDictionary` 亮度滑块 + `BLSHBacklightOSInterfaceProvider` 电源键息屏/亮屏；WCN7860 蓝牙（`gngbtfw20.mbn` + `gngbtnv20.bin` + `HCI_Reset` + `BlueTool` shim + `bluetoothd` `state On`）；SM8850 双镜像 ADSP（`adsp_dtb` PAS `0x24` + `adsp` PAS `1` + GLINK `IPCRTR`/`adsp_apps` + GPR/SPF 11 项音频服务上线）；PMIH010x 线性马达（`/dev/hakios-haptic` + `AHSFirmwareReadyNotifier`）；待机温度降至 `45–48 °C`（`ddr=0`、`gpu_perf_max=11`、`scmi_perf=3`） |
 
 ## 硬件工作情况
 
@@ -25,24 +25,26 @@
 
 | 子系统 | 硬件规格 | 当前状态 | 说明 |
 | --- | --- | --- | --- |
-| **CPU 与调频** | SM8850 Oryon（XNU 内 5× Oryon-M + 2× Oryon-L Prime；Core 0 归 `xnuloader`） | **正常工作** | 7/7 核心在线；SCMI 4.0 稳定拉满 Domain 0（3.63 GHz，lvl 27）与 Domain 1（4.40+ GHz，lvl 28） |
-| **内存与 DDR 带宽** | 16 GB LPDDR5X（XNU 可用窗口 `7935 MB`） | **正常工作** | RPMh DDR 带宽投票 `16383`（`ddr=2`），退出时自动恢复 `1024` |
+| **CPU 与调频** | SM8850 Oryon（XNU 内 5× Oryon-M + 2× Oryon-L Prime；Core 0 归 `xnuloader`） | **正常工作** | 7/7 核心在线；`scmi_perf=3` 动态调频 + PSCI retention（`787–2361 MHz` / `883–2112 MHz` 封顶 + 65 °C 阶梯温控）；实机待机核心温度 **45.3–47.5 °C** |
+| **内存与 DDR 带宽** | 16 GB LPDDR5X（XNU 可用窗口 `7935 MB`） | **正常工作** | `ddr=0` 交由 Adreno GMU 动态按需投票，彻底消除常驻满频发热 |
 | **屏幕显示** | 1200×2608 120 Hz DSC OLED（`0xFC800000`） | **正常工作** | `MiniIOMobileFramebuffer` + `display-scan`（实测 ~121.4 Hz），实机连续跑通 `21,370+` 帧；`RELEASE` 版 UEFI 画面纯净无黑条 |
-| **GPU 与 Metal 加速** | Adreno 840v2（`0x44050a31`，Gen8.2.1） | **正常工作** | 内核 L1–L15（GMU/HFI/SQE/ZAP PAS 13/DCVS 160–1200 MHz）+ Mesa 26.2.5（`libhakios-air.dylib`）+ `HakiosMetal.bundle` 全通；**Liquid Glass 与桌面图标硬件渲染基本正常**，峰值 9,461 次 GPU 提交 / 5 秒，`backboardd` 零崩溃 |
+| **GPU 与 Metal 加速** | Adreno 840v2（`0x44050a31`，Gen8.2.1） | **正常工作** | 内核 L1–L15（GMU/HFI/SQE/ZAP PAS 13/DCVS `160–646 MHz`，`gpu_perf_max=11`）+ Mesa 26.2.5（`libhakios-air.dylib`）+ `HakiosMetal.bundle`（含 `YCbCr 420` 软转与 PNG 快照修复）；**Liquid Glass 与应用打开彻底正常**，`backboardd`/`SpringBoard` 零崩溃 |
 | **触控屏** | Synaptics S3910P（`synaptics,tcm-spi`，QUPv3 wrap4 SE0 / GPII 1） | **正常工作** | 1200×2608（18×39 阵面）9.6 MHz SPI + SMMU SMR 5/6，系统内正常滑动点击操作 |
 | **物理按键** | PMK8850 PON Gen3 + TLMM GPIO 101 | **正常工作** | 电源键、音量下、音量上通过 SPMI Arbiter v8 与 GPIO 正常工作 |
 | **实时时钟（RTC）** | PMK8850 RTC（`0x6100`） | **正常工作** | 启动自动读取并同步宿主机时间戳 |
 | **USB（引导传输）** | Qualcomm DWC3（`0xa600000`） | **正常工作** | `xnuloader` 支持 USB 3.0 超高速 fastboot，传输 3.6 GiB `system26-prune.apfs` 仅需 **17.1 秒**（~215 MB/s） |
 | **看门狗保护** | Qualcomm Haven Hypervisor 虚拟看门狗 | **正常工作** | 异常卡死或空闲超时可自动冷重启回原厂 Android |
-| **硬件背光（DCS）** | 面板 DCS `0x51`（最大值 `0x3fff`） | **暂未启用** | 当前 `backlight=0`（软件调光），保持 bootloader 进入时的屏幕亮度 |
-| **电池 / 电量计** | TI BQ27Z561（`0x55`）/ SC8585（`0x6e`） | **暂未启用** | 当前 `battery=0`，状态栏暂显示空电图标（长时间运行可能触发低电关机提示） |
-| **Wi-Fi** | WCN7860 "Peach v2"（`qcom,cnss-peach`，PCIe） | **暂未启用** | 当前 `wifi=0 pcie_wifi=0` |
-| **蓝牙** | WCN7860 "Ganges"（QUP3 SE5 UART） | **暂未启用** | 当前 `bt=0`（引脚与供电已在 `board.dts` 中映射） |
-| **音频（扬声器 / 麦克风）** | SM8850 ADSP + CS35L43 功放 + WCD939x 编解码器 | **暂未启用** | 当前 `adsp=0 sound=0 mic=0` |
-| **线性马达（震动）** | PMIH010x HV-Haptics（SPMI bus 1） | **暂未启用** | 当前 `haptic=0`（SPMI 总线与 LRA 参数已在 `board.dts` 中映射） |
-| **摄像头** | S5KHP9 / OV50M / IMX882 / OV32D40 | **暂未启用** | 当前 `cam=0 cam8850=0` |
-| **蜂窝基带** | SM8850 MPSS | **暂未启用** | 当前 `modem=0` |
-| **传感器** | ADSP / SSC 传感器 | **暂未启用** | 当前 `sensors=0` |
+| **硬件背光与息屏/亮屏** | 面板 MIPI DCS `0x51`（`7..8191`，2 字节大端，Command 模式） | **诊断日志全通（待交互复测）** | `backlight=2` 已接管 DSI `0x9ac0000` v2.10；`libhakios-brightness.dylib` 已适配 iOS 26 `DisplayBrightness` `CFDictionary` 并启用 `CBBrightnessControlAvailable`；`libhakios-backlight.dylib` 已适配 `BLSHBacklightOSInterfaceProvider`（`v@:qd`）修复按电源键卡死 |
+| **蓝牙** | WCN7860 "Ganges"（QUP3 SE5 UART `0x1994000`） | **诊断日志全通（待交互扫描配对）** | `bt=2` + `exec_swap=BlueTool:/hakios/bin/bluetool`：7 路供电 + `C1A_E0` + AOP QMP + `gngbtfw20.mbn`（1374/1374）+ `gngbtnv20.bin`（57/57）+ H4 帧头过滤 QCA 诊断 ACL 包（`0x0edc`）+ `HCI_Reset` + Skywalk 管道接入 `bluetoothd`（`state On`） |
+| **线性马达（震动）** | PMIH010x HV-Haptics（`HAP530_HV`，SPMI bus 1 `0x7f0/0x7f1/0x7f2`） | **驱动与通道就绪（待交互手感验证）** | `haptic=5`：三通道全部可写、`cal_done=1`、`fault=0`、`hpwr=0x3`、`AHSFirmwareReadyNotifier` 已注册且 `/dev/hakios-haptic` 已被 `audiomxd` 打开 |
+| **ADSP（音频 DSP）** | SM8850 双镜像 PAS（`adsp_dtb` `0x24` + `adsp` `1`） | **正常工作** | `adsp=1`：TrustZone 双镜像验签通过并在 5.1 秒内上线，GLINK `IPCRTR`/`adsp_apps` 联通、11 个 QRTR 服务与 GPR/SPF 音频服务就绪，退出干净关闭 |
+| **麦克风** | WCD939x（VA SoundWire v2.0 `0x7630000`，复位 GPIO 161） | **待启用（Stage 5c）** | 真机设备树参数与 `mic_wcd939x.c` 100% 匹配，ADSP GPR/SPF 已就绪 |
+| **扬声器** | 双 NXP TFA98xx（`i2c13@1980000`，`0x34`/`0x35`） | **暂不支持** | `byron` 采用 NXP TFA98xx（非 Cirrus CS35L43），需单独编写功放驱动 |
+| **电池 / 电量计** | SM8850 SOCCP `PMIC_RTR_SOCCP_APPS` / TI BQ27Z561 | **暂不支持** | SM8850 已将 `pmic_glink` 从 ADSP 迁至 SOCCP（`PMIC_RTR_SOCCP_APPS`），ADSP 不再提供 `PMIC_RTR_ADSP_APPS` |
+| **Wi-Fi** | WCN7860 "Peach v2"（`qcom,cnss-peach`，PCIe） | **暂未跑通** | `wifi=0 pcie_wifi=0`（SM8850 PCIe0 bringup 存在 SError 待排查） |
+| **摄像头** | S5KHP9 / OV50M / IMX882 / OV32D40 | **暂未启用** | `cam=0 cam8850=0` |
+| **蜂窝基带** | SM8850 MPSS | **暂未启用** | `modem=0` |
+| **传感器** | ADSP / SSC 传感器 | **暂未启用** | `sensors=0` |
 | **UFS 存储** | 512 GB UFS 4.1（`ufshc@1d84000`） | **只读 / 纯内存模式** | UEFI `UFSDxe` 补丁已通；iOS 100% 驻留 RAM 运行，零写入物理分区 |
 
 ### Stage 1 实机点亮关键修复（SM8850 / `byron`）

@@ -23,7 +23,7 @@ porting model and builds on SM8850 community bringup experience (`infiniti` /
 | **Stage 2: XNU 12377 kernel + SMP + board drivers (RAM-only)** | **Verified on real hardware** — `Darwin Kernel Version 12377.121.6` booted over `xnuloader` (`7/7` SMP cores online, `7935 MB` RAM window, APFS ramdisk mounted, PID 1 `/sbin/launchd` shell reached; `display-scan` 121.4 Hz, `scmi-perf` domains 0/1 max level, `ddr-rpmh`, `buttons-pmic` 0/628 failed, `PMK8850 RTC`, and `Synaptics S3910` TouchComm SPI 1200×2608 all verified + clean return to `xnuloader`) |
 | **Stage 3: Adreno 840v2 GPU & iOS 26.6.2 (`23G90`) user space (RAM-only)** | **Verified on real hardware** — Adreno 840v2 L1–L15 bringup passed (`chip 0x44050a31`, GMU/HFI/SQE/ZAP PAS 13/DCVS 160–1200 MHz); **iOS 26.6.2 (`23G90`) booted purely in RAM to SpringBoard Home Screen & App Library** (3.6 GiB `system26-prune.apfs` staged in 17.1 s over USB 3.0, FIPSPOST 23/23 passed, `4,971+` framebuffer swaps @ 120 Hz, live Synaptics touch + buttons, clean return to `xnuloader`) |
 | **Stage 4: Adreno 840v2 (`0x44050a31`) Hardware Metal & Liquid Glass** | **Verified on real hardware** — Mesa 26.2.5 (`libhakios-air.dylib` with A8xx CCU/cache barriers & `pixlodenable`) + `metal_driver.m` (`HakiosMetal.bundle`) + `RELEASE` UEFI (`byron-usb-hakios-release.img`, zero `DwcGetNextEvent` overlay): **Liquid Glass rendering working**, up to `9,461` GPU submissions / 5 s (`180 µs` avg), `21,370+` framebuffer swaps @ 120 Hz, `0` `backboardd`/`SpringBoard` crashes |
-| **Stage 5: Peripherals (Wi-Fi / BT / Audio / Haptics / Battery / Backlight)** | Next — enable and validate remaining SM8850 peripherals already mapped in `board.dts` |
+| **Stage 5: Peripherals (Backlight / BT / Haptics / ADSP / Thermal)** | **In progress (Stage 5a+5b kernel & daemon verified in 65 s diag log)** — MIPI DCS hardware backlight (`7..8191`) + iOS 26 `CFDictionary` slider + `BLSHBacklightOSInterfaceProvider` sleep/wake; WCN7860 Bluetooth (`gngbtfw20.mbn` + `gngbtnv20.bin` + `HCI_Reset` + `BlueTool` shim + `bluetoothd` `state On`); SM8850 dual-image ADSP (`adsp_dtb` PAS `0x24` + `adsp` PAS `1` + GLINK `IPCRTR`/`adsp_apps` + GPR/SPF 11 services); PMIH010x HV-Haptics (`/dev/hakios-haptic` + `AHSFirmwareReadyNotifier`); idle die temps `45–48 °C` (`ddr=0`, `gpu_perf_max=11`, `scmi_perf=3`) |
 
 ## Hardware Status
 
@@ -31,21 +31,23 @@ Real-hardware bringup status on **Xiaomi 17 Max (`byron`, SM8850)** running **iO
 
 | Subsystem | Hardware | Status | Notes |
 | --- | --- | --- | --- |
-| **CPU & Frequency** | SM8850 Oryon (`5× Oryon-M + 2× Oryon-L Prime` in XNU; Core 0 held by `xnuloader`) | **Working** | 7/7 SMP cores online; SCMI 4.0 boosts Domain 0 to 3.63 GHz (lvl 27) and Domain 1 to 4.40+ GHz (lvl 28) |
-| **Memory & DDR** | 16 GB LPDDR5X (`7935 MB` XNU RAM window) | **Working** | RPMh DDR bandwidth vote `16383` on `MC0`/`SH0` (`ddr=2`); cleanly restored to `1024` on exit |
+| **CPU & Frequency** | SM8850 Oryon (`5× Oryon-M + 2× Oryon-L Prime` in XNU; Core 0 held by `xnuloader`) | **Working** | 7/7 SMP cores online; `scmi_perf=3` dynamic governor + PSCI retention (`787–2361 MHz` / `883–2112 MHz` caps, 65 °C thermal stepping); idle die temps **45.3–47.5 °C** |
+| **Memory & DDR** | 16 GB LPDDR5X (`7935 MB` XNU RAM window) | **Working** | `ddr=0` dynamic GMU bandwidth voting (avoiding permanent max-LPDDR5X heat) |
 | **Display** | 1200×2608 120 Hz DSC AMOLED (`0xFC800000`) | **Working** | `MiniIOMobileFramebuffer` + `display-scan` (~121.4 Hz readout); `21,370+` swaps verified; clean screen with `RELEASE` UEFI |
-| **GPU & Metal** | Adreno 840v2 (`0x44050a31`, Gen8.2.1) | **Working** | Full L1–L15 kernel bringup (GMU/HFI/SQE/ZAP PAS 13/DCVS 160–1200 MHz) + Mesa 26.2.5 (`libhakios-air.dylib`) + `HakiosMetal.bundle`; **Liquid Glass & icons hardware-rendered**, up to 9,461 submissions / 5 s, 0 `backboardd` crashes |
+| **GPU & Metal** | Adreno 840v2 (`0x44050a31`, Gen8.2.1) | **Working** | Full L1–L15 kernel bringup (GMU/HFI/SQE/ZAP PAS 13/DCVS `160–646 MHz` with `gpu_perf_max=11`) + Mesa 26.2.5 (`libhakios-air.dylib`) + `HakiosMetal.bundle` (incl. `YCbCr 420` fallback + PNG snapshots); **Liquid Glass & app launches working**, 0 `backboardd`/`SpringBoard` crashes |
 | **Touchscreen** | Synaptics S3910P (`synaptics,tcm-spi`, QUPv3 wrap4 SE0 / GPII 1) | **Working** | Live multi-touch at 1200×2608 (18×39 sensor) over 9.6 MHz SPI + SMMU SMR 5/6 |
 | **Physical Buttons** | PMK8850 PON Gen3 + TLMM GPIO 101 | **Working** | Power, Volume Down, and Volume Up via SPMI Arbiter v8 + GPIO |
 | **RTC** | PMK8850 RTC (`0x6100`) | **Working** | Read at boot; wall-clock offset synced with host epoch |
 | **USB (Loader)** | Qualcomm DWC3 (`0xa600000`) | **Working** | USB 3.0 Super-Speed fastboot in `xnuloader`; stages 3.6 GiB `system26-prune.apfs` in **17.1 s** (~215 MB/s) |
 | **Watchdog** | Qualcomm Haven Hypervisor virtual WDT | **Working** | Keeps device recoverable; dead-man switch safely cold-reboots back to Android when idle |
-| **Backlight (Hardware DCS)** | Panel DCS `0x51` (`0x3fff` max) | **Not enabled yet** | `backlight=0` (software dimming); panel stays at bootloader brightness |
-| **Battery / Fuel Gauge** | TI BQ27Z561 (`0x55`) / SC8585 (`0x6e`) | **Not enabled yet** | `battery=0`; iOS shows empty battery icon until enabled |
-| **Wi-Fi** | WCN7860 "Peach v2" (`qcom,cnss-peach`, PCIe) | **Not enabled yet** | `wifi=0 pcie_wifi=0` |
-| **Bluetooth** | WCN7860 "Ganges" (QUP3 SE5 UART) | **Not enabled yet** | `bt=0` (pins/supplies mapped in `board.dts`) |
-| **Audio (Speakers / Mic)** | SM8850 ADSP + CS35L43 amps + WCD939x codec | **Not enabled yet** | `adsp=0 sound=0 mic=0` |
-| **Haptics** | PMIH010x HV-Haptics (SPMI bus 1) | **Not enabled yet** | `haptic=0` (SPMI bus 1 / LRA params mapped in `board.dts`) |
+| **Backlight & Sleep/Wake** | Panel MIPI DCS `0x51` (`7..8191`, 2-byte MSB-first, command mode) | **Verified in diag (awaiting live UI check)** | `backlight=2`: DSI `0x9ac0000` v2.10 takes panel brightness cleanly; `libhakios-brightness.dylib` parses iOS 26 `DisplayBrightness` `CFDictionary` + sets `CBBrightnessControlAvailable=YES`; `libhakios-backlight.dylib` hooks `BLSHBacklightOSInterfaceProvider` (`v@:qd`) for power-button sleep/wake |
+| **Bluetooth** | WCN7860 "Ganges" (QUP3 SE5 UART `0x1994000`) | **Verified in diag (awaiting live scan/pair)** | `bt=2` + `exec_swap=BlueTool:/hakios/bin/bluetool`: all 7 supplies + `C1A_E0` + AOP QMP + `gngbtfw20.mbn` (1374/1374) + `gngbtnv20.bin` (57/57) + framed H4 QCA diag ACL (`0x0edc`) skip + `HCI_Reset` + Skywalk `com.apple.uart.sk.bluetooth` connected by `bluetoothd` (`state On`) |
+| **Haptics** | PMIH010x HV-Haptics (`HAP530_HV`, SPMI bus 1 `0x7f0/0x7f1/0x7f2`) | **Initialized (awaiting live tap feel)** | `haptic=5`: all 3 SPMI channels writable, `cal_done=1`, `fault=0`, `hpwr=0x3`, `AHSFirmwareReadyNotifier` published, `/dev/hakios-haptic` opened by `audiomxd` |
+| **ADSP (Audio DSP)** | SM8850 Dual-Image PAS (`adsp_dtb` `0x24` + `adsp` `1`) | **Working** | `adsp=1`: TrustZone auth + boot in 5.1 s; GLINK `IPCRTR`/`adsp_apps` open, 11 QRTR services, GPR/SPF audio services up, clean TZ shutdown on exit |
+| **Microphone** | WCD939x over VA SoundWire v2.0 (`0x7630000`, reset GPIO 161) | **Not enabled yet** | Hardware verified 100% matching `mic_wcd939x.c` in live DT; ready for Stage 5c (`mic=2/4`) |
+| **Speakers** | Dual NXP TFA98xx (`0x34`/`0x35` on `i2c13@1980000`) | **Not supported yet** | `byron` uses NXP TFA98xx (not Cirrus CS35L43); needs dedicated TFA98xx bringup |
+| **Battery / Fuel Gauge** | SM8850 SOCCP `PMIC_RTR_SOCCP_APPS` / TI BQ27Z561 | **Not supported yet** | SM8850 moved `pmic_glink` off ADSP onto SOCCP (`PMIC_RTR_SOCCP_APPS`); ADSP `battmgr` does not expose `PMIC_RTR_ADSP_APPS` |
+| **Wi-Fi** | WCN7860 "Peach v2" (`qcom,cnss-peach`, PCIe) | **Not working yet** | `wifi=0 pcie_wifi=0` (PCIe bringup hits SError on SM8850) |
 | **Cameras** | S5KHP9 / OV50M / IMX882 / OV32D40 | **Not enabled yet** | `cam=0 cam8850=0` |
 | **Cellular Modem** | SM8850 MPSS | **Not enabled yet** | `modem=0` |
 | **Sensors** | ADSP / SSC sensors | **Not enabled yet** | `sensors=0` |
