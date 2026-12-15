@@ -141,23 +141,23 @@ python3 /mnt/d/AI/hackios-17max/tools/pack_byron_boot.py \
 Android boot image with byron's `header-version` (4). If the ABL rejects it,
 change `header-version` to `0` in `device/hakios/byron/board.dts` and repack.
 
-## 3. First boot (no writes)
+## 3. First boot (no writes) — VERIFIED
 
 From Windows, with the phone in Android and USB debugging authorised:
 
 ```powershell
 adb reboot bootloader
 fastboot devices
-fastboot boot D:\AI\hackios-17max\upstream\hakios-pudding\byron-usb.img
+fastboot boot D:\AI\hackios-17max\device-dump\build\uefi\byron-usb-hakios.img
 ```
 
-Expected: the UEFI/loader banner and menu on the 1200×2608 panel. Nothing is
-written; a reboot returns to Android.
+Verified on real Xiaomi 17 Max (`byron`, SM8850) hardware (strictly RAM-only, zero writes to phone storage):
+- SEC `PlatformSecLib` runs `ArmSmmuDetach` (preserving all 11 `NAMEDNODE_Display` MDP stream IDs while clearing stale ABL SMRGs such as UFS `0x60` and USB0 `0x40` to avoid SMMUv2 `MULTI-HIT` DMA faults).
+- Full DXE bringup passes `UFSDxe.patched.efi`, `TzDxeLA.patched.efi`, `SpmiGuardDxe`, `QcomChargerDxeLA`, `UsbConfigDxe.patched.efi`, `ButtonsDxe.patched.efi`, `SimpleFbDxe` (1200×2608 @ `0xFC800000`), and `SmBiosTableDxe` (using `SmBiosTableLibNull` because SM8850 `DDRInfoDxe` rev `0x80000` shifts vtable slots vs rev `0x70000` `EFIDDRGetConfig.h`).
+- BDS chains into `XnuLoader` -> `HakiOS loader.efi` (`XNULOADER v3 | UEFI recovery`), disables the watchdog (`enable=0`), and enumerates USB fastboot (`xnuloader`, `VID_18D1&PID_D00D`).
+- `fastboot -s xnuloader get_staged log.txt` downloads the live loader log over USB cleanly.
 
-If the screen stays black, do not write any partition. Collect the loader log
-(the loader's USB/log partition path is documented in
-`arch/arm64/boot/README.md`), and compare the reported framebuffer geometry and
-base with `0xFC800000 + 0x02B00000`.
+Nothing is written to storage; a reboot returns to Android.
 
 ## 4. Kernel (after the loader works)
 

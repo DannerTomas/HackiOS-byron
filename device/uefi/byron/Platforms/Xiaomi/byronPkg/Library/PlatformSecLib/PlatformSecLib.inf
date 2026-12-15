@@ -21,6 +21,9 @@
   SiliciumPkg/SiliciumPkg.dec
   QcomPkg/QcomPkg.dec
 
+[LibraryClasses]
+  ArmSmmuDetachLib
+
 [BuildOptions]
   *_*_AARCH64_CC_FLAGS = -mgeneral-regs-only -mstrict-align
 

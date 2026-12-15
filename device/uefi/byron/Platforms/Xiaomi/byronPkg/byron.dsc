@@ -97,6 +97,11 @@
   #
   ConfigurationMapLib|byronPkg/Library/ConfigurationMapLib/ConfigurationMapLib.inf
 
+  # SM8850 DDRInfoDxe exposes protocol revision 0x80000 with shifted vtable
+  # slots vs QcomPkg's rev 0x70000 EFIDDRGetConfig.h (GetDDRFreq slot calls
+  # GetDDRFreqTable and overflows a 4-byte stack variable by 132 bytes).
+  SmBiosTableLib|SiliciumNullPkg/Library/SmBiosTableLibNull/SmBiosTableLibNull.inf
+
 [Components]
 !if $(TARGET) == DEBUG
   byronPkg/Drivers/DiagDxe/DiagDxe.inf
