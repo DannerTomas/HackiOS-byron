@@ -159,18 +159,33 @@ Verified on real Xiaomi 17 Max (`byron`, SM8850) hardware (strictly RAM-only, ze
 
 Nothing is written to storage; a reboot returns to Android.
 
-## 4. Kernel (after the loader works)
+## 4. Kernel (after the loader works) — VERIFIED
+
+Built on Ubuntu 24.04 (WSL2) with LLVM 20 (`XNU_CLANG_DIR=/usr/lib/llvm-20/bin`,
+`TOOLCHAIN=llvm`, `DARWIN_SDK=/root/theos/sdks/iPhoneOS16.5.sdk`):
 
 ```sh
-cd hakios-pudding
-XNU_CLANG_DIR=/usr/lib/llvm-19/bin DARWIN_SDK=/root/theos/sdks/iPhoneOS16.5.sdk \
-  kernel/build.sh
+cd /root/work/hakios-pudding
+XNU_CLANG_DIR=/usr/lib/llvm-20/bin TOOLCHAIN=llvm DARWIN_SDK=/root/theos/sdks/iPhoneOS16.5.sdk \
+  ./kernel/build.sh
+./tools/qemu-root.sh /tmp/byron-test-root.img
+python3 arch/arm64/boot/mkpayload.py -o byron-kernel-stage2-smp.payload \
+  kernel=/root/work/xnu-12377-hakios/BUILD/obj/mach.development.bcm2837 \
+  ramdisk=/tmp/byron-test-root.img \
+  --cmdline "bootcpu=1 cpus=7 rd=md0 loader_return_after=15 buttons=1 touchscreen=1 scmi_perf=2 ddr=2"
 ```
 
-The byron board package keeps every subsystem off except buttons and touch in
-`boot { bootargs }`; enable one feature at a time and follow
-`Documentation/porting.md` step 5. `backlight { type = "soft"; }` is deliberate
-until the `canoe` gcc/dispcc offsets are filled in.
+Verified on real Xiaomi 17 Max (`byron`, SM8850) hardware over USB `xnuloader`
+(`fastboot -s xnuloader stage ...` + `oem run`, strictly RAM-only, zero writes):
+- **XNU `12377.121.6`** booted all **7/7 SMP cores** (`5x Oryon-M + 2x Oryon-L Prime`, core 0 kept by `xnuloader`), `7935 MB` physical window (`0x8C0000000`), GICv3 + virtual timer PPI 27, MAC/AMFI/Sandbox, DLIL/Skywalk self-tests.
+- **APFS ramdisk (`rd=md0`)** mounted and executed **PID 1 `/sbin/launchd`** cleanly.
+- **Verified hardware drivers**:
+  - `display-scan` / `MiniIOMobileFramebuffer`: 1200×2608 (`4800 B/row`), 8239 µs (~121.4 Hz) refresh, 5161 µs readout (`1979 ns`/line).
+  - `scmi-perf`: SCMI 4.0, Domain 0 → level 27 (3.63 GHz sustained), Domain 1 fastchannel → level 28 (4.40+ GHz).
+  - `ddr-rpmh`: bandwidth vote `16383` on `MC0`/`SH0` (restored to `1024` on exit).
+  - `buttons-pmic` & `rtc`: SPMI PMIC Arbiter v8 (`0x80000001`), PMK8850 PON Gen3 (channel 465) + TLMM GPIO 101 (628 reads, 10 µs avg, 0 failed), PMK8850 RTC (channel 78).
+  - `touch-synaptics-tcm`: RPMh `L4I_E0` (1800 mV), SMMU SMR 5/6 (`0x536`/`0x523`), QUPv3 wrapper 4 SE0 SPI via GPII 1 (9.6 MHz) → `TouchComm v1 S3910` (`1200×2608`, `18×39` image, `0xc0` report live).
+- Cleanly returned to `xnuloader` (`result: returned 31106 0`) after 15 s with zero panics.
 
 ## 5. Darwin / iOS 26.6.2
 

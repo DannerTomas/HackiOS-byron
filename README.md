@@ -20,8 +20,8 @@ porting model and builds on SM8850 community bringup experience (`infiniti` /
 | HakiOS board package (`board.dts`, `soc.dtsi`) | **Done** — `tools/boards.py check` passes |
 | Mu-Silicium UEFI (`byronPkg`) + DXE patcher | **Done** — both `DEBUG` and `RELEASE` builds pass (`tools/patch_byron_dxe.py`, `tools/pack_byron_boot.py`) |
 | **Stage 1: RAM-only UEFI + `loader.efi` USB fastboot** | **Verified on real hardware** — full DXE bringup → Project Silicium logo → `XNULOADER v3 \| UEFI recovery` (`1200×2608 @ 0xFC800000`, `watchdog enable=0`, `xnuloader` `18D1:D00D` USB fastboot + `get_staged` log OK) |
-| **Stage 2: XNU kernel build & RAM-only boot** | **In progress** |
-| Stage 3: Darwin user space / iOS 26.6.2 (`23G90`) | Pending Stage 2 |
+| **Stage 2: XNU 12377 kernel + SMP + board drivers (RAM-only)** | **Verified on real hardware** — `Darwin Kernel Version 12377.121.6` booted over `xnuloader` (`7/7` SMP cores online, `7935 MB` RAM window, APFS ramdisk mounted, PID 1 `/sbin/launchd` shell reached; `display-scan` 121.4 Hz, `scmi-perf` domains 0/1 max level, `ddr-rpmh`, `buttons-pmic` 0/628 failed, `PMK8850 RTC`, and `Synaptics S3910` TouchComm SPI 1200×2608 all verified + clean return to `xnuloader`) |
+| **Stage 3: Darwin user space / iOS 26.6.2 (`23G90`)** | Next — IPSW unpack, `inj26.sh` libraries, Adreno 840v2 GPU & full iOS boot |
 
 ### Key Stage 1 Bringup Fixes (SM8850 / `byron`)
 

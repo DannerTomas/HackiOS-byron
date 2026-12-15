@@ -14,8 +14,8 @@
 | HakiOS 板级设备包（`board.dts`、`soc.dtsi`） | **已完成** — 通过 `tools/boards.py check` 校验 |
 | Mu-Silicium UEFI（`byronPkg`）与 DXE 补丁工具 | **已完成** — `DEBUG` 与 `RELEASE` 构建均通过（`tools/patch_byron_dxe.py`、`tools/pack_byron_boot.py`） |
 | **Stage 1：纯内存 UEFI + `loader.efi` USB fastboot** | **实机验证通过** — 完整 DXE 初始化 → Project Silicium Logo → `XNULOADER v3 \| UEFI recovery`（`1200×2608 @ 0xFC800000`、`watchdog enable=0`、枚举 `xnuloader` `18D1:D00D` 并通过 `get_staged` 拉取实时日志） |
-| **Stage 2：XNU 内核编译与纯内存引导** | **进行中** |
-| Stage 3：Darwin 用户态 / iOS 26.6.2（`23G90`） | 等待 Stage 2 完成后推进 |
+| **Stage 2：XNU 12377 内核 + 多核 + 板级驱动（纯内存）** | **实机验证通过** — `Darwin Kernel Version 12377.121.6` 通过 `xnuloader` 启动成功（`7/7` SMP 核心在线、`7935 MB` 内存窗口、挂载 APFS ramdisk 并运行 PID 1 `/sbin/launchd`；`display-scan` 121.4 Hz、`scmi-perf` 双集群满频、`ddr-rpmh`、`buttons-pmic` 628/628 零失败、`PMK8850 RTC`、`Synaptics S3910` 触控 SPI 1200×2608 全部实机跑通并干净返回 `xnuloader`） |
+| **Stage 3：Darwin 用户态 / iOS 26.6.2（`23G90`）** | 下一步 — 解包 IPSW、构建 `inj26.sh` 注入库、启用 Adreno 840v2 GPU 并引导完整 iOS 用户态 |
 
 ### Stage 1 实机点亮关键修复（SM8850 / `byron`）
 
