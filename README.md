@@ -21,7 +21,8 @@ porting model and builds on SM8850 community bringup experience (`infiniti` /
 | Mu-Silicium UEFI (`byronPkg`) + DXE patcher | **Done** — both `DEBUG` and `RELEASE` builds pass (`tools/patch_byron_dxe.py`, `tools/pack_byron_boot.py`) |
 | **Stage 1: RAM-only UEFI + `loader.efi` USB fastboot** | **Verified on real hardware** — full DXE bringup → Project Silicium logo → `XNULOADER v3 \| UEFI recovery` (`1200×2608 @ 0xFC800000`, `watchdog enable=0`, `xnuloader` `18D1:D00D` USB fastboot + `get_staged` log OK) |
 | **Stage 2: XNU 12377 kernel + SMP + board drivers (RAM-only)** | **Verified on real hardware** — `Darwin Kernel Version 12377.121.6` booted over `xnuloader` (`7/7` SMP cores online, `7935 MB` RAM window, APFS ramdisk mounted, PID 1 `/sbin/launchd` shell reached; `display-scan` 121.4 Hz, `scmi-perf` domains 0/1 max level, `ddr-rpmh`, `buttons-pmic` 0/628 failed, `PMK8850 RTC`, and `Synaptics S3910` TouchComm SPI 1200×2608 all verified + clean return to `xnuloader`) |
-| **Stage 3: Darwin user space / iOS 26.6.2 (`23G90`)** | Next — IPSW unpack, `inj26.sh` libraries, Adreno 840v2 GPU & full iOS boot |
+| **Stage 3: Adreno 840v2 GPU & iOS 26.6.2 (`23G90`) user space (RAM-only)** | **Verified on real hardware** — Adreno 840v2 L1–L15 bringup passed (`chip 0x44050a31`, GMU/HFI/SQE/ZAP PAS 13/DCVS 160–1200 MHz); **iOS 26.6.2 (`23G90`) booted purely in RAM to SpringBoard Home Screen & App Library** (3.6 GiB `system26-prune.apfs` staged in 17.1 s over USB 3.0, FIPSPOST 23/23 passed, `4,971+` framebuffer swaps @ 120 Hz, live Synaptics touch + buttons, clean return to `xnuloader`) |
+| **Stage 4: Adreno Gen8 (`0x44050a31`) Metal / Liquid Glass & Peripherals** | Next — A8xx Metal backend (or Turnip Vulkan `metal2vulkan` bridge) for Liquid Glass/vibrancy blur (current `HakiosMetal.bundle` targets A6xx `0x6030500`), plus Wi-Fi/BT/Audio/Backlight |
 
 ### Key Stage 1 Bringup Fixes (SM8850 / `byron`)
 
@@ -113,8 +114,11 @@ sh scripts/install-hooks.sh
    fastboot boot device-dump\build\uefi\byron-usb-hakios.img
    fastboot -s xnuloader get_staged xnuloader-log.txt
    ```
-5. Next (Stage 2): build the HakiOS XNU kernel for `byron` and boot it in RAM
-   over `xnuloader` USB fastboot.
+5. Stage 2 & 3: build the HakiOS XNU `12377.121.6` kernel (`TOOLCHAIN=llvm`),
+   unpack the official iOS 26.6.2 (`23G90`) IPSW (`pacstrip`, `fips26.py`,
+   `inj26.sh`, `root26-darwin.sh`, `mkimage26.py --prune`), and boot purely in
+   RAM via `byron-usb-hakios-release.img` (use the `RELEASE` UEFI image to
+   avoid `UsbDeviceDxe` `DwcGetNextEvent` debug prints on the framebuffer).
 
 Full step-by-step commands are documented in [`docs/porting-plan.md`](docs/porting-plan.md).
 

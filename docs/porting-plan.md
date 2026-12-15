@@ -187,15 +187,57 @@ Verified on real Xiaomi 17 Max (`byron`, SM8850) hardware over USB `xnuloader`
   - `touch-synaptics-tcm`: RPMh `L4I_E0` (1800 mV), SMMU SMR 5/6 (`0x536`/`0x523`), QUPv3 wrapper 4 SE0 SPI via GPII 1 (9.6 MHz) → `TouchComm v1 S3910` (`1200×2608`, `18×39` image, `0xc0` report live).
 - Cleanly returned to `xnuloader` (`result: returned 31106 0`) after 15 s with zero panics.
 
-## 5. Darwin / iOS 26.6.2
+## 5. Darwin / iOS 26.6.2 (`23G90`) & Adreno 840v2 GPU — VERIFIED (RAM-only)
 
-Target: **iOS 26.6.2 (23G90)**, arm64e, iPhone 17-series identity, matching the
-K90 reference port. The IPSW is downloaded from Apple and unpacked locally; the
-identity comes from the IPSW's `DeviceTree.bin`, not from a physical iPhone.
-The userland image and injection libraries are built from the HakiOS
-`darwin/userland` scripts; the kernel is the same `xnu-12377` base.
+Target: **iOS 26.6.2 (`23G90`, `iPhone12,1` IPSW)**, arm64e (PAC-stripped via
+`pacstrip`, corecrypto HMAC patched via `fips26.py`, identity blob extracted
+from `DeviceTree.n104ap.im4p`). Strictly RAM-only, zero writes to phone storage.
 
-Do this only after the kernel reaches launchd with the display and touch.
+### Adreno 840v2 GPU (`adreno_gen8.c`) — Verified L1–L15
+- Local vendor firmware placed in `firmware/byron/fw/` (never committed):
+  `gen80200_gmu.bin`, `gen80200_sqe.fw`, `gen80200_zap.mbn`.
+- Verified on real `byron` hardware with `adreno=15 adreno_return=1`:
+  all 15 bringup levels passed in 57 ms (`speed_bin=0xfc`, `slices=7`,
+  `chip_id=0x44050a31`, GMU `ver 50030027`, HFI 18 GPU + 4 GMU OPPs ACKed,
+  SQE loaded at `0x200000`, PAS 13 ZAP authenticated at `0x9959a000`,
+  dynamic SMMU map/unmap & framed fences passed, clean `slumber ACKED` + CX collapse).
+
+### iOS 26.6.2 (`23G90`) Bringup Fixes & Real-Hardware Result
+Two build-script fixes were required for `23G90` + `TOOLCHAIN=llvm` on Linux:
+1. **Static `stage0`/`init` linking (`darwin/userland/root26-darwin.sh`)**:
+   When linking with `TOOLCHAIN=llvm`, `ld64.lld` ignores `-static` and emits a
+   `DYLDLINK` executable with `LC_LOAD_DYLINKER /usr/lib/dyld`, causing PID 1
+   `stage0` to abort before `/hakios` is mounted. Passing `--ld-path=$DARWIN_LD`
+   (Theos `ld64`) produces true static `LC_UNIXTHREAD` (`flags:<NOUNDEFS>`)
+   binaries for `stage0`, `init`, `child`, and `var_store`.
+2. **`dyld` fallback cache path (`darwin/tools/mkimage26.py`)**:
+   In iOS 26.6.2 (`23G90`), when `libignition` fails to find a Preboot APFS
+   volume on a RAM-disk root (`ignite() returned 25`), `dyld`'s `CacheFinder`
+   falls back directly to `/System/Library/Caches/com.apple.dyld/`. Symlinking
+   `/System/Library/Caches/com.apple.dyld -> /System/Cryptexes/OS/System/Library/Caches/com.apple.dyld`
+   allows `launchd.darwin` and all child processes to map the `pacstrip`-ped
+   shared cache immediately.
+
+Verified locally in QEMU (`ramfb`, 0 crashes, FIPSPOST 23/23, `backboardd` +
+`SpringBoard` alive) and then on real Xiaomi 17 Max (`byron`):
+- USB 3.0 Super-Speed staged `system26-prune.apfs` (3.6 GiB) in **17.1 s** (~215 MB/s).
+- Full iOS 26.6.2 booted to **SpringBoard Home Screen & App Library** with
+  `4,971+` framebuffer swaps at `1200×2608 @ 120 Hz`, working Synaptics S3910P
+  touch and physical buttons, and clean return to `xnuloader` with zero panics.
+
+### Open Stage 4 Items
+- **Liquid Glass / GPU hardware rendering**: Kernel `adreno_gen8.c` (`0x44050a31`)
+  and `HakiosGPU` are ready, but upstream `components/metal/plugin/` (`HakiosMetal.bundle`)
+  only ships Adreno 6xx (`0x6030500`, `a6xx.hpp`) tables and refuses `0x44050a31`,
+  falling back to CoreAnimation software rendering (which leaves Liquid Glass /
+  folder vibrancy blur unrendered and can abort `backboardd` when `metal=1` is left on).
+  Next step: add an A8xx (`0x44050a31`) backend or wire `metal2vulkan` over Mesa Turnip A8xx.
+- **Clean display during USB telemetry**: Boot `byron-usb-hakios-release.img`
+  (`RELEASE` UEFI) instead of the `DEBUG` UEFI build so `UsbDeviceDxe` does not
+  print `DwcGetNextEvent` debug messages onto the framebuffer.
+- **Interactive session duration**: Use `loader_return_after=0` for open-ended
+  testing (instead of timed `loader_return_after=300`, which cleanly halts XNU
+  and freezes the last frame upon returning to `xnuloader`).
 
 ## Privacy
 

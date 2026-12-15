@@ -15,7 +15,8 @@
 | Mu-Silicium UEFI（`byronPkg`）与 DXE 补丁工具 | **已完成** — `DEBUG` 与 `RELEASE` 构建均通过（`tools/patch_byron_dxe.py`、`tools/pack_byron_boot.py`） |
 | **Stage 1：纯内存 UEFI + `loader.efi` USB fastboot** | **实机验证通过** — 完整 DXE 初始化 → Project Silicium Logo → `XNULOADER v3 \| UEFI recovery`（`1200×2608 @ 0xFC800000`、`watchdog enable=0`、枚举 `xnuloader` `18D1:D00D` 并通过 `get_staged` 拉取实时日志） |
 | **Stage 2：XNU 12377 内核 + 多核 + 板级驱动（纯内存）** | **实机验证通过** — `Darwin Kernel Version 12377.121.6` 通过 `xnuloader` 启动成功（`7/7` SMP 核心在线、`7935 MB` 内存窗口、挂载 APFS ramdisk 并运行 PID 1 `/sbin/launchd`；`display-scan` 121.4 Hz、`scmi-perf` 双集群满频、`ddr-rpmh`、`buttons-pmic` 628/628 零失败、`PMK8850 RTC`、`Synaptics S3910` 触控 SPI 1200×2608 全部实机跑通并干净返回 `xnuloader`） |
-| **Stage 3：Darwin 用户态 / iOS 26.6.2（`23G90`）** | 下一步 — 解包 IPSW、构建 `inj26.sh` 注入库、启用 Adreno 840v2 GPU 并引导完整 iOS 用户态 |
+| **Stage 3：Adreno 840v2 GPU 与 iOS 26.6.2（`23G90`）用户态（纯内存）** | **实机验证通过** — Adreno 840v2 GPU 15 级 Bringup 一次全通（`chip 0x44050a31`，GMU/HFI/SQE/ZAP PAS 13/DCVS 160–1200 MHz）；**iOS 26.6.2（`23G90`）纯内存成功启动至 SpringBoard 桌面与 App 资源库**（USB 3.0 仅用 17.1 秒传输 3.6 GiB `system26-prune.apfs`、FIPSPOST 23/23 全通过、`4,971+` 帧 120 Hz 刷新、触控与按键可用、退出后干净返回 `xnuloader`） |
+| **Stage 4：Adreno Gen8（`0x44050a31`）Metal / Liquid Glass 与外设完善** | 下一步 — 适配 A8xx Metal 渲染后端（或 Turnip Vulkan `metal2vulkan` 桥接）以启用 Liquid Glass 毛玻璃材质（当前上游 `HakiosMetal.bundle` 仅含 A6xx `0x6030500` 表），并跟进 Wi-Fi / 蓝牙 / 音频 / 背光 |
 
 ### Stage 1 实机点亮关键修复（SM8850 / `byron`）
 
@@ -86,7 +87,7 @@ sh scripts/install-hooks.sh
    fastboot boot device-dump\build\uefi\byron-usb-hakios.img
    fastboot -s xnuloader get_staged xnuloader-log.txt
    ```
-5. 下一步（Stage 2）：为 `byron` 编译 HakiOS XNU 内核，并通过 `xnuloader` USB fastboot 纯内存引导调试。
+5. Stage 2 & 3：使用 `TOOLCHAIN=llvm` 编译 HakiOS XNU `12377.121.6` 内核，解包官方 iOS 26.6.2（`23G90`）IPSW 并完成 `pacstrip`、`fips26.py`、`inj26.sh`、`root26-darwin.sh` 与 `mkimage26.py --prune`，使用 `RELEASE` 版 UEFI（`byron-usb-hakios-release.img`，避免 `DEBUG` 版 `UsbDeviceDxe` 在显存上打印 `DwcGetNextEvent`）纯内存启动 iOS 26.6.2。
 
 完整命令请参见 [`docs/porting-plan.md`](docs/porting-plan.md)。
 
