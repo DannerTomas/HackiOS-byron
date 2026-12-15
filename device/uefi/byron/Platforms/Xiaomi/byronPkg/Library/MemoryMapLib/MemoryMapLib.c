@@ -50,7 +50,8 @@ gMemoryDescriptor[] = {
   // leaving stock XBL at 0xC6800000..0xD7800000 untouched and reserved.
   {"UEFI_FD",              0xA7100000, 0x00300000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK},
   {"UEFI_FD_Reserved",     0xA7400000, 0x00200000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK},
-  {"CPU_Vectors",          0xA7600000, 0x00001000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK},
+  // Omit CPU_Vectors intentionally: EnvDxeEnhanced ASSERTs (0xC6E00000ULL == MemRegion.MemBase)
+  // if present, whereas omitting it logs a harmless warning and continues cleanly.
   {"Info_Blk",             0xA7601000, 0x00001000, AddMem, SYS_MEM, SYS_MEM_CAP, RtData, WRITE_BACK_XN},
   {"MMU_PageTables",       0xA7602000, 0x00003000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK_XN},
   {"Log_Buffer",           0xA7605000, 0x00008000, AddMem, SYS_MEM, SYS_MEM_CAP, RtData, WRITE_BACK_XN},

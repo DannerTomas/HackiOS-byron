@@ -82,13 +82,17 @@ python3 -m venv venv
 venv/bin/pip install -r Mu-Silicium/pip-requirements.txt
 cd Mu-Silicium
 source ../venv/bin/activate
+# Patch local byron SM8850 vendor DXEs (UFSDxe Hibern8/Sleep wake, TzDxeLA
+# LoadSecureAppsDone, UsbConfigDxe USB0 SMMU detach skip, ButtonsDxe Enter map)
+python3 /mnt/d/AI/hackios-17max/tools/patch_byron_dxe.py \
+  --binaries-dir /root/work/Mu-Silicium-hakios/Binaries/byron
+python3 build_uefi.py -d byron -r DEBUG
 python3 build_uefi.py -d byron -r RELEASE
 
-# BootShim for the same FD base/size.  The Makefile needs clang and
-# llvm-objcopy; on Ubuntu the binary may be llvm-objcopy-19.
+# BootShim for the same FD base/size (byron uses FD_BASE=0xA7100000).
 cd BootShim
-make FD_BASE=0xC6900000 FD_SIZE=0x300000 REQUIRES_KERNEL_HEADER=1 PAYLOAD_BASE=0xF0000000
-# -> BootShim.elf / BootShim.bin
+make FD_BASE=0xA7100000 FD_SIZE=0x300000 REQUIRES_KERNEL_HEADER=1 PAYLOAD_BASE=0xF0000000
+# -> BootShim.elf / BootShim.bin (or BootShim-screen.bin for early screen log)
 ```
 
 Expected output:
@@ -121,10 +125,16 @@ need the IPSW yet:
 
 ```sh
 cd hakios-pudding
-arch/arm64/boot/build.sh
+# Stage 1 RAM-only bringup: keep logstore in RAM (zero writes to UFS logdump)
+LOADER_CFLAGS="-DLOADER_NO_LOGDUMP_WRITE" arch/arm64/boot/build.sh
 python3 arch/arm64/boot/mkpayload.py --usb -o byron-usb.payload \
   loader.efi=arch/arm64/boot/loader.efi
-python3 arch/arm64/boot/mkboot.py --board byron -p byron-usb.payload -o byron-usb.img
+python3 /mnt/d/AI/hackios-17max/tools/pack_byron_boot.py \
+  --shim /mnt/d/AI/hackios-17max/device-dump/build/uefi/BootShim-screen.bin \
+  --fd /mnt/d/AI/hackios-17max/device-dump/build/uefi/SILICIUM_UEFI-debug.fd \
+  --dtb /mnt/d/AI/hackios-17max/device-dump/build/uefi/device-tree.dtb \
+  --payload byron-usb.payload \
+  -o byron-usb-hakios.img
 ```
 
 `byron-usb.img` contains `BootShim + SILICIUM_UEFI.fd + loader`; it is an
