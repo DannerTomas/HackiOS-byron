@@ -1,0 +1,563 @@
+diff --git a/components/metal/src/metal_driver.m b/components/metal/src/metal_driver.m
+index 6fffc89..41e5c16 100644
+--- a/components/metal/src/metal_driver.m
++++ b/components/metal/src/metal_driver.m
+@@ -3788,10 +3788,12 @@ rw_surface_hash(IOSurfaceRef surface, size_t rows, size_t bytes)
+ 	if (base == NULL) {
+ 		return 0;
+ 	}
+-	for (size_t y = 0; y < rows; y += 3) {
++	size_t ystep = (rows * bytes <= 262144) ? 1 : 3;
++	size_t xstep = (rows * bytes <= 262144) ? 1 : 5;
++	for (size_t y = 0; y < rows; y += ystep) {
+ 		const uint64_t *w = (const uint64_t *)(base + y * row);
+ 
+-		for (size_t x = 0; x < bytes / 8; x += 5) {
++		for (size_t x = 0; x < bytes / 8; x += xstep) {
+ 			h = (h ^ w[x]) * 1099511628211ull;
+ 		}
+ 	}
+@@ -4047,7 +4049,7 @@ rw_bytes_hash(const uint8_t *bytes, size_t length)
+ 		 * at every 100 ms, every 250 ms once it has not changed for two seconds (a second left text and masks stale long
+ 		 * enough to be seen); copied only when it has changed */
+ 		if (IOSurfaceGetSeed(_copiedFrom) != _copiedSeed ||
+-		    (mach_absolute_time() - _copiedAt) * tb.numer / tb.denom > (_copiedStable < 20 ? 100000000ull : 250000000ull)) {
++		    (mach_absolute_time() - _copiedAt) * tb.numer / tb.denom > (_copiedStable < 30 ? 16000000ull : 50000000ull)) {
+ 			if (_copiedYCbCr) {
+ 				[self copyFromYCbCrSurface:_copiedFrom];
+ 			} else {
+diff --git a/components/metal/tools/mesa/air/air_metal.c b/components/metal/tools/mesa/air/air_metal.c
+index d191bf7..f2c48c3 100644
+--- a/components/metal/tools/mesa/air/air_metal.c
++++ b/components/metal/tools/mesa/air/air_metal.c
+@@ -173,8 +173,6 @@ struct rwa_device {
+    } bound;
+ };
+ 
+-/* freedreno_resource.c: skip GMEM tile-load for MTLLoadActionDontCare attachments */
+-extern void fd_resource_contents_undefined(struct pipe_context *pctx, struct pipe_resource *prsc);
+ 
+ static void
+ rwa_state_forget(struct rwa_device *device)
+@@ -220,9 +218,14 @@ rwa_fb_set(struct rwa_device *device, const struct pipe_framebuffer_state *fb)
+ {
+    if (device->bound.fb_set && util_framebuffer_state_equal(&device->bound.fb, fb))
+       return;
+-   if (device->bound.fb_set && device->pipe->texture_barrier)
+-      device->pipe->texture_barrier(device->pipe,
+-                                    PIPE_TEXTURE_BARRIER_FRAMEBUFFER | PIPE_TEXTURE_BARRIER_SAMPLER);
++   if (device->bound.fb_set) {
++      if (device->pipe->texture_barrier)
++         device->pipe->texture_barrier(device->pipe,
++                                       PIPE_TEXTURE_BARRIER_FRAMEBUFFER | PIPE_TEXTURE_BARRIER_SAMPLER);
++      /* Flush before switching render targets so Freedreno's batch cache cannot reorder
++       * cross-target passes (matches annibale air_metal_state.inc state_framebuffer). */
++      device->pipe->flush(device->pipe, NULL, 0);
++   }
+    device->pipe->set_framebuffer_state(device->pipe, fb);
+    util_copy_framebuffer_state(&device->bound.fb, fb);
+    device->bound.fb_set = true;
+@@ -5593,12 +5596,16 @@ rwa_texture_copy(struct rwa_texture *src, unsigned src_slice, unsigned src_level
+    }
+    u_box_3d(src_origin[0], src_origin[1], layer_or_z(src, src_slice, src_origin[2]),
+             size[0], size[1], MAX2(size[2], 1u), &box);
++   /* Flush & release any bound FB and invalidate cached Gallium state because Freedreno
++    * resource_copy_region / blit run through u_blitter / compute and mutate pipe state. */
++   rwa_fb_release(src->device);
+    /* a multisample source into a one-sample destination is a resolve, which only a blit does */
+    if (util_format_get_blocksize(sf) == util_format_get_blocksize(df) &&
+        MAX2(src->res->nr_samples, 1) == MAX2(dst->res->nr_samples, 1)) {
+       pipe->resource_copy_region(pipe, dst->res, dst_level, dst_origin[0], dst_origin[1],
+                                  layer_or_z(dst, dst_slice, dst_origin[2]), src->res,
+                                  src_level, &box);
++      rwa_state_forget(src->device);
+       return 0;
+    }
+    struct pipe_blit_info blit = { 0 };
+@@ -5614,6 +5621,7 @@ rwa_texture_copy(struct rwa_texture *src, unsigned src_slice, unsigned src_level
+    blit.mask = PIPE_MASK_RGBA;
+    blit.filter = PIPE_TEX_FILTER_NEAREST;
+    pipe->blit(pipe, &blit);
++   rwa_state_forget(src->device);
+    return 0;
+ }
+ 
+@@ -5626,10 +5634,12 @@ rwa_buffer_copy(struct rwa_buffer *src, size_t src_offset, struct rwa_buffer *ds
+           src_offset, src->size, dst_offset, dst->size);
+       return -1;
+    }
++   rwa_fb_release(src->device);
+    struct pipe_box box;
+    u_box_1d((int)src_offset, (int)size, &box);
+    src->device->pipe->resource_copy_region(src->device->pipe, dst->res, 0, (unsigned)dst_offset,
+                                            0, 0, src->res, 0, &box);
++   rwa_state_forget(src->device);
+    return 0;
+ }
+ 
+@@ -5746,6 +5756,7 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
+ {
+    struct rwa_device *device = compute->device;
+    rwa_fb_release(device);
++   rwa_state_forget(device);
+    struct pipe_context *pipe = device->pipe;
+    const char *name = compute->info.entry_point ? compute->info.entry_point : "the shader";
+ 
+@@ -5913,7 +5924,10 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
+ int
+ rwa_finish(struct rwa_device *device, char *why, size_t why_size)
+ {
+-   return finish_or_say_why(device, false, "work", why, why_size);
++   int rc = finish_or_say_why(device, false, "work", why, why_size);
++   rwa_fb_release(device);
++   rwa_state_forget(device);
++   return rc;
+ }
+ 
+ /*
+@@ -9540,13 +9554,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+       fb.zsbuf.texture = draw->depth->res;
+       fb.zsbuf.format = draw->depth->res->format;
+    }
+-   if (!device->software && draw->dont_care_mask != 0) {
+-      unsigned cmask = draw->clear_colors ? draw->clear_mask : (draw->clear_color ? ~0u : 0u);
+-      for (unsigned i = 0; i < draw->color_count && i < 8; i++) {
+-         if ((draw->dont_care_mask & (1u << i)) && !(cmask & (1u << i)) && draw->color[i])
+-            fd_resource_contents_undefined(pipe, draw->color[i]->res);
+-      }
+-   }
++   /* Preserve rsc->valid on MTLLoadActionDontCare (annibale air_metal_render_draw.inc:525):
++    * marking undefined drops GMEM tile resolve when writeMask==0 and corrupts multi-pass
++    * rendering; masked-off cbuf stores are skipped cleanly by Mesa's cbuf_written(). */
+    rwa_fb_set(device, &fb);
+ 
+    /* The viewport, and now its z as well. Gallium's window depth is
+@@ -9857,8 +9867,16 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+ 
+ unbind:
+    unbind_stage(device, MESA_SHADER_FRAGMENT, &fbound);
+-   for (unsigned i = 0; i < 8; i++)
+-      pipe_sampler_view_reference(&fetch_views[i], NULL);
++   {
++      bool had_fetch = false;
++      for (unsigned i = 0; i < 8; i++) {
++         if (fetch_views[i])
++            had_fetch = true;
++         pipe_sampler_view_reference(&fetch_views[i], NULL);
++      }
++      if (had_fetch)
++         rwa_state_forget(device);
++   }
+    if (!render->generated_vertex)
+       unbind_stage(device, MESA_SHADER_VERTEX, &vbound);
+    /* Keep framebuffer bound across draws in the same render pass so Freedreno batches
+diff --git a/components/metal/tools/mesa26/darwin.patch b/components/metal/tools/mesa26/darwin.patch
+index c9397fe..20e5a77 100644
+--- a/components/metal/tools/mesa26/darwin.patch
++++ b/components/metal/tools/mesa26/darwin.patch
+@@ -856,3 +856,309 @@ diff --git a/src/gallium/drivers/softpipe/sp_image.c b/src/gallium/drivers/softp
+  
+  uint32_t fd_setup_slices(struct fd_resource *rsc);
+  void fd_resource_resize(struct pipe_resource *prsc, uint32_t sz);
++--- a/src/gallium/drivers/freedreno/freedreno_context.h
+++++ b/src/gallium/drivers/freedreno/freedreno_context.h
++@@ -38,6 +38,7 @@
++    struct pipe_sampler_view *textures[PIPE_MAX_SAMPLERS];
++    unsigned num_textures;
++    unsigned valid_textures;
+++   unsigned active_slots;
++    struct pipe_sampler_state *samplers[PIPE_MAX_SAMPLERS];
++    unsigned num_samplers;
++    unsigned valid_samplers;
++@@ -438,7 +439,7 @@
++     * In particular, these are driver internal buffers which do not
++     * participate in batch resource tracking.
++     */
++-   struct fd_bo *private_bos[3];
+++   struct fd_bo *private_bos[4];   /* HackiOS: a6xx adds zero_ubo_mem */
++    unsigned num_private_bos;
++ 
++    /* Maps generic gallium oriented fd_dirty_3d_state bits to generation
++@@ -658,8 +659,10 @@
++    ctx->gen_dirty |= ctx->gen_dirty_map[ffs(dirty) - 1];
++    ctx->dirty |= dirty;
++ 
++-   /* These are still not handled at bind time: */
++-   if (dirty & (FD_DIRTY_FRAMEBUFFER | FD_DIRTY_QUERY | FD_DIRTY_ZSA))
+++   /* These are still not handled at bind time (HackiOS: the blend state too, whose colour write
+++    * masks decide which attachments a batch stores, freedreno_draw.c):
+++    */
+++   if (dirty & (FD_DIRTY_FRAMEBUFFER | FD_DIRTY_QUERY | FD_DIRTY_ZSA | FD_DIRTY_BLEND))
++       ctx->dirty_resource |= dirty;
++ }
++ 
++--- a/src/gallium/drivers/freedreno/freedreno_draw.c
+++++ b/src/gallium/drivers/freedreno/freedreno_draw.c
++@@ -47,6 +47,20 @@
++    fd_batch_resource_write(batch, fd_resource(prsc));
++ }
++ 
+++/*
+++ * HackiOS: whether a draw with the bound blend state can write colour attachment i. One that cannot
+++ * is not stored at the end of the batch: CoreAnimation's full-screen pass binds a second, RGBA16Float
+++ * attachment that its pipeline masks off (writeMask 0), and storing it was a fifth of the window
+++ * server's GPU time (docs/analysis/2026-11-02-120hz-after-gpu-clock.md).
+++ */
+++static bool
+++cbuf_written(struct fd_context *ctx, unsigned i) assert_dt
+++{
+++   const struct pipe_blend_state *blend = ctx->blend;
+++
+++   return !blend || blend->rt[blend->independent_blend_enable ? i : 0].colormask != 0;
+++}
+++
++ static void
++ batch_draw_tracking_for_dirty_bits(struct fd_batch *batch) assert_dt
++ {
++@@ -93,7 +107,7 @@
++       }
++    }
++ 
++-   if (dirty & FD_DIRTY_FRAMEBUFFER) {
+++   if (dirty & (FD_DIRTY_FRAMEBUFFER | FD_DIRTY_BLEND)) {
++       for (unsigned i = 0; i < pfb->nr_cbufs; i++) {
++          struct pipe_resource *surf;
++ 
++@@ -108,6 +122,12 @@
++             batch->invalidated |= PIPE_CLEAR_COLOR0 << i;
++          }
++ 
+++         /* (still restored above: a framebuffer fetch may read it) */
+++         if (!cbuf_written(ctx, i)) {
+++            resource_read(batch, surf);
+++            continue;
+++         }
+++
++          buffers |= PIPE_CLEAR_COLOR0 << i;
++ 
++          resource_written(batch, pfb->cbufs[i].texture);
++@@ -627,6 +647,8 @@
++    ctx->launch_grid(ctx, info);
++ 
++    fd_batch_reference(&ctx->batch, save_batch);
+++   if (ctx->batch)
+++      fd_context_all_dirty(ctx);
++    fd_batch_reference(&save_batch, NULL);
++    fd_batch_reference(&batch, NULL);
++ }
++--- a/src/gallium/drivers/freedreno/freedreno_resource.c
+++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
++@@ -373,6 +373,24 @@
++    struct fd_batch *batch;
++    bool fallback = false;
++ 
+++   /* Shadowing swaps the backing bo's (:431) and releases the old one once the
+++    * shadow's batches retire (:442-446). For a resource imported from memory
+++    * somebody else allocated, a client holds a mapping of that memory for the
+++    * resource's whole life and does not map again, so after a swap it writes
+++    * into a bo this driver intends to free. fd_resource_from_handle marks those
+++    * resources is_shared (:1527); nothing else in this driver reads the flag.
+++    *
+++    * The caller at :1116 already leaves a PIPE_BIND_SHARED resource unshadowed
+++    * when fd_screen_bo_get_handle fails, :906 falls back to the staging branch
+++    * at :910, and :554 asserts. Refusing is the handled path in all three.
+++    *
+++    * Returning here also skips the flushes this function does at :365 and
+++    * :376-378. Those are for the modification shadowing is about to make; the
+++    * resource is left untouched, and each caller's fallback does its own.
+++    */
+++   if (rsc->b.is_shared)
+++      return false;
+++
++    if (prsc->next)
++       return false;
++ 
++--- a/src/gallium/drivers/freedreno/freedreno_texture.c
+++++ b/src/gallium/drivers/freedreno/freedreno_texture.c
++@@ -71,18 +71,23 @@
++          fd_resource_set_usage(tex->textures[p]->texture, FD_DIRTY_TEX);
++          fd_dirty_shader_resource(ctx, tex->textures[p]->texture,
++                                   shader, FD_DIRTY_SHADER_TEX, false);
++-         tex->valid_textures |= (1 << p);
+++         tex->valid_textures |= (1u << p);
++       } else {
++-         tex->valid_textures &= ~(1 << p);
+++         tex->valid_textures &= ~(1u << p);
++       }
+++      if (views)
+++         tex->active_slots |= (1u << p);
+++      else
+++         tex->active_slots &= ~(1u << p);
++    }
++    for (; i < nr + unbind_num_trailing_slots; i++) {
++       unsigned p = i + start;
++       pipe_sampler_view_reference(&tex->textures[p], NULL);
++-      tex->valid_textures &= ~(1 << p);
+++      tex->valid_textures &= ~(1u << p);
+++      tex->active_slots &= ~(1u << p);
++    }
++ 
++-   tex->num_textures = util_last_bit(tex->valid_textures);
+++   tex->num_textures = util_last_bit(tex->valid_textures | tex->active_slots);
++ 
++    fd_context_dirty_shader(ctx, shader, FD_DIRTY_SHADER_TEX);
++ }
++--- a/src/gallium/drivers/freedreno/a6xx/fd6_texture.h
+++++ b/src/gallium/drivers/freedreno/a6xx/fd6_texture.h
++@@ -93,6 +93,7 @@
++    uint16_t view_seqno[16];
++    uint16_t samp_seqno[16];
++    uint8_t type;
+++   uint8_t num_textures;
++ };
++ 
++ struct fd6_texture_state {
++--- a/src/gallium/drivers/freedreno/a6xx/fd6_texture.cc
+++++ b/src/gallium/drivers/freedreno/a6xx/fd6_texture.cc
++@@ -822,7 +822,7 @@
++ 
++    memset(&key, 0, sizeof(key));
++ 
++-   for (unsigned i = 0; i < tex->num_textures; i++) {
+++   for (unsigned i = 0; i < MIN2(tex->num_textures, ARRAY_SIZE(key.view_seqno)); i++) {
++       if (!tex->textures[i])
++          continue;
++ 
++@@ -843,6 +843,7 @@
++    }
++ 
++    key.type = type;
+++   key.num_textures = MIN2(tex->num_textures, 255u);
++ 
++    uint32_t hash = tex_key_hash(&key);
++    fd_screen_lock(ctx->screen);
++@@ -852,7 +853,7 @@
++ 
++    if (entry) {
++       state = (struct fd6_texture_state *)entry->data;
++-      for (unsigned i = 0; i < tex->num_textures; i++) {
+++      for (unsigned i = 0; i < MIN2(tex->num_textures, ARRAY_SIZE(state->view_rsc_seqno)); i++) {
++          uint16_t seqno = tex->textures[i] ?
++                fd_resource(tex->textures[i]->texture)->seqno : 0;
++ 
++@@ -863,7 +864,7 @@
++ 
++    state = CALLOC_STRUCT(fd6_texture_state);
++ 
++-   for (unsigned i = 0; i < tex->num_textures; i++) {
+++   for (unsigned i = 0; i < MIN2(tex->num_textures, ARRAY_SIZE(state->view_rsc_seqno)); i++) {
++       if (!tex->textures[i])
++          continue;
++ 
++--- a/src/gallium/drivers/freedreno/a6xx/fd6_context.h
+++++ b/src/gallium/drivers/freedreno/a6xx/fd6_context.h
++@@ -67,6 +67,8 @@
++    set->bo = NULL;
++ }
++ 
+++#define FD6_ZERO_UBO_SIZE 0x10000
+++
++ struct fd6_context {
++    struct fd_context base;
++ 
++@@ -85,6 +87,8 @@
++     * functions.  See 'struct fd6_control'
++     */
++    struct fd_bo *control_mem;
+++   /* HackiOS (annibale 0021): unbound UBO slots point at zero_ubo_mem */
+++   struct fd_bo *zero_ubo_mem;
++    uint32_t seqno;
++ 
++    /* pre-baked stateobj for stream-out disable: */
++--- a/src/gallium/drivers/freedreno/a6xx/fd6_context.cc
+++++ b/src/gallium/drivers/freedreno/a6xx/fd6_context.cc
++@@ -58,6 +58,8 @@
++    if (fd6_ctx->vsc_prim_strm)
++       fd_bo_del(fd6_ctx->vsc_prim_strm);
++    fd_bo_del(fd6_ctx->control_mem);
+++   if (fd6_ctx->zero_ubo_mem)
+++      fd_bo_del(fd6_ctx->zero_ubo_mem);
++ 
++    fd_context_cleanup_common_vbos(&fd6_ctx->base);
++ 
++@@ -304,6 +306,15 @@
++ 
++    memset(fd_bo_map(fd6_ctx->control_mem), 0, sizeof(struct fd6_control));
++ 
+++   fd6_ctx->zero_ubo_mem =
+++      fd_bo_new(screen->dev, FD6_ZERO_UBO_SIZE, FD_BO_GPUREADONLY, "zero_ubo");
+++   if (fd6_ctx->zero_ubo_mem) {
+++      fd_context_add_private_bo(&fd6_ctx->base, fd6_ctx->zero_ubo_mem);
+++      void *zero_ubo = fd_bo_map(fd6_ctx->zero_ubo_mem);
+++      if (zero_ubo)
+++         memset(zero_ubo, 0, FD6_ZERO_UBO_SIZE);
+++   }
+++
++    fd_context_setup_common_vbos(&fd6_ctx->base);
++ 
++    fd6_blitter_init<CHIP>(pctx);
++--- a/src/gallium/drivers/freedreno/a6xx/fd6_const.cc
+++++ b/src/gallium/drivers/freedreno/a6xx/fd6_const.cc
++@@ -260,9 +260,10 @@
++ FD_GENX(fd6_build_tess_consts);
++ 
++ static void
++-fd6_emit_ubos(const struct ir3_shader_variant *v, fd_cs &cs,
+++fd6_emit_ubos(struct fd_context *ctx, const struct ir3_shader_variant *v, fd_cs &cs,
++               struct fd_constbuf_stateobj *constbuf)
++ {
+++   struct fd_bo *zero_ubo = fd6_context(ctx)->zero_ubo_mem;
++    const struct ir3_const_state *const_state = ir3_const_state(v);
++    int num_ubos = const_state->num_app_ubos;
++ 
++@@ -287,6 +288,8 @@
++          struct fd_bo *bo = fd_resource(cb->buffer)->bo;
++          int size_vec4s = DIV_ROUND_UP(cb->buffer_size, 16);
++          pkt.add(A6XX_UBO_DESC(i, bo, cb->buffer_offset, size_vec4s));
+++      } else if (zero_ubo) {
+++         pkt.add(A6XX_UBO_DESC(i, zero_ubo, 0, FD6_ZERO_UBO_SIZE / 16));
++       } else {
++          pkt.add(A6XX_UBO_DESC(i, NULL, 0, 0));
++       }
++@@ -323,10 +326,10 @@
++ 
++ template <chip CHIP>
++ static void
++-emit_user_consts(const struct ir3_shader_variant *v, fd_cs &cs,
+++emit_user_consts(struct fd_context *ctx, const struct ir3_shader_variant *v, fd_cs &cs,
++                  struct fd_constbuf_stateobj *constbuf)
++ {
++-   fd6_emit_ubos(v, cs, constbuf);
+++   fd6_emit_ubos(ctx, v, cs, constbuf);
++ 
++    if (fd6_load_shader_consts_via_preamble<CHIP>(v))
++       return;
++@@ -343,18 +346,18 @@
++ 
++    fd_cs constobj(ctx->batch->submit, sz);
++ 
++-   emit_user_consts<CHIP>(emit->vs, constobj, &ctx->constbuf[MESA_SHADER_VERTEX]);
+++   emit_user_consts<CHIP>(ctx, emit->vs, constobj, &ctx->constbuf[MESA_SHADER_VERTEX]);
++ 
++    if (PIPELINE == HAS_TESS_GS) {
++       if (emit->hs) {
++-         emit_user_consts<CHIP>(emit->hs, constobj, &ctx->constbuf[MESA_SHADER_TESS_CTRL]);
++-         emit_user_consts<CHIP>(emit->ds, constobj, &ctx->constbuf[MESA_SHADER_TESS_EVAL]);
+++         emit_user_consts<CHIP>(ctx, emit->hs, constobj, &ctx->constbuf[MESA_SHADER_TESS_CTRL]);
+++         emit_user_consts<CHIP>(ctx, emit->ds, constobj, &ctx->constbuf[MESA_SHADER_TESS_EVAL]);
++       }
++       if (emit->gs) {
++-         emit_user_consts<CHIP>(emit->gs, constobj, &ctx->constbuf[MESA_SHADER_GEOMETRY]);
+++         emit_user_consts<CHIP>(ctx, emit->gs, constobj, &ctx->constbuf[MESA_SHADER_GEOMETRY]);
++       }
++    }
++-   emit_user_consts<CHIP>(emit->fs, constobj, &ctx->constbuf[MESA_SHADER_FRAGMENT]);
+++   emit_user_consts<CHIP>(ctx, emit->fs, constobj, &ctx->constbuf[MESA_SHADER_FRAGMENT]);
++ 
++    return constobj;
++ }
++@@ -514,7 +517,7 @@
++ fd6_emit_cs_user_consts(struct fd_context *ctx, fd_cs &cs,
++                         const struct ir3_shader_variant *v)
++ {
++-   emit_user_consts<CHIP>(v, cs, &ctx->constbuf[MESA_SHADER_COMPUTE]);
+++   emit_user_consts<CHIP>(ctx, v, cs, &ctx->constbuf[MESA_SHADER_COMPUTE]);
++ }
++ FD_GENX(fd6_emit_cs_user_consts);
++ 
+diff --git a/drivers/iokit/BoardGPU.cpp b/drivers/iokit/BoardGPU.cpp
+index f54a0cd..3fd0512 100644
+--- a/drivers/iokit/BoardGPU.cpp
++++ b/drivers/iokit/BoardGPU.cpp
+@@ -244,7 +244,7 @@ gpuRefusalSaid(void)
+                                                  * "drawn" mark only, not to be pushed out of the cache here (the plugin does) */
+ #define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit */
+ #define GPU_ASK_AGAIN_US        200             /* while waiting for the core: how long between two looks at how far it is */
+-#define GPU_PUSH_AGAIN_MS       16              /* a surface is pushed out of the cache again for a submission this long after the last (4 ms was 8 MB a submission, 2.4 GB/s on the home screen; 100 ms left a writer that does not say so stale for a tenth of a second, black or old blocks that flicker: one frame) */
++#define GPU_PUSH_AGAIN_MS       4               /* a surface is pushed out of the cache again for a submission this long after the last (4 ms was 8 MB a submission, 2.4 GB/s on the home screen; 100 ms left a writer that does not say so stale for a tenth of a second, black or old blocks that flicker: one frame) */
+ 
+ static IOLock * gGPULock;                       /* around everything that is the GPU's (hakios_gpu_...) */
+ static bool gGPUReported;
+@@ -1710,12 +1710,15 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
+ 	 */
+ 	for (uint32_t waited = 0; waited < GPU_SHOWN_WAIT_MS * 10; waited++) {
+ 		bool reading = false;
++		uint64_t now_wait = mach_absolute_time();
+ 
+ 		for (uint32_t i = 0; i < request->nr_bos && !reading; i++) {
+ 			struct gpu_buffer * b = buffer(bos[i].handle);
+ 			uint32_t flags = bos[i].flags;
+ 
+-			reading = b != NULL && b->surface != NULL && b->surface->shownReading != 0 &&
++			reading = b != NULL && b->surface != NULL &&
++			    (b->surface->shownReading != 0 ||
++			     (b->surface->shownUntil != 0 && now_wait < b->surface->shownUntil)) &&
+ 			    ((flags & MSM_SUBMIT_BO_WRITE) != 0 || (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == 0);
+ 		}
+ 		if (!reading) {
+diff --git a/drivers/iokit/MiniIOMobileFramebuffer.cpp b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+index 86eb4e8..5bab3a8 100644
+--- a/drivers/iokit/MiniIOMobileFramebuffer.cpp
++++ b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+@@ -1887,10 +1887,20 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 					}
+ 					__asm__ volatile ("dsb sy" ::: "memory");
+ 				}
++				OSIncrementAtomic((volatile SInt32 *) &held->shownReading);
+ 				direct = hakios_dd_show(held->pixels(), held->info.width, held->info.height, held->info.bytesPerRow);
++				if (direct) {
++					uint64_t scan;
++					nanoseconds_to_absolutetime(9 * NSEC_PER_MSEC, &scan);
++					held->shownUntil = mach_absolute_time() + scan;
++				}
++				OSDecrementAtomic((volatile SInt32 *) &held->shownReading);
+ 			}
+ 			if (direct) {
+ 				if (fDirect != NULL) {
++					if (fDirect != held) {
++						fDirect->shownUntil = 0;
++					}
+ 					MiniIOSurfaceDrop(fDirect);
+ 				}
+ 				fDirect = held;
+@@ -1909,6 +1919,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 	}
+ 	if (!direct && fDirect != NULL) {
+ 		hakios_dd_off();
++		fDirect->shownUntil = 0;
+ 		MiniIOSurfaceDrop(fDirect);
+ 		fDirect = NULL;
+ 	}
+diff --git a/drivers/iokit/MiniIOSurface.h b/drivers/iokit/MiniIOSurface.h
+index fb2a9f5..42c7b18 100644
+--- a/drivers/iokit/MiniIOSurface.h
++++ b/drivers/iokit/MiniIOSurface.h
+@@ -140,6 +140,7 @@ public:
+ 	 * of two frames in one picture.
+ 	 */
+ 	volatile uint32_t               shownReading;
++	volatile uint64_t               shownUntil;     /* fb_direct: absolute time until DPU finishes scanning this frame */
+ 	struct minisurf_result          info;           /* addresses not filled in */
+ 	struct minisurf_plane           planes[MINISURF_MAX_PLANES];
+ 	OSDictionary *                  values;
+diff --git a/userland/userland/src/drawable.m b/userland/userland/src/drawable.m
+index 13f54e6..1dec4d2 100644
+--- a/userland/userland/src/drawable.m
++++ b/userland/userland/src/drawable.m
+@@ -614,11 +614,15 @@ rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface, unsigne
+ 		surface.pixelFormat = fourcc;
+ 	} else if (surface.pixelFormat == '&w3r' && fourcc == 'w30r') {
+ 		surface.pixelFormat = fourcc;
++	} else if (surface.pixelFormat == 'LA08' && fourcc == '2C08') {
++		/* SpringBoard, Spotlight and UIKit/VoiceMemos create 2-byte 'LA08' glyph/mask surfaces
++		 * that QuartzCore samples as MTLPixelFormatRG8Unorm (30) (annibaledrawable.m:355,388). */
++		surface.pixelFormat = fourcc;
+ 	}
+ 	if (fourcc == 0) {
+ 		/* an integer view: the surface's own format only has to have pixels of the same size */
+ 		static const struct { uint32_t fourcc; unsigned bytes; } sizes[] = {
+-			{ 'A008', 1 }, { 'L008', 1 }, { '2C08', 2 }, { 'L016', 2 }, { 'BGRA', 4 }, { '&BGA', 4 },
++			{ 'A008', 1 }, { 'L008', 1 }, { '2C08', 2 }, { 'LA08', 2 }, { 'L016', 2 }, { 'BGRA', 4 }, { '&BGA', 4 },
+ 			{ 'RGBA', 4 }, { 'R10k', 4 }, { 'l10r', 4 }, { 'w30r', 4 }, { '&w3r', 4 }, { 'b3a8', 4 },
+ 			{ 'w40a', 4 }, { 'L032', 4 }, { 'RGhA', 8 }, { '&RhA', 8 },
+ 		};

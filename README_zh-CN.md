@@ -28,8 +28,8 @@
 | **CPU 与调频** | SM8850 Oryon（XNU 内 5× Oryon-M + 2× Oryon-L Prime；Core 0 归 `xnuloader`） | **正常工作** | 7/7 核心在线（`park_small=0`）；触控感知 `scmi_perf=3` 动态调频（触控期 1.56/1.50 GHz 保底、100 ms 空闲快降、SM8850 82/88/94 °C 阶梯温控）+ PSCI retention |
 | **内存、VM 与 DDR 带宽** | 16 GB LPDDR5X（XNU 可用窗口 `7935 MB`） | **正常工作** | `ZONE_MAP_VA_SIZE=12 GB` + 8 GB `compressor_pool_size` 封顶（移除 `vm_compression_limit=65536`，彻底消除 Jetsam `code 0xc` 强杀风暴，0 次强杀，`kmem_data` 翻倍）；`ramfs_getxattr` `Z_WAITOK` 修复与 `/private/var` 预热种子 |
 | **控制中心与系统服务** | iOS 26.6.2（`23G90`）arm64e 用户态 | **正常工作** | `cpuid.c`/`kern_machdep.c` 上报 `CPU_SUBTYPE_ARM64E`（控制中心全部模块恢复显示）；修复 `mkimage26.py` 192 处宿主机软链污染，`locationd`/`suggestd`/`backboardd` 零崩溃 |
-| **屏幕显示** | 1200×2608 120 Hz DSC OLED（`0xFC800000`） | **正常工作** | DPU 零拷贝直显（`fb_direct=1`，`VIG0/VIG1` + `apps_smmu` bank 2，0 SMMU 故障）+ `MiniIOMobileFramebuffer`（`fb_hz=120`，92 优先级呈递线程）+ `INTF_1` 实测 ~120 Hz；`RELEASE` 版 UEFI 画面纯净 |
-| **GPU 与 Metal 加速** | Adreno 840v2（`0x44050a31`，Gen8.2.1） | **正常工作** | 内核 L1–L15 + 批量 SMMU 刷页（映射降至 `~200 µs`）+ 延迟/触控/温控感知 DCVS（`160–902 MHz`，`gpu_perf_max=14`）+ `gGPUSpare` 后台预分配池 + Mesa 26.2.5（`libhakios-air.dylib` 渲染通道状态缓存与 `fd_resource_contents_undefined` GMEM 丢弃）+ `HakiosMetal.bundle`；手势与 Liquid Glass 流畅度大幅提升（`backboardd` CPU 降 4.7 倍，零崩溃） |
+| **屏幕显示** | 1200×2608 120 Hz DSC OLED（`0xFC800000`） | **正常工作** | DPU 零拷贝直显（`fb_direct=1`，`VIG0/VIG1` + `apps_smmu` bank 2，0 SMMU 故障，9 ms 有界 `shownUntil` 扫出保护、`0` 次 GPU 死等超时）+ `MiniIOMobileFramebuffer`（`fb_hz=120`，实测持续直显高达 `118 fps`）+ `INTF_1` 实测 ~120 Hz；`RELEASE` 版 UEFI 画面纯净 |
+| **GPU 与 Metal 加速** | Adreno 840v2（`0x44050a31`，Gen8.2.1） | **正常工作** | 内核 L1–L15 + 批量 SMMU 刷页（映射降至 `~200 µs`）+ 延迟/触控/温控感知 DCVS（`160–902 MHz`，`gpu_perf_max=14`）+ `gGPUSpare` 后台预分配池 + `GPU_PUSH_AGAIN_MS=4` + Mesa 26.2.5（`libhakios-air.dylib` 合入 `cbuf_written`、`is_shared` 禁止 shadow、尾部空纹理/UBO 槽位清零、FB 切换刷新与 `u_blitter`/compute 状态失效）+ `HakiosMetal.bundle`（`'LA08'` 零拷贝导入 + 16 ms 小表面刷新）；流畅度进一步提升（`backboardd` CPU 降 4.7 倍，零崩溃） |
 | **触控屏** | Synaptics S3910P（`synaptics,tcm-spi`，QUPv3 wrap4 SE0 / GPII 1） | **正常工作** | 1200×2608（18×39 阵面）9.6 MHz SPI + SMMU SMR 5/6，系统内正常滑动点击操作 |
 | **物理按键** | PMK8850 PON Gen3 + TLMM GPIO 101 | **正常工作** | 电源键、音量下、音量上通过 SPMI Arbiter v8 与 GPIO 正常工作 |
 | **实时时钟（RTC）** | PMK8850 RTC（`0x6100`） | **正常工作** | 启动自动读取并同步宿主机时间戳 |
@@ -71,7 +71,7 @@
 │   ├── hardware-byron.md      脱敏硬件参数与内存布局记录
 │   └── porting-plan.md        WSL 构建步骤与 Stage 1–5 路线图
 ├── patches/
-│   └── hakios-pudding/        按阶段整理的 HakiOS 内核与用户态干净补丁（0001–0010，不含闭源固件与外部 GPL 目标文件）
+│   └── hakios-pudding/        按阶段整理的 HakiOS 内核与用户态干净补丁（0001–0011，不含闭源固件与外部 GPL 目标文件）
 ├── scripts/
 │   ├── check-privacy.py       提交前隐私检查脚本（阻止提交设备指纹与私有文件）
 │   └── install-hooks.sh       安装本地 pre-commit 隐私检查钩子

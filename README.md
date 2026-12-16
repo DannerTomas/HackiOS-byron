@@ -34,8 +34,8 @@ Real-hardware bringup status on **Xiaomi 17 Max (`byron`, SM8850)** running **iO
 | **CPU & Frequency** | SM8850 Oryon (`5× Oryon-M + 2× Oryon-L Prime` in XNU; Core 0 held by `xnuloader`) | **Working** | 7/7 SMP cores online (`park_small=0`); touch-aware `scmi_perf=3` schedutil (1.56/1.50 GHz touch floor, fast 100 ms idle drop, SM8850 82/88/94 °C die thermal stepping) + PSCI retention |
 | **Memory, VM & DDR** | 16 GB LPDDR5X (`7935 MB` XNU RAM window) | **Working** | `ZONE_MAP_VA_SIZE=12 GB` + 8 GB `compressor_pool_size` cap (removed `vm_compression_limit=65536` -> eliminated Jetsam `code 0xc` storms, `0` kills, 7.4 GB each `kmem_data` range); `ramfs_getxattr` `Z_WAITOK` + `/private/var` pre-warmed seed |
 | **Control Center & System Services** | iOS 26.6.2 (`23G90`) arm64e userland | **Working** | `CPU_SUBTYPE_ARM64E` reported by `cpuid.c`/`kern_machdep.c` (all Control Center modules populated); 192 host-prefixed symlinks fixed in `mkimage26.py`, `locationd`/`suggestd`/`backboardd` 0 crashes |
-| **Display** | 1200×2608 120 Hz DSC AMOLED (`0xFC800000`) | **Working** | Zero-copy direct display (`fb_direct=1`, DPU `VIG0/VIG1` + `apps_smmu` bank 2, 0 SMMU faults) + `MiniIOMobileFramebuffer` (`fb_hz=120`, priority 92 presenter) + `INTF_1` ~120 Hz cadence; clean screen with `RELEASE` UEFI |
-| **GPU & Metal** | Adreno 840v2 (`0x44050a31`, Gen8.2.1) | **Working** | Full L1–L15 + batched SMMU dirty flush (`~200 µs` map) + latency/touch-boost/thermal-capped DCVS (`160–902 MHz`, `gpu_perf_max=14`) + `gGPUSpare` background buffer pool + Mesa 26.2.5 (`libhakios-air.dylib` render-pass state caching + `fd_resource_contents_undefined` GMEM discard) + `HakiosMetal.bundle`; smooth Liquid Glass & gestures (`backboardd` CPU cut 4.7×, 0 crashes) |
+| **Display** | 1200×2608 120 Hz DSC AMOLED (`0xFC800000`) | **Working** | Zero-copy direct display (`fb_direct=1`, DPU `VIG0/VIG1` + `apps_smmu` bank 2, 0 SMMU faults, bounded 9 ms `shownUntil` scanout guard -> `0` GPU stall timeouts) + `MiniIOMobileFramebuffer` (`fb_hz=120`, sustained up to `118 fps` direct) + `INTF_1` ~120 Hz cadence; clean screen with `RELEASE` UEFI |
+| **GPU & Metal** | Adreno 840v2 (`0x44050a31`, Gen8.2.1) | **Working** | Full L1–L15 + batched SMMU dirty flush (`~200 µs` map) + latency/touch-boost/thermal-capped DCVS (`160–902 MHz`, `gpu_perf_max=14`) + `gGPUSpare` background buffer pool + `GPU_PUSH_AGAIN_MS=4` + Mesa 26.2.5 (`libhakios-air.dylib` with `cbuf_written`, `is_shared` no-shadow, unbound texture/UBO slot zeroing, FB-switch flush & `u_blitter`/compute state invalidation) + `HakiosMetal.bundle` (zero-copy `'LA08'` import + 16 ms small-surface refresh); smooth Liquid Glass & gestures (`backboardd` CPU cut 4.7×, 0 crashes) |
 | **Touchscreen** | Synaptics S3910P (`synaptics,tcm-spi`, QUPv3 wrap4 SE0 / GPII 1) | **Working** | Live multi-touch at 1200×2608 (18×39 sensor) over 9.6 MHz SPI + SMMU SMR 5/6 |
 | **Physical Buttons** | PMK8850 PON Gen3 + TLMM GPIO 101 | **Working** | Power, Volume Down, and Volume Up via SPMI Arbiter v8 + GPIO |
 | **RTC** | PMK8850 RTC (`0x6100`) | **Working** | Read at boot; wall-clock offset synced with host epoch |
@@ -90,7 +90,7 @@ Real-hardware bringup status on **Xiaomi 17 Max (`byron`, SM8850)** running **iO
 │   ├── hardware-byron.md      sanitized hardware & memory-map notes
 │   └── porting-plan.md        WSL build instructions, Stage 1–5 roadmap
 ├── patches/
-│   └── hakios-pudding/        staged HakiOS kernel & userland patches (0001–0010; no vendor blobs or external GPL objects)
+│   └── hakios-pudding/        staged HakiOS kernel & userland patches (0001–0011; no vendor blobs or external GPL objects)
 ├── scripts/
 │   ├── check-privacy.py       refuses to commit device-identifying material
 │   └── install-hooks.sh       installs the local pre-commit privacy hook
