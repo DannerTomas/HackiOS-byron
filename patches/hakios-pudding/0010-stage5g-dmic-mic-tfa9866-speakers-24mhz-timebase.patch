@@ -1,0 +1,1844 @@
+diff --git a/drivers/board/adsp.c b/drivers/board/adsp.c
+old mode 100644
+new mode 100755
+index 994f924..e226bd1
+--- a/drivers/board/adsp.c
++++ b/drivers/board/adsp.c
+@@ -3499,7 +3499,7 @@ hakios_adsp_stop(void)
+ 	hakios_sound_dsp_down();               /* the amplifiers, the stream and the port first, while the DSP still listens */
+ 	hakios_mic_dsp_down();                 /* ... and the microphones' path: its stream, its votes and clocks, the codec */
+ 	if (CONFIG_SOUND_SPF) {
+-		if (hakios_board_has(HAKIOS_HAS_SPEAKER_CS35L43)) {
++		if (hakios_board_has(HAKIOS_HAS_SPEAKER_CS35L43) || (hakios_board() != NULL && hakios_board()->name != NULL && strcmp(hakios_board()->name, "byron") == 0)) {
+ 			hakios_sound_spf_dsp_down();
+ 		}
+ 	}
+@@ -3532,7 +3532,7 @@ hakios_adsp_quiesce(void)
+ {
+ 	hakios_sound_quiesce();                /* the amplifiers off, whatever the DSP's state */
+ 	if (CONFIG_SOUND_SPF) {
+-		if (hakios_board_has(HAKIOS_HAS_SPEAKER_CS35L43)) {
++		if (hakios_board_has(HAKIOS_HAS_SPEAKER_CS35L43) || (hakios_board() != NULL && hakios_board()->name != NULL && strcmp(hakios_board()->name, "byron") == 0)) {
+ 			hakios_sound_spf_quiesce();
+ 		}
+ 	}
+@@ -3589,7 +3589,7 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
+ 		hakios_sound_dsp_up();         /* (boot-arg sound=N: the speakers' path, board/sound.c) */
+ 		hakios_mic_dsp_up();           /* (boot-arg mic=N: the microphones' path, board/mic.c) */
+ 		if (CONFIG_SOUND_SPF) {
+-			if (hakios_board_has(HAKIOS_HAS_SPEAKER_CS35L43)) {
++			if (hakios_board_has(HAKIOS_HAS_SPEAKER_CS35L43) || (hakios_board() != NULL && hakios_board()->name != NULL && strcmp(hakios_board()->name, "byron") == 0)) {
+ 				hakios_sound_spf_dsp_up();
+ 			}
+ 		}
+diff --git a/drivers/board/guard.c b/drivers/board/guard.c
+old mode 100644
+new mode 100755
+index a6d8045..fcaa550
+--- a/drivers/board/guard.c
++++ b/drivers/board/guard.c
+@@ -77,7 +77,7 @@ static const int64_t hpf_b0 = 1054047540, hpf_b1 = -2108095079, hpf_b2 = 1054047
+ static const int64_t hpf_a1 = -2107733822, hpf_a2 = 1034714513;
+ 
+ static struct {
+-	bool hpf;
++	bool hpf, pcm_volume;
+ 	uint64_t gain;                          /* the gain before everything, Q30 (1 to 4) */
+ 	volatile uint32_t attenuation;          /* the amplifiers' level under Android's, eighths of a dB; HAKIOS_GUARD_SILENT: off */
+ 	volatile uint32_t monitor;              /* the monitor's reduction, eighths of a dB */
+@@ -146,6 +146,12 @@ hakios_guard_attenuation(uint32_t below)
+ 	guard.attenuation = below;
+ }
+ 
++void
++hakios_guard_pcm_volume(bool enable)
++{
++	guard.pcm_volume = enable;
++}
++
+ void
+ hakios_guard_monitor(uint32_t below)
+ {
+@@ -156,8 +162,10 @@ static void
+ block(int16_t *frames, uint32_t count)
+ {
+ 	uint32_t attenuation = guard.attenuation;
++	bool pcm_vol = guard.pcm_volume;
+ 	struct hakios_guard_report *r = &guard.report;
+-	uint64_t to_speaker = attenuation == HAKIOS_GUARD_SILENT ? 0 : amplitude(2 * attenuation);
++	uint64_t vol_amp = (pcm_vol && attenuation != HAKIOS_GUARD_SILENT) ? amplitude(attenuation) : (pcm_vol ? 0 : ONE);
++	uint64_t to_speaker = pcm_vol ? ONE : (attenuation == HAKIOS_GUARD_SILENT ? 0 : amplitude(2 * attenuation));
+ 	uint64_t sum[2] = { 0, 0 }, g2 = ONE, g, start = guard.level, ceiling;
+ 	uint32_t binding = 0;
+ 
+@@ -179,7 +187,11 @@ block(int16_t *frames, uint32_t count)
+ 		} else {
+ 			y = x;
+ 		}
+-		work[i] = (int32_t)((y + 128) >> 8);
++		int32_t sample = (int32_t)((y + 128) >> 8);
++		if (pcm_vol) {
++			sample = (int32_t)(((int64_t)sample * (int64_t)vol_amp) >> 30);
++		}
++		work[i] = sample;
+ 		sum[c] += (uint64_t)((int64_t)work[i] * work[i]);
+ 	}
+ 
+@@ -222,7 +234,9 @@ block(int16_t *frames, uint32_t count)
+ 
+ 	/* the peaks: no sample over the limit at the speaker (and none over full scale) */
+ 	ceiling = FULL_SCALE - 1;
+-	if (attenuation != HAKIOS_GUARD_SILENT && attenuation < PEAK_LIMIT) {
++	if (pcm_vol) {
++		ceiling = (uint64_t)FULL_SCALE * amplitude(PEAK_LIMIT) >> 30;
++	} else if (attenuation != HAKIOS_GUARD_SILENT && attenuation < PEAK_LIMIT) {
+ 		ceiling = (uint64_t)FULL_SCALE * amplitude(PEAK_LIMIT - attenuation) >> 30;
+ 	}
+ 	for (uint32_t f = 0; f < count; f++) {
+diff --git a/drivers/board/mic_wcd939x.c b/drivers/board/mic_wcd939x.c
+old mode 100644
+new mode 100755
+index 8ae11f8..1eabf29
+--- a/drivers/board/mic_wcd939x.c
++++ b/drivers/board/mic_wcd939x.c
+@@ -89,6 +89,20 @@ HAKIOS_DEFINE_SAY(true)
+ #define TX2_PATH_CFG0                   0x504u
+ #define TX2_VOL_CTL                     0x50cu
+ #define TX2_PATH_SEC2                   0x518u
++/* VA macro DMIC clock & DEC0 registers (shared LPI DMIC pad clocks + decimator domain) */
++#define VA_DMIC0_CLK_CTL                0x084u
++#define VA_DMIC1_CLK_CTL                0x088u
++#define VA_DMIC2_CLK_CTL                0x08cu
++#define VA_DMIC_RST_ALL                 0x094u
++#define VA_ADC_MUX0_CFG0                0x100u
++#define VA_ADC_MUX0_CFG1                0x104u
++#define VA_TX0_PATH_CTL                 0x400u
++#define VA_TX0_PATH_CFG0                0x404u
++#define VA_TX0_VOL_CTL                  0x40cu
++#define VA_TX0_PATH_SEC2                0x418u
++/* Byron direct LPASS DMIC GPIOs (verified from byron_live.dts + odm mixer_paths_canoe_mtp.xml) */
++#define BYRON_DMIC01_EN_GPIO            164u
++#define BYRON_DMIC45_EN_GPIO            165u
+ 
+ /* Qualcomm SoundWire Master v2.0 register offsets (Linux drivers/soundwire/qcom.c) */
+ #define SWRM_COMP_HW_VERSION            0x0000u
+@@ -190,14 +204,14 @@ HAKIOS_DEFINE_SAY(true)
+ 
+ #define CAP_RATE                        48000u
+ #define CAP_PERIODS                     8u
+-#define CAP_PERIOD_FRAMES               960u    /* 20 ms mono */
++#define CAP_PERIOD_FRAMES               480u    /* 10 ms mono (8 periods = 80 ms DSP ring) */
+ #define CAP_PERIOD_BYTES                (CAP_PERIOD_FRAMES * 2u)
+ #define CAP_READ_TOKEN_BASE             0x90000000u
+ #define CAP_GPR_TIMEOUT_MS              1000u
+ 
+ #define MIC_RING_FRAMES                 16384u
+-#define MIC_RING_KEEP                   1920u   /* 40 ms */
+-#define MIC_RING_MOST                   4800u   /* 100 ms */
++#define MIC_RING_KEEP                   2400u   /* 50 ms initial cushion (absorbs CoreAudio 1024-frame chunks + jitter) */
++#define MIC_RING_MOST                   9600u   /* 200 ms max latency cap */
+ 
+ /* ---- MMIO Blocks & Driver State ------------------------------------------------------------ */
+ 
+@@ -222,6 +236,16 @@ static uint32_t mic_lpaif = LPAIF_INTF_TYPE_LPAIF_RXTX;
+ static uint32_t mic_intf = CODEC_DMA_INTF_IDX_TX_3;
+ static uint32_t mic_mask = 0x4u;
+ static uint32_t mic_direct;
++static bool mic_dmic_mode;
++static uint32_t mic_dmic_sel = 2u;              /* DMIC1 = bot-main-dmic (0=ZERO,1=DMIC0,2=DMIC1,3=DMIC2...) */
++static uint32_t mic_dmic_div = 4u;              /* VA DMIC clk div index: 5 -> /16 (1.2 MHz) */
++static uint32_t mic_selftest;                   /* mic_selftest=1: run 2s capture RMS check before /dev/hakios-mic */
++static const uint8_t byron_dmic_en_pins[2] = { BYRON_DMIC01_EN_GPIO, BYRON_DMIC45_EN_GPIO };
++static const uint8_t byron_lpi_dmic_pins[6] = { 6, 7, 8, 9, 12, 13 }; /* CLK0/DATA0, CLK1/DATA1, CLK2/DATA2 */
++static uint32_t saved_dmic_en_cfg[2], saved_dmic_en_io[2];
++static bool dmic_en_taken;
++static uint32_t saved_lpi_dmic_cfg[6], saved_lpi_dmic_io[6];
++static bool lpi_dmic_taken, va_dmic_on;
+ static bool mic_running, mic_broken, swrm_is_v2;
+ static volatile bool mic_stopping;
+ static char mic_last_op[96] = "idle";
+@@ -890,8 +914,159 @@ wcd939x_swr_datapath_on(void)
+ 	return (mb_rd(&blk_va_swr, SWRM_MCP_STATUS) & 1u) == bank;
+ }
+ 
++/* ---- Byron Direct LPASS DMIC Helpers (no WCD939x codec) ------------------------------------ */
++
++static bool
++dmic_enable_pins_on(void)
++{
++	for (unsigned i = 0; i < 2; i++) {
++		uint32_t off = 0x1000u * byron_dmic_en_pins[i];
++		saved_dmic_en_cfg[i] = mb_rd(&blk_tlmm, off);
++		saved_dmic_en_io[i] = mb_rd(&blk_tlmm, off + 4u);
++	}
++	dmic_en_taken = true;
++	for (unsigned i = 0; i < 2; i++) {
++		uint32_t off = 0x1000u * byron_dmic_en_pins[i];
++		uint32_t cfg = (saved_dmic_en_cfg[i] & ~0x3ffu) | (1u << 9) | (3u << 6) | 3u;
++		if (cfg & (1u << 11)) {
++			cfg |= (1u << 12);
++		}
++		if (!mb_wr_check(&blk_tlmm, "dmic_en io", off + 4u, 2u, 2u) ||
++		    !mb_wr_check(&blk_tlmm, "dmic_en cfg", off, cfg, 0x3ffu)) {
++			return false;
++		}
++	}
++	return true;
++}
++
++static void
++dmic_enable_pins_restore(void)
++{
++	if (!dmic_en_taken) {
++		return;
++	}
++	mic_broken = false;
++	for (unsigned i = 0; i < 2; i++) {
++		uint32_t off = 0x1000u * byron_dmic_en_pins[i];
++		(void)mb_wr_check(&blk_tlmm, "dmic_en io restore", off + 4u, saved_dmic_en_io[i] & 2u, 2u);
++		(void)mb_wr_check(&blk_tlmm, "dmic_en cfg restore", off, saved_dmic_en_cfg[i], 0x3ffu);
++	}
++	dmic_en_taken = false;
++}
++
++static bool
++lpi_dmic_pins_on(void)
++{
++	for (unsigned i = 0; i < 6; i++) {
++		uint32_t off = 0x1000u * byron_lpi_dmic_pins[i];
++		saved_lpi_dmic_cfg[i] = mb_rd(&blk_lpi, off);
++		saved_lpi_dmic_io[i] = mb_rd(&blk_lpi, off + 4u);
++	}
++	lpi_dmic_taken = true;
++	for (unsigned i = 0; i < 6; i++) {
++		uint32_t off = 0x1000u * byron_lpi_dmic_pins[i];
++		bool is_clk = ((i & 1u) == 0);
++		uint32_t cfg = (saved_lpi_dmic_cfg[i] & ~0x3ffu) | LPI_PIN_FUNC(1) | (3u << 6);
++		if (is_clk) {
++			cfg |= (1u << 9);
++		}
++		if (is_clk && !mb_wr_check(&blk_lpi, "lpi dmic clk io", off + 4u, 2u, 2u)) {
++			return false;
++		}
++		if (!mb_wr_check(&blk_lpi, "lpi dmic cfg", off, cfg, 0x3ffu)) {
++			return false;
++		}
++	}
++	return true;
++}
++
++static void
++lpi_dmic_pins_restore(void)
++{
++	if (!lpi_dmic_taken) {
++		return;
++	}
++	mic_broken = false;
++	for (unsigned i = 0; i < 6; i++) {
++		uint32_t off = 0x1000u * byron_lpi_dmic_pins[i];
++		(void)mb_wr_check(&blk_lpi, "lpi dmic cfg restore", off, saved_lpi_dmic_cfg[i], 0x3ffu);
++		(void)mb_wr_check(&blk_lpi, "lpi dmic io restore", off + 4u, saved_lpi_dmic_io[i] & 2u, 2u);
++	}
++	lpi_dmic_taken = false;
++}
++
++static bool
++va_dmic_clocks_on(void)
++{
++	uint32_t clk_val = ((mic_dmic_div & 7u) << 1) | 1u;
++	va_dmic_on = true;
++	/* Note: TX_MACRO 0x080 is RO/0 on SM8850; FS_BROADCAST_EN is on VA_MACRO 0x080 (already set). */
++	(void)mb_wr_check(&blk_va_macro, "VA DMIC_RST_ALL", VA_DMIC_RST_ALL, 0u, 0);
++	(void)mb_wr_check(&blk_va_macro, "VA DMIC0_CLK_CTL", VA_DMIC0_CLK_CTL, clk_val, 0);
++	(void)mb_wr_check(&blk_va_macro, "VA DMIC1_CLK_CTL", VA_DMIC1_CLK_CTL, clk_val, 0);
++	(void)mb_wr_check(&blk_va_macro, "VA DMIC2_CLK_CTL", VA_DMIC2_CLK_CTL, clk_val, 0);
++	/* Keep VA DEC0 awake so shared DMIC pad receivers & decimator island stay active. */
++	(void)mb_wr_check(&blk_va_macro, "VA MUX0_CFG1", VA_ADC_MUX0_CFG1, 0u, 0);
++	(void)mb_wr_check(&blk_va_macro, "VA MUX0_CFG0", VA_ADC_MUX0_CFG0, (mic_dmic_sel & 0xfu) << 4, 0);
++	(void)mb_wr_check(&blk_va_macro, "VA TX0_PATH_CFG0", VA_TX0_PATH_CFG0, (1u << 7) | (2u << 5), 0);
++	(void)mb_wr_check(&blk_va_macro, "VA TX0_PATH_CTL", VA_TX0_PATH_CTL, (1u << 5) | 0x04u, 0);
++	/* Configure VA SWR_MIC_CTL0..2 (0x0d0..0x0d8) and clear v4.1/v5 ADPT block (0x800). */
++	for (unsigned i = 0; i < 3u; i++) {
++		uint32_t off = 0x00d0u + i * 4u;
++		(void)mb_bits(&blk_va_macro, "VA SWR_MIC_CTL", off, 0xeeu, 0xccu);
++	}
++	(void)mb_wr_check(&blk_va_macro, "VA TX0_SEC2 2", VA_TX0_PATH_SEC2, 2u, 0);
++	sleep_ms(6);
++	(void)mb_wr_check(&blk_va_macro, "VA TX0_SEC2 0", VA_TX0_PATH_SEC2, 0u, 0);
++	(void)mb_wr_check(&blk_va_macro, "VA TX0_VOL", VA_TX0_VOL_CTL, 0u, 0);
++	(void)mb_bits(&blk_va_macro, "VA ADPT0 off", 0x0800u, 0xffu, 0u);
++	return true;
++}
++
++static void
++va_dmic_clocks_off(void)
++{
++	if (!va_dmic_on) {
++		return;
++	}
++	mic_broken = false;
++	(void)mb_bits(&blk_va_macro, "VA TX0 off", VA_TX0_PATH_CTL, 0x30u, 0x10u);
++	(void)mb_wr_check(&blk_va_macro, "VA DMIC0 off", VA_DMIC0_CLK_CTL, 0u, 0);
++	(void)mb_wr_check(&blk_va_macro, "VA DMIC1 off", VA_DMIC1_CLK_CTL, 0u, 0);
++	(void)mb_wr_check(&blk_va_macro, "VA DMIC2 off", VA_DMIC2_CLK_CTL, 0u, 0);
++	va_dmic_on = false;
++}
++
+ static bool dec2_enabled;
+ 
++static bool
++tx_dec2_dmic_on(void)
++{
++	dec2_enabled = true;
++	/* Byron bot-main-dmic: TX_AIF1_CAP Mixer DEC2 + TX DMIC MUX2 = DMIC1 (sel=2), +10 dB gain. */
++	(void)mb_wr_check(&blk_tx_macro, "TX_ADC_MUX2_CFG1 (MSM_DMIC)", TX_ADC_MUX2_CFG1, 0u, 0);
++	(void)mb_wr_check(&blk_tx_macro, "TX_ADC_MUX2_CFG0 (DMIC)", TX_ADC_MUX2_CFG0, (mic_dmic_sel & 0xfu) << 4, 0);
++	(void)mb_wr_check(&blk_tx_macro, "TX2_PATH_CFG0 (DMIC+HPF)", TX2_PATH_CFG0, (1u << 7) | (2u << 5), 0);
++	(void)mb_bits(&blk_tx_macro, "TX2_PATH_CTL mute+en+48k", TX2_PATH_CTL, 0x3fu, 0x34u);
++	(void)mb_wr_check(&blk_tx_macro, "TX2_VOL_CTL (+12dB)", TX2_VOL_CTL, 12u, 0);
++	(void)mb_wr_check(&blk_tx_macro, "TX2_SEC2 2", TX2_PATH_SEC2, 2u, 0);
++	sleep_ms(6);
++	(void)mb_wr_check(&blk_tx_macro, "TX2_SEC2 0", TX2_PATH_SEC2, 0u, 0);
++	/* Clear SM8850 TX_MACRO ADPT block for DEC2 (0x800 + 2*0x80 = 0x900). */
++	uint32_t adpt_before = mb_rd(&blk_tx_macro, 0x0900u);
++	(void)mb_bits(&blk_tx_macro, "TX2 ADPT off", 0x0900u, 0xffu, 0u);
++	say("mic-dmic: TX2 mux0=%#x mux1=%#x cfg0=%#x ctl=%#x sec2=%#x adpt=%#x->%#x | TX c0=%#x c4=%#x c8=%#x | VA dmic=%#x/%#x/%#x rst=%#x adpt=%#x\n",
++	    mb_rd(&blk_tx_macro, TX_ADC_MUX2_CFG0), mb_rd(&blk_tx_macro, TX_ADC_MUX2_CFG1),
++	    mb_rd(&blk_tx_macro, TX2_PATH_CFG0), mb_rd(&blk_tx_macro, TX2_PATH_CTL),
++	    mb_rd(&blk_tx_macro, TX2_PATH_SEC2), adpt_before, mb_rd(&blk_tx_macro, 0x0900u),
++	    mb_rd(&blk_tx_macro, 0x00c0u), mb_rd(&blk_tx_macro, 0x00c4u), mb_rd(&blk_tx_macro, 0x00c8u),
++	    mb_rd(&blk_va_macro, VA_DMIC0_CLK_CTL), mb_rd(&blk_va_macro, VA_DMIC1_CLK_CTL),
++	    mb_rd(&blk_va_macro, VA_DMIC2_CLK_CTL), mb_rd(&blk_va_macro, VA_DMIC_RST_ALL),
++	    mb_rd(&blk_va_macro, 0x0800u));
++
++	return true;
++}
++
+ static bool
+ tx_dec2_on(void)
+ {
+@@ -1232,7 +1407,6 @@ cap_graph_up(void)
+ 		struct param_id_hw_ep_mf ep_mf = { CAP_RATE, 16, 1, DATA_FORMAT_FIXED_POINT };
+ 		struct param_id_hw_ep_frame_size_factor fsf = { 1 };
+ 		struct param_id_hw_ep_power_mode_cfg pmode = { 0 }; /* Linux audioreach.c default for HEAP_DEFAULT */
+-		struct param_id_rd_sh_mem_cfg rd_cfg = { 1, 0 };    /* deliver as soon as 1 frame arrives */
+ 		struct {
+ 			struct media_format_hdr hdr;
+ 			struct payload_pcm_output_format_cfg pcm;
+@@ -1262,9 +1436,7 @@ cap_graph_up(void)
+ 		    !cap_set_one_param("CAP SET_CFG CODEC_DMA_INTF", CAP_IID_CODEC_DMA_SRC,
+ 		        PARAM_ID_CODEC_DMA_INTF_CFG, &dma_cfg, sizeof(dma_cfg)) ||
+ 		    (!mic_direct && !cap_set_one_param("CAP SET_CFG PCM_CNV", CAP_IID_PCM_CNV,
+-		        PARAM_ID_PCM_OUTPUT_FORMAT_CFG, &mf, sizeof(mf))) ||
+-		    !cap_set_one_param("CAP SET_CFG RD_SH_MEM_CFG", CAP_IID_RD_SHMEM_EP,
+-		        PARAM_ID_RD_SH_MEM_CFG, &rd_cfg, sizeof(rd_cfg))) {
++		        PARAM_ID_PCM_OUTPUT_FORMAT_CFG, &mf, sizeof(mf)))) {
+ 			return false;
+ 		}
+ 	}
+@@ -1353,7 +1525,7 @@ static int16_t *mic_ring;
+ static volatile uint64_t mic_ring_wr;
+ static uint64_t mic_ring_rd;
+ static bool mic_ring_primed;
+-static volatile uint32_t mic_darwin_open;
++static volatile uint32_t mic_darwin_open, mic_ring_overflows;
+ 
+ static void
+ mic_ring_push(const int16_t *samples, uint32_t count)
+@@ -1369,6 +1541,9 @@ mic_ring_push(const int16_t *samples, uint32_t count)
+ static int
+ wcd_mic_dev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
+ {
++	mic_ring_rd = __atomic_load_n(&mic_ring_wr, __ATOMIC_ACQUIRE);
++	mic_ring_primed = false;
++	mic_ring_overflows = 0;
+ 	mic_darwin_open = 1;
+ 	return 0;
+ }
+@@ -1395,11 +1570,17 @@ wcd_mic_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+ 	if (avail > MIC_RING_MOST) {
+ 		mic_ring_rd = wr_pos - MIC_RING_KEEP;
+ 		avail = MIC_RING_KEEP;
++		mic_ring_overflows++;
+ 	}
+-	if (!mic_ring_primed && avail < MIC_RING_KEEP) {
++	if (!mic_ring_primed) {
++		if (avail < MIC_RING_KEEP) {
++			return 0;
++		}
++		mic_ring_primed = true;
++	}
++	if (avail == 0) {
+ 		return 0;
+ 	}
+-	mic_ring_primed = (avail >= want);
+ 	while (want > 0 && avail > 0) {
+ 		uint64_t at = mic_ring_rd % MIC_RING_FRAMES;
+ 		uint64_t n = want < avail ? want : avail;
+@@ -1458,9 +1639,10 @@ mic_capture_loop(bool for_darwin)
+ 			return false;
+ 		}
+ 		if ((cap_ready_mask & (1u << next)) == 0) {
+-			sleep_ms(2);
++			sleep_ms(1);
+ 			continue;
+ 		}
++		while ((cap_ready_mask & (1u << next)) != 0 && !mic_stopping && !mic_broken) {
+ 		OSBitAndAtomic(~(1u << next), &cap_ready_mask);
+ 		{
+ 			int16_t *samples = (int16_t *)(cap_mem_va + 4096u * next);
+@@ -1472,6 +1654,11 @@ mic_capture_loop(bool for_darwin)
+ 			}
+ 			if (got > 0) {
+ 				heard_us = now;
++				if (unmuted && sec == 0 && frames >= 24000u && frames < 24000u + got && got >= 8u) {
++					say("mic-dmic: sample[0..7]=%d %d %d %d %d %d %d %d (got=%u)\n",
++					    samples[0], samples[1], samples[2], samples[3],
++					    samples[4], samples[5], samples[6], samples[7], got);
++				}
+ 			}
+ 			for (uint32_t i = 0; i < got; i++) {
+ 				int32_t v = samples[i];
+@@ -1503,6 +1690,7 @@ mic_capture_loop(bool for_darwin)
+ 			return false;
+ 		}
+ 		next = (next + 1u) % CAP_PERIODS;
++		}
+ 		if (frames >= CAP_RATE) {
+ 			uint64_t ms2 = squares / frames;
+ 			uint32_t rms = 0;
+@@ -1520,6 +1708,10 @@ mic_capture_loop(bool for_darwin)
+ 			squares = 0;
+ 		}
+ 	}
++	if (for_darwin) {
++		say("mic-wcd939x: capture done (reads=%u err=%u ring_overflows=%u)\n",
++		    cap_reads_done, cap_read_errors, mic_ring_overflows);
++	}
+ 	return !mic_broken;
+ }
+ 
+@@ -1528,10 +1720,17 @@ mic_undo_all(void)
+ {
+ 	cap_graph_down();
+ 	tx_dec2_off();
+-	va_swrm_v2_off();
+-	va_tx_macro_clocks_off();
+-	lpi_swr_pins_restore();
+-	wcd_reset_restore();
++	if (mic_dmic_mode) {
++		va_dmic_clocks_off();
++		va_tx_macro_clocks_off();
++		lpi_dmic_pins_restore();
++		dmic_enable_pins_restore();
++	} else {
++		va_swrm_v2_off();
++		va_tx_macro_clocks_off();
++		lpi_swr_pins_restore();
++		wcd_reset_restore();
++	}
+ 	lpass_clocks_off();
+ }
+ 
+@@ -1541,6 +1740,18 @@ mic_path_up(void)
+ 	if (!lpass_clocks_on()) {
+ 		return false;
+ 	}
++	if (mic_dmic_mode) {
++		if (!dmic_enable_pins_on() || !lpi_dmic_pins_on() || !va_tx_macro_clocks_on() ||
++		    !va_dmic_clocks_on() || !tx_dec2_dmic_on()) {
++			return false;
++		}
++		sleep_ms(10);
++		say("mic-dmic: path ready (sel=DMIC%u div=%u TX MCLK=%#x FS=%#x DEC2=%#x VA DMIC0=%#x)\n",
++		    mic_dmic_sel > 0 ? mic_dmic_sel - 1u : 0u, mic_dmic_div,
++		    mb_rd(&blk_tx_macro, MACRO_MCLK_CONTROL), mb_rd(&blk_tx_macro, MACRO_FS_CNT_CONTROL),
++		    mb_rd(&blk_tx_macro, TX2_PATH_CTL), mb_rd(&blk_va_macro, VA_DMIC0_CLK_CTL));
++		return cap_graph_up();
++	}
+ 	if (!wcd_reset_release() || !lpi_swr_pins_on() || !va_tx_macro_clocks_on() || !va_swrm_v2_on()) {
+ 		return false;
+ 	}
+@@ -1570,12 +1781,28 @@ mic_path_up(void)
+ static void
+ wcd_mic_thread(__unused void *param, __unused wait_result_t result)
+ {
+-	say("mic-wcd939x: starting level=%u (va_swr=%#x reset=gpio%u)\n",
+-	    mic_level, blk_va_swr.phys, codec_reset_gpio);
++	if (mic_dmic_mode) {
++		say("mic-dmic: starting level=%u (byron direct DMIC sel=%u div=%u en=gpio%u/%u)\n",
++		    mic_level, mic_dmic_sel, mic_dmic_div, byron_dmic_en_pins[0], byron_dmic_en_pins[1]);
++	} else {
++		say("mic-wcd939x: starting level=%u (va_swr=%#x reset=gpio%u)\n",
++		    mic_level, blk_va_swr.phys, codec_reset_gpio);
++	}
+ 
+ 	if (mic_level == 4) {
+ 		int major = cdevsw_add(-1, &wcd_mic_cdevsw);
+ 
++		if (mic_selftest != 0 && !mic_stopping && hakios_adsp_gpr_ready()) {
++			uint32_t saved_secs = mic_secs;
++			mic_secs = 3u;
++			lck_mtx_lock(&wcd_mic_lock);
++			mic_broken = false;
++			bool ok = mic_path_up() && mic_capture_loop(false);
++			say("mic-dmic: startup 2s self-test %s (last=%s)\n", ok ? "PASS" : "FAIL", mic_last_op);
++			mic_undo_all();
++			lck_mtx_unlock(&wcd_mic_lock);
++			mic_secs = saved_secs;
++		}
+ 		mic_ring = kalloc_data(MIC_RING_FRAMES * sizeof(int16_t), Z_WAITOK | Z_ZERO);
+ 		if (mic_ring == NULL || major < 0 ||
+ 		    devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-mic") == NULL) {
+@@ -1629,7 +1856,10 @@ hakios_mic_wcd939x_dsp_up(void)
+ 	thread_t thread;
+ 	const struct hakios_board *b = hakios_board();
+ 
+-	if (!PE_parse_boot_argn("mic", &mic_level, sizeof(mic_level)) || mic_level == 0) {
++	mic_dmic_mode = (b != NULL && b->name != NULL && strcmp(b->name, "byron") == 0);
++	mic_level = mic_dmic_mode ? 4u : 0u;
++	(void)PE_parse_boot_argn("mic", &mic_level, sizeof(mic_level));
++	if (mic_level == 0) {
+ 		return;
+ 	}
+ 	if (b == NULL || b->pins.tlmm == 0) {
+@@ -1649,6 +1879,9 @@ hakios_mic_wcd939x_dsp_up(void)
+ 	PE_parse_boot_argn("mic_intf", &mic_intf, sizeof(mic_intf));
+ 	PE_parse_boot_argn("mic_mask", &mic_mask, sizeof(mic_mask));
+ 	PE_parse_boot_argn("mic_direct", &mic_direct, sizeof(mic_direct));
++	PE_parse_boot_argn("mic_dmic", &mic_dmic_sel, sizeof(mic_dmic_sel));
++	PE_parse_boot_argn("mic_dmic_div", &mic_dmic_div, sizeof(mic_dmic_div));
++	PE_parse_boot_argn("mic_selftest", &mic_selftest, sizeof(mic_selftest));
+ 	if (mic_secs < 1) {
+ 		mic_secs = 1;
+ 	} else if (mic_secs > 600) {
+@@ -1657,7 +1890,9 @@ hakios_mic_wcd939x_dsp_up(void)
+ 	mic_stopping = false;
+ 	mic_broken = false;
+ 	mic_running = true;
+-	if (kernel_thread_start(wcd_mic_thread, NULL, &thread) != KERN_SUCCESS) {
++	extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter,
++	    integer_t priority, thread_t *new_thread);
++	if (kernel_thread_start_priority(wcd_mic_thread, NULL, 90, &thread) != KERN_SUCCESS) {
+ 		mic_running = false;
+ 		return;
+ 	}
+@@ -1679,7 +1914,14 @@ void
+ hakios_mic_wcd939x_quiesce(void)
+ {
+ 	if (blk_tlmm.base != 0) {
+-		/* Pull WCD939x reset GPIO 161 LOW without sleeping. */
+-		wr(blk_tlmm.base + 0x1000u * codec_reset_gpio + 4u, 0);
++		if (mic_dmic_mode) {
++			if (dmic_en_taken) {
++				wr(blk_tlmm.base + 0x1000u * byron_dmic_en_pins[0] + 4u, 0);
++				wr(blk_tlmm.base + 0x1000u * byron_dmic_en_pins[1] + 4u, 0);
++			}
++		} else {
++			/* Pull WCD939x reset GPIO 161 LOW without sleeping. */
++			wr(blk_tlmm.base + 0x1000u * codec_reset_gpio + 4u, 0);
++		}
+ 	}
+ }
+diff --git a/drivers/board/sound_spf.c b/drivers/board/sound_spf.c
+old mode 100644
+new mode 100755
+index 82aff47..73cc783
+--- a/drivers/board/sound_spf.c
++++ b/drivers/board/sound_spf.c
+@@ -62,7 +62,9 @@ static uint32_t sound_pause_ms = 500;
+ static uint32_t sound_gain = 0;         /* 0 dB software gain: CS35L43 HaloDSP runs stock protection/EQ */
+ static uint32_t sound_guard_as = UINT32_MAX;
+ static uint32_t sound_ep_mod = MODULE_ID_TDM_SINK;
+-static uint32_t sound_use_pcm_cnv = 1;  /* PCM_CNV required on SM8850 (MFC leaves SD0 flat) */
++static uint32_t sound_use_pcm_cnv = 1;
++static uint32_t sound_selftest;         /* sound_selftest=1: brief soft 440 Hz chime on startup */
++static bool sound_is_byron;  /* PCM_CNV required on SM8850 (MFC leaves SD0 flat) */
+ static uint32_t sound_clk_active_id;
+ static char last_op[96] = "idle";
+ 
+@@ -91,14 +93,16 @@ HAKIOS_DEFINE_SAY(true)
+ 
+ /* SMMU audio shared memory layout: IOVA 0x20000000 avoids SM8850 audio_cnss_resv_region [0, 0x18000000) */
+ #define SPF_AUDIO_IOVA_BASE             0x20000000ull
+-#define SPF_PERIODS                     8u
+-#define SPF_PERIOD_FRAMES               960u    /* 20 ms at 48 kHz */
++#define SPF_PERIODS                     4u
++#define SPF_PERIOD_FRAMES               480u    /* 10 ms at 48 kHz (4 periods = 40 ms DSP ring) */
+ #define SPF_PERIOD_BYTES                (SPF_PERIOD_FRAMES * HAKIOS_AUDIO_FRAME)
+-#define SPF_PB_BYTES                    (SPF_PERIODS * 4096u)
+-#define SPF_MIC_BYTES                   (16u * 4096u)
+-#define SPF_OOB_OFFSET                  (SPF_PB_BYTES + SPF_MIC_BYTES)
++#define SPF_PB_BYTES                    (8u * 4096u)
++#define SPF_OOB_OFFSET                  SPF_PB_BYTES
+ #define SPF_OOB_BYTES                   4096u
+-#define SPF_SHARED_BYTES                (SPF_PB_BYTES + SPF_MIC_BYTES + SPF_OOB_BYTES)
++#define SPF_PB_MAP_BYTES                (SPF_PB_BYTES + SPF_OOB_BYTES)
++#define SPF_MIC_OFFSET                  SPF_PB_MAP_BYTES
++#define SPF_MIC_BYTES                   (16u * 4096u)
++#define SPF_SHARED_BYTES                (SPF_PB_MAP_BYTES + SPF_MIC_BYTES)
+ 
+ /* ---- Pure TLV / GPR Packet Builders (also host-tested in workbench/cs35l43_spf_test.c) ----- */
+ 
+@@ -706,8 +710,8 @@ hakios_spf_dsp_memory(uintptr_t *memory, uint64_t *dsp_address, uint32_t *bytes)
+ 	ok = spf_shared_get(1);
+ 	lck_mtx_unlock(&hakios_smmu_lock);
+ 	if (ok) {
+-		*memory = spf_buf_va + SPF_PB_BYTES;
+-		*dsp_address = spf_buf_dsp_addr + SPF_PB_BYTES;
++		*memory = spf_buf_va + SPF_MIC_OFFSET;
++		*dsp_address = spf_buf_dsp_addr + SPF_MIC_OFFSET;
+ 		*bytes = SPF_MIC_BYTES;
+ 	}
+ 	return ok;
+@@ -1021,7 +1025,7 @@ spf_graph_up(void)
+ 			.reg = {
+ 				.shm_addr_lsw = (uint32_t)spf_buf_dsp_addr,
+ 				.shm_addr_msw = (uint32_t)(spf_buf_dsp_addr >> 32),
+-				.mem_size_bytes = SPF_SHARED_BYTES,
++				.mem_size_bytes = SPF_PB_MAP_BYTES,
+ 			},
+ 		};
+ 
+@@ -1033,7 +1037,7 @@ spf_graph_up(void)
+ 		memcpy(&spf_mem_handle, rep.payload, sizeof(spf_mem_handle));
+ 		spf_mapped = true;
+ 		say("sound-spf: mapped %u KB at DSP %#llx -> handle %#x\n",
+-		    SPF_SHARED_BYTES / 1024u, spf_buf_dsp_addr, spf_mem_handle);
++		    SPF_PB_MAP_BYTES / 1024u, spf_buf_dsp_addr, spf_mem_handle);
+ 	}
+ 
+ 	/* 2. APM_CMD_GRAPH_OPEN (WR_SH_MEM_EP -> MFC -> PRI_TDM_RX_0) */
+@@ -1320,8 +1324,12 @@ spf_play_tone(uint32_t ms, bool with_amps)
+ 
+ static int16_t spf_ring[SPF_RING_FRAMES * 2u];
+ static volatile uint32_t spf_ring_head, spf_ring_tail;
+-static volatile uint64_t spf_last_sound_us;
++static volatile uint64_t spf_last_sound_us, spf_last_push_us;
+ static volatile bool spf_feeder_runs, spf_watcher_runs, spf_cut_off;
++static bool spf_ring_primed;
++static uint32_t spf_ring_empty_cnt, spf_underruns, spf_sink_chunk;
++extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter,
++    integer_t priority, thread_t *new_thread);
+ 
+ static uint32_t
+ spf_darwin_sink(const int16_t *frames, uint32_t count)
+@@ -1342,8 +1350,18 @@ spf_darwin_sink(const int16_t *frames, uint32_t count)
+ 	}
+ 	OSMemoryBarrier();
+ 	spf_ring_head = head + taken;
+-	if (audible) {
+-		spf_last_sound_us = now_us();
++	{
++		uint64_t now = now_us();
++
++		if (taken > 0) {
++			spf_last_push_us = now;
++		}
++		if (audible) {
++			spf_last_sound_us = now;
++		}
++	}
++	if (spf_sink_chunk == 0 && taken > 0) {
++		spf_sink_chunk = taken;
+ 	}
+ 	return taken;
+ }
+@@ -1354,7 +1372,29 @@ spf_fill_darwin_period(unsigned period)
+ 	int16_t *dst = (int16_t *)(spf_buf_va + 4096u * period);
+ 	uint32_t tail = spf_ring_tail;
+ 	uint32_t avail = spf_ring_head - tail;
+-	uint32_t n = avail < SPF_PERIOD_FRAMES ? avail : SPF_PERIOD_FRAMES;
++	uint32_t n = 0;
++
++	if (!spf_ring_primed) {
++		uint64_t now = now_us(), last = spf_last_push_us;
++		/* Wait for 1536-frame (32 ms, 1.5x CoreAudio chunk) jitter cushion, or flush short UI tails after 30 ms idle. */
++		if (avail >= 1536u || (avail > 0 && last != 0 && now > last && now - last >= 30000ull)) {
++			spf_ring_primed = true;
++			spf_ring_empty_cnt = 0;
++		}
++	}
++	if (spf_ring_primed) {
++		if (avail == 0) {
++			if (++spf_ring_empty_cnt >= 6u) {
++				spf_ring_primed = false;
++			}
++		} else {
++			spf_ring_empty_cnt = 0;
++			if (avail < SPF_PERIOD_FRAMES) {
++				spf_underruns++;
++			}
++			n = avail < SPF_PERIOD_FRAMES ? avail : SPF_PERIOD_FRAMES;
++		}
++	}
+ 	uint32_t kept = spf_cut_off ? 0 : n;
+ 
+ 	OSMemoryBarrier();
+@@ -1408,7 +1448,7 @@ spf_feeder_thread(__unused void *param, __unused wait_result_t result)
+ 				}
+ 			}
+ 		}
+-		sleep_ms(2);
++		sleep_ms(1);
+ 	}
+ 	spf_feeder_runs = false;
+ 	thread_terminate(current_thread());
+@@ -1458,21 +1498,21 @@ spf_watch_loop(void)
+ 		if (!amps_on && !given_up && !muted && sounded != 0 && now - sounded < 100000ull) {
+ 			if (!hakios_speaker_cs35l43_start() ||
+ 			    !hakios_speaker_cs35l43_volume(sound_below + extra_below, 1)) {
+-				say("sound-spf: CS35L43 start failed; switching to silence\n");
++				say("sound-spf: %s start failed; switching to silence\n", sound_is_byron ? "TFA9866" : "CS35L43");
+ 				spf_cut_off = true;
+ 				hakios_guard_attenuation(HAKIOS_GUARD_SILENT);
+ 				given_up = true;
+ 			} else {
+ 				amps_on = true;
+ 				last_health = now_us();
+-				say("sound-spf: CS35L43 amps UP (below=%u = -%u.%03u dB)\n",
++				say("sound-spf: %s amps UP (below=%u = -%u.%03u dB)\n", sound_is_byron ? "TFA9866" : "CS35L43",
+ 				    sound_below + extra_below, (sound_below + extra_below) / 8u,
+ 				    ((sound_below + extra_below) % 8u) * 125u);
+ 			}
+ 		} else if (amps_on && now - sounded > SPF_QUIET_OFF_US) {
+ 			hakios_speaker_cs35l43_standby();
+ 			amps_on = false;
+-			say("sound-spf: CS35L43 amps STANDBY (quiet > 3 s)\n");
++			say("sound-spf: %s amps STANDBY (quiet > 15 s, chunk=%u underruns=%u)\n", sound_is_byron ? "TFA9866" : "CS35L43", spf_sink_chunk, spf_underruns);
+ 		} else if (amps_on && now - last_health >= 200000ull) {
+ 			last_health = now;
+ 			if (!hakios_speaker_cs35l43_healthy()) {
+@@ -1568,19 +1608,32 @@ spf_sound_thread(__unused void *param, __unused wait_result_t result)
+ 		if (spf_stopping) {
+ 			goto out;
+ 		}
+-		/* Prepare dual CS35L43 amps once while PRI_TDM clock is live so wake-up takes ~5 ms. */
++		/* Prepare dual speaker amps once while PRI_TDM clock is live. */
+ 		if (!hakios_speaker_cs35l43_prepare()) {
+-			say("sound-spf: CS35L43 prepare failed; continuing silent\n");
++			say("sound-spf: speaker amp prepare failed; continuing silent\n");
+ 			spf_cut_off = true;
++		} else if (sound_selftest != 0 && !spf_stopping) {
++			/* Brief 400 ms soft chime at -24 dB to confirm audible speaker path on boot. */
++			hakios_guard_attenuation(192u);
++			if (hakios_speaker_cs35l43_start() && hakios_speaker_cs35l43_volume(192u, 1)) {
++				(void)spf_play_tone(400u, true);
++				hakios_speaker_cs35l43_standby();
++				say("sound-spf: startup 400 ms soft chime DONE\n");
++			} else {
++				say("sound-spf: startup chime amp start FAILED\n");
++			}
+ 		}
+ 		spf_feeder_runs = true;
+-		if (kernel_thread_start(spf_feeder_thread, NULL, &feeder) != KERN_SUCCESS) {
++		if (kernel_thread_start_priority(spf_feeder_thread, NULL, 90, &feeder) != KERN_SUCCESS) {
+ 			spf_feeder_runs = false;
+ 			goto out;
+ 		}
+ 		thread_deallocate(feeder);
+ 		spf_watcher_runs = true;
+-		hakios_audio_set_sink("Xiaomi 17 CS35L43 (AudioReach SPF, board/sound_spf.c)", spf_darwin_sink);
++		hakios_audio_set_sink(
++		    sound_is_byron ? "Xiaomi 17 Max TFA9866 (AudioReach SPF, board/sound_spf.c)" :
++		                     "Xiaomi 17 CS35L43 (AudioReach SPF, board/sound_spf.c)",
++		    spf_darwin_sink);
+ 		lck_mtx_unlock(&spf_sound_lock);
+ 		spf_watch_loop();
+ 		thread_terminate(current_thread());
+@@ -1605,7 +1658,13 @@ hakios_sound_spf_dsp_up(void)
+ 	thread_t thread;
+ 	const struct hakios_board *b = hakios_board();
+ 
+-	if (!PE_parse_boot_argn("sound", &sound_level, sizeof(sound_level)) || sound_level == 0) {
++	sound_is_byron = (b != NULL && b->name != NULL && strcmp(b->name, "byron") == 0);
++	sound_level = sound_is_byron ? 4u : 0u;
++	if (sound_is_byron) {
++		sound_below = 64u;      /* -8.0 dB default ceiling (guard.c HPF + thermal/excursion limiter active) */
++	}
++	(void)PE_parse_boot_argn("sound", &sound_level, sizeof(sound_level));
++	if (sound_level == 0) {
+ 		return;
+ 	}
+ 	if (b == NULL || b->pins.tlmm == 0 || b->smmu.apps == 0) {
+@@ -1631,7 +1690,9 @@ hakios_sound_spf_dsp_up(void)
+ 	}
+ 	PE_parse_boot_argn("sound_ep_mod", &sound_ep_mod, sizeof(sound_ep_mod));
+ 	PE_parse_boot_argn("sound_use_pcm_cnv", &sound_use_pcm_cnv, sizeof(sound_use_pcm_cnv));
+-	hakios_guard_configure(false, sound_gain); /* HaloDSP handles stock speaker EQ & excursion protection */
++	PE_parse_boot_argn("sound_selftest", &sound_selftest, sizeof(sound_selftest));
++	hakios_guard_configure(sound_is_byron, sound_gain);
++	hakios_guard_pcm_volume(sound_is_byron);
+ 	if (sound_level >= 2 && sound_level <= 3 && sound_secs > 3) {
+ 		sound_secs = 3;
+ 	}
+diff --git a/drivers/board/speaker_cs35l43.c b/drivers/board/speaker_cs35l43.c
+old mode 100644
+new mode 100755
+index 80fafaf..ce6833b
+--- a/drivers/board/speaker_cs35l43.c
++++ b/drivers/board/speaker_cs35l43.c
+@@ -901,9 +901,549 @@ cs35l43_log_amp_state(struct cs35l43_amp *a, const char *when)
+ 	    a->label, a->address, when, p1, p2, pll, csts, r2038, r2040, r4300, irq1, raw1);
+ }
+ 
++
++/* ---- Dual NXP TFA9866 Smart Amplifier Backend (Xiaomi 17 Max / byron) ----------------------
++ *
++ * Verified from byron_live.dts + live hardware tfa_probe:
++ *   - I2C13 (qupv3_se13_i2c @ 0x1980000): SDA = TLMM GPIO 64, SCL = TLMM GPIO 65
++ *   - Amp 0 (tfa98xx_1): 7-bit 0x34, rev=0x9866, type=0x0507, TDM slot 0, rcv_sw = GPIO 174 (low = stereo)
++ *   - Amp 1 (tfa98xx_2): 7-bit 0x35, rev=0x9866, type=0x0507, TDM slot 1
++ *   - Audio DAI: SM8850 Primary TDM (GPIO 122 BCLK 3.072 MHz, 125 WS, 123 SD0, 124 SD1; 48 kHz 32-bit 2ch)
++ *   - Register errata & startup sequence ported from Redmi K90 (annibale_audio_amp.c, TFA9865/TFA9866 family=2).
++ *   - Volume & speaker protection handled in software PCM by board/guard.c (hakios_guard_pcm_volume(true)).
++ */
++
++#define TFA_PIN_SDA             64u
++#define TFA_PIN_SCL             65u
++#define TFA_PIN_RCV_SW          174u
++#define TFA_ADDR_0              0x34u
++#define TFA_ADDR_1              0x35u
++
++#define TFA6X_REG_SYS_CONTROL0  0x00u
++#define TFA6X_REG_SYS_CONTROL1  0x01u
++#define TFA6X_REG_SYS_CONTROL2  0x02u
++#define TFA6X_REG_REV           0x03u
++#define TFA6X_REG_CLOCK_GATING  0x04u
++#define TFA6X_REG_TYPE_BITS     0x06u
++#define TFA6X_REG_HIDDEN_KEY    0x0fu
++#define TFA6X_REG_STATUS_FLAGS0 0x10u
++#define TFA6X_REG_STATUS_FLAGS1 0x11u
++#define TFA6X_REG_SYS_STATUS0   0x12u
++#define TFA6X_REG_AUDIO_CTRL    0x51u
++#define TFA6X_REG_MTP_KEY2_A0   0xa0u
++#define TFA6X_REG_MTP_KEY2_A1   0xa1u
++#define TFA6X_REG_SWPROFIL      0xe0u
++#define TFA6X_REG_MTP0          0xf0u
++#define TFA6X_REG_KEY1_CHALLENGE 0xfbu
++
++#define TFA6X_BF_PWDN           0x0000u
++#define TFA6X_BF_I2CR           0x0010u
++#define TFA6X_BF_AMPE           0x0030u
++#define TFA6X_BF_DCA            0x0040u
++#define TFA6X_BF_MANSCONF       0x0120u
++#define TFA6X_BF_AUDFS          0x0203u
++#define TFA6X_BF_CSKIP_SAVE     0x0255u
++#define TFA6X_BF_OPEN_PROTECT   0x0460u
++#define TFA6X_BF_REV_HI2        0x0687u
++#define TFA6X_BF_CLKS           0x1100u
++#define TFA6X_BF_MANSTATE       0x1203u
++#define TFA6X_BF_INIT_DONE      0x9000u
++#define TFA6X_BF_SWPROFIL       0xe00fu
++#define TFA6X_BF_SWVSTEP        0xe10fu
++#define TFA6X_BF_OTP_F0_9       0xf090u
++#define TFA6X_BF_OTP_F3_11      0xf3b1u
++#define TFA6X_BF_OTP_F4_15      0xf4f0u
++
++struct tfa_reg_val { uint8_t reg; uint16_t val; };
++struct tfa_bf_val  { uint16_t bf; uint16_t val; };
++
++static const struct tfa_reg_val tfa6x_errata_a[] = {
++	{ 0x00, 0xf241 }, { 0x02, 0x0628 }, { 0x50, 0xc000 }, { 0x5a, 0x5f5e },
++	{ 0x5b, 0x74e2 }, { 0x5c, 0x302b }, { 0x5f, 0x00a0 }, { 0x62, 0x05c4 },
++	{ 0x63, 0x80d4 }, { 0x67, 0x0626 }, { 0x68, 0x0820 }, { 0x74, 0x60f0 },
++	{ 0x75, 0x0e00 }, { 0x76, 0xbf00 }, { 0x78, 0x0001 }, { 0x7c, 0x10f2 },
++	{ 0xcf, 0x2cd7 }, { 0xd7, 0x1000 }, { 0xdd, 0x0036 },
++};
++static const struct tfa_reg_val tfa6x_errata_b[] = {
++	{ 0x00, 0xf241 }, { 0x02, 0x0628 }, { 0x50, 0xc000 }, { 0x5a, 0x5f4c },
++	{ 0x5b, 0x74e2 }, { 0x5c, 0x302b }, { 0x5f, 0x00a0 }, { 0x62, 0x05c4 },
++	{ 0x63, 0x80d4 }, { 0x67, 0x0066 }, { 0x68, 0x0820 }, { 0x74, 0x60f0 },
++	{ 0x75, 0x0e00 }, { 0x78, 0x0001 }, { 0x7c, 0x10f2 }, { 0xcf, 0x2cd7 },
++	{ 0xd7, 0x1000 }, { 0xdd, 0x0036 },
++};
++static const struct tfa_reg_val tfa6x_errata_c[] = {
++	{ 0x00, 0xf241 }, { 0x02, 0x0628 }, { 0x08, 0x009a }, { 0x50, 0xc000 },
++	{ 0x54, 0xe0e0 }, { 0x5a, 0x5f5e }, { 0x5b, 0x74e2 }, { 0x5c, 0xb02b },
++	{ 0x5f, 0x00a0 }, { 0x62, 0x0684 }, { 0x63, 0x80d4 }, { 0x65, 0x0c58 },
++	{ 0x67, 0x006e }, { 0x68, 0x0820 }, { 0x69, 0x0119 }, { 0x74, 0x6028 },
++	{ 0x75, 0x1daa }, { 0x78, 0x0001 }, { 0x7c, 0x1072 }, { 0xdd, 0x01b6 },
++};
++static const struct tfa_reg_val tfa6x_errata_d[] = {
++	{ 0x00, 0xf241 }, { 0x02, 0x0628 }, { 0x50, 0xc000 }, { 0x5a, 0x5f5e },
++	{ 0x5b, 0x74e2 }, { 0x5c, 0x302b }, { 0x5f, 0x00a0 }, { 0x62, 0x05c4 },
++	{ 0x63, 0x80d4 }, { 0x67, 0x0626 }, { 0x68, 0x0820 }, { 0x74, 0x60f0 },
++	{ 0x75, 0x0e00 }, { 0x78, 0x0001 }, { 0x7c, 0x10f2 }, { 0xd7, 0x1000 },
++	{ 0xdd, 0x0036 },
++};
++static const struct tfa_reg_val tfa6x_errata_e[] = {
++	{ 0x00, 0xf241 }, { 0x02, 0x0628 }, { 0x50, 0xc000 }, { 0x5a, 0x5f4c },
++	{ 0x5b, 0x74e2 }, { 0x5c, 0x302b }, { 0x5f, 0x00a0 }, { 0x62, 0x05c4 },
++	{ 0x63, 0x80d4 }, { 0x67, 0x0066 }, { 0x68, 0x0820 }, { 0x74, 0x60f0 },
++	{ 0x75, 0x0e00 }, { 0x76, 0xbf00 }, { 0x78, 0x0001 }, { 0x7c, 0x10f2 },
++	{ 0xcf, 0x2cd7 }, { 0xd7, 0x1000 }, { 0xdd, 0x0036 },
++};
++static const struct tfa_bf_val tfa_cnt_dev_pre[] = {
++	{ 0x20c3, 2 }, { 0x2081, 3 }, { 0x20a1, 3 }, { 0x2061, 0 },
++	{ 0x2050, 0 }, { 0x2140, 1 },
++};
++static const struct tfa_bf_val tfa_cnt_dev_post[] = {
++	{ 0x6802, 4 },    { 0x6842, 1 },    { 0x6872, 2 },    { 0x8790, 0 },
++	{ 0x5f54, 5 },    { 0x63c1, 1 },    { 0x62b2, 6 },    { 0x6243, 4 },
++	{ 0x65b0, 0 },    { 0x68a1, 2 },    { 0xce30, 0 },    { 0x5a13, 7 },
++	{ 0x7509, 0x1aa },{ 0x75a4, 7 },    { 0x7424, 0x0a }, { 0x7687, 0xf0 },
++	{ 0x6705, 0x21 }, { 0x0834, 0x13 }, { 0x50f0, 1 },    { 0x5b41, 1 },
++	{ 0x5b62, 3 },    { 0x5a53, 8 },    { 0x5a91, 2 },    { 0x5b03, 5 },
++	{ 0x5ab3, 5 },    { 0x5c81, 3 },    { 0x5b93, 0 },    { 0x5c43, 0 },
++	{ 0x7ce1, 1 },
++};
++static const struct tfa_bf_val tfa_cnt_prof_stereo[] = {
++	{ 0x0203, 8 },    /* AUDFS = 48 kHz */
++	{ 0x0256, 0x61 }, /* CSKIP / FRACTDEL */
++	{ 0x2130, 1 },    /* TDM sink enable */
++	{ 0x0040, 1 },    /* DCA boost enable */
++	{ 0x2030, 0 },    /* TDM source format */
++	{ 0x7ce1, 1 },
++};
++
++static vm_offset_t tfa_tlmm_base;
++static uint32_t tfa_saved_cfg[3], tfa_saved_io[3];
++static bool tfa_pins_saved, tfa_prepared, tfa_warm, tfa_operating, tfa_muted, tfa_quiescing;
++static uint32_t tfa_ext_rev[2];
++static const uint8_t tfa_addrs[2] = { TFA_ADDR_0, TFA_ADDR_1 };
++
++static inline bool
++is_byron_tfa(void)
++{
++	const struct hakios_board *b = hakios_board();
++	return b != NULL && b->name != NULL && strcmp(b->name, "byron") == 0;
++}
++
++static inline uint32_t tfa_gpio_rd(unsigned p, unsigned off) {
++	return *(volatile uint32_t *)(tfa_tlmm_base + (vm_offset_t)p * 0x1000UL + off);
++}
++static inline void tfa_gpio_wr(unsigned p, unsigned off, uint32_t v) {
++	*(volatile uint32_t *)(tfa_tlmm_base + (vm_offset_t)p * 0x1000UL + off) = v;
++	__builtin_arm_dsb(0xf);
++}
++static uint32_t tfa_od_in(unsigned p) {
++	uint32_t c = (tfa_gpio_rd(p, 0) & ~0x3ffu) | 3u;
++	if (c & (1u << 11)) c |= (1u << 12);
++	return c;
++}
++static uint32_t tfa_od_lo(unsigned p) {
++	return (tfa_od_in(p) & ~0x1c0u) | (1u << 9) | (2u << 6);
++}
++static void tfa_gpio_out(unsigned p, bool high) {
++	uint32_t c = (tfa_gpio_rd(p, 0) & ~0x3ffu) | (1u << 9) | (2u << 6);
++	if (c & (1u << 11)) c |= (1u << 12);
++	tfa_gpio_wr(p, 4, high ? 2u : 0u);
++	tfa_gpio_wr(p, 0, c);
++}
++static inline void tfa_udelay(unsigned us) {
++	if (tfa_quiescing) {
++		for (volatile unsigned i = 0; i < us * 40u; i++) { __asm__ volatile ("yield"); }
++	} else {
++		delay_for_interval(us, NSEC_PER_USEC);
++	}
++}
++static inline void tfa_mdelay(unsigned ms) {
++	if (tfa_quiescing) {
++		tfa_udelay(ms * 1000u);
++	} else {
++		delay_for_interval(ms, NSEC_PER_MSEC);
++	}
++}
++static void tfa_sda_set(bool high) {
++	if (high) {
++		tfa_gpio_wr(TFA_PIN_SDA, 0, tfa_od_in(TFA_PIN_SDA));
++	} else {
++		tfa_gpio_wr(TFA_PIN_SDA, 4, 0);
++		tfa_gpio_wr(TFA_PIN_SDA, 0, tfa_od_lo(TFA_PIN_SDA));
++	}
++}
++static bool tfa_scl_hi(void) {
++	tfa_gpio_wr(TFA_PIN_SCL, 0, tfa_od_in(TFA_PIN_SCL));
++	for (unsigned i = 0; i < 1000; i++) {
++		if (tfa_gpio_rd(TFA_PIN_SCL, 4) & 1u) { tfa_udelay(4); return true; }
++		tfa_udelay(1);
++	}
++	return (tfa_gpio_rd(TFA_PIN_SCL, 4) & 1u) != 0;
++}
++static void tfa_scl_lo(void) {
++	tfa_gpio_wr(TFA_PIN_SCL, 4, 0);
++	tfa_gpio_wr(TFA_PIN_SCL, 0, tfa_od_lo(TFA_PIN_SCL));
++	tfa_udelay(4);
++}
++static bool tfa_i2c_start(void) {
++	tfa_sda_set(true);
++	if (!tfa_scl_hi() || !(tfa_gpio_rd(TFA_PIN_SDA, 4) & 1u)) return false;
++	tfa_sda_set(false);
++	tfa_udelay(4);
++	tfa_scl_lo();
++	return true;
++}
++static bool tfa_i2c_stop(void) {
++	tfa_sda_set(false);
++	tfa_udelay(4);
++	bool ok = tfa_scl_hi();
++	tfa_sda_set(true);
++	tfa_udelay(4);
++	return ok;
++}
++static bool tfa_i2c_tx(uint8_t b) {
++	for (int bit = 7; bit >= 0; bit--) {
++		tfa_sda_set(((b >> bit) & 1u) != 0);
++		tfa_udelay(4);
++		if (!tfa_scl_hi()) { tfa_scl_lo(); return false; }
++		tfa_scl_lo();
++	}
++	tfa_sda_set(true);
++	tfa_udelay(4);
++	if (!tfa_scl_hi()) { tfa_scl_lo(); return false; }
++	bool ack = !(tfa_gpio_rd(TFA_PIN_SDA, 4) & 1u);
++	tfa_scl_lo();
++	return ack;
++}
++static bool tfa_i2c_rx(bool ack, uint8_t *out) {
++	uint8_t v = 0;
++	tfa_sda_set(true);
++	for (int bit = 7; bit >= 0; bit--) {
++		tfa_udelay(4);
++		if (!tfa_scl_hi()) { tfa_scl_lo(); return false; }
++		if (tfa_gpio_rd(TFA_PIN_SDA, 4) & 1u) v |= (uint8_t)(1u << bit);
++		tfa_scl_lo();
++	}
++	tfa_sda_set(!ack);
++	tfa_udelay(4);
++	bool ok = tfa_scl_hi();
++	tfa_scl_lo();
++	tfa_sda_set(true);
++	if (!ok) return false;
++	*out = v;
++	return true;
++}
++static bool tfa_r16(uint8_t addr, uint8_t reg, uint16_t *val) {
++	uint8_t hi = 0, lo = 0;
++	bool ok = tfa_i2c_start() && tfa_i2c_tx((uint8_t)(addr << 1)) && tfa_i2c_tx(reg) &&
++	    tfa_i2c_start() && tfa_i2c_tx((uint8_t)((addr << 1) | 1u)) &&
++	    tfa_i2c_rx(true, &hi) && tfa_i2c_rx(false, &lo);
++	bool st = tfa_i2c_stop();
++	*val = ((uint16_t)hi << 8) | lo;
++	return ok && st;
++}
++static bool tfa_w16(uint8_t addr, uint8_t reg, uint16_t val) {
++	bool ok = tfa_i2c_start() && tfa_i2c_tx((uint8_t)(addr << 1)) && tfa_i2c_tx(reg) &&
++	    tfa_i2c_tx((uint8_t)(val >> 8)) && tfa_i2c_tx((uint8_t)(val & 0xffu));
++	bool st = tfa_i2c_stop();
++	return ok && st;
++}
++static bool tfa_get_bf(uint8_t addr, uint16_t bf, uint16_t *out) {
++	uint8_t reg = (uint8_t)(bf >> 8);
++	unsigned pos = (bf >> 4) & 0xfu, w = (bf & 0xfu) + 1u;
++	uint16_t raw = 0;
++	if (!tfa_r16(addr, reg, &raw)) return false;
++	uint32_t m = (w >= 16u) ? 0xffffu : ((1u << w) - 1u);
++	*out = (uint16_t)((raw >> pos) & m);
++	return true;
++}
++static bool tfa_set_bf(uint8_t addr, uint16_t bf, uint16_t val) {
++	uint8_t reg = (uint8_t)(bf >> 8);
++	unsigned pos = (bf >> 4) & 0xfu, w = (bf & 0xfu) + 1u;
++	if (pos == 0 && w == 16u) return tfa_w16(addr, reg, val);
++	uint16_t cur = 0;
++	if (!tfa_r16(addr, reg, &cur)) return false;
++	uint32_t m = (w >= 16u) ? 0xffffu : ((1u << w) - 1u);
++	uint16_t nxt = (uint16_t)((cur & ~(uint16_t)(m << pos)) | (((uint32_t)val & m) << pos));
++	return tfa_w16(addr, reg, nxt);
++}
++static bool tfa_wait_manstate(uint8_t addr, uint16_t minimum) {
++	for (unsigned i = 0; i < 50; i++) {
++		uint16_t st = 0;
++		if (!tfa_get_bf(addr, TFA6X_BF_MANSTATE, &st)) return false;
++		if (minimum == 0 ? st == 0 : st >= minimum) return true;
++		tfa_mdelay(1);
++	}
++	return false;
++}
++static bool tfa_write_regs(uint8_t addr, const struct tfa_reg_val *t, size_t n) {
++	for (size_t i = 0; i < n; i++) {
++		if (!tfa_w16(addr, t[i].reg, t[i].val)) return false;
++	}
++	return true;
++}
++static bool tfa_write_bfs(uint8_t addr, const struct tfa_bf_val *t, size_t n) {
++	for (size_t i = 0; i < n; i++) {
++		if (!tfa_set_bf(addr, t[i].bf, t[i].val)) return false;
++	}
++	return true;
++}
++static bool tfa_unlock(uint8_t addr) {
++	uint16_t fb = 0;
++	return tfa_w16(addr, TFA6X_REG_HIDDEN_KEY, 0x5a6bu) &&
++	       tfa_r16(addr, TFA6X_REG_KEY1_CHALLENGE, &fb) &&
++	       tfa_w16(addr, TFA6X_REG_MTP_KEY2_A0, (uint16_t)(fb ^ 0x005au)) &&
++	       tfa_w16(addr, TFA6X_REG_HIDDEN_KEY, 0x5a6bu) &&
++	       tfa_w16(addr, TFA6X_REG_MTP_KEY2_A1, 0x005au);
++}
++static bool tfa_apply_specific(uint8_t addr, uint16_t rev_reg, uint16_t base_rev, uint32_t *out_rev) {
++	if (!tfa_set_bf(addr, TFA6X_BF_PWDN, 0) ||
++	    !tfa_set_bf(addr, TFA6X_BF_OPEN_PROTECT, 0) || !tfa_wait_manstate(addr, 1)) {
++		return false;
++	}
++	uint32_t ext_rev = base_rev;
++	uint16_t f3 = 0;
++	if ((ext_rev & 0xffu) == 0x66u && !tfa_get_bf(addr, TFA6X_BF_OTP_F3_11, &f3)) return false;
++	if ((ext_rev & 0xffu) == 0x66u && f3 != 0) {
++		uint16_t f4 = 0, f0 = 0;
++		if (!tfa_get_bf(addr, TFA6X_BF_OTP_F4_15, &f4) || !tfa_get_bf(addr, TFA6X_BF_OTP_F0_9, &f0)) return false;
++		ext_rev -= 1u;
++		if (f0 == 0) ext_rev |= 0x10000u;
++		else if (f4 == 0) ext_rev |= 0x100000u;
++		if (f4 != 0) ext_rev -= 1u;
++	}
++	if ((ext_rev & 0xffu) == 0x66u) {
++		uint16_t hi = 0;
++		if (!tfa_get_bf(addr, TFA6X_BF_REV_HI2, &hi)) return false;
++		ext_rev += (uint32_t)(hi & 3u) * 0x100000u;
++	}
++	if ((ext_rev & 0xfffeu) == 0x3a64u) ext_rev = 0x10000u | (ext_rev & 0xffffu);
++	if (!tfa_unlock(addr)) return false;
++	bool ok;
++	switch (ext_rev) {
++	case 0x1a64u: case 0x11a64u: ok = tfa_write_regs(addr, tfa6x_errata_a, sizeof(tfa6x_errata_a)/sizeof(tfa6x_errata_a[0])); break;
++	case 0x13a65u: case 0x103a65u: ok = tfa_write_regs(addr, tfa6x_errata_b, sizeof(tfa6x_errata_b)/sizeof(tfa6x_errata_b[0])); break;
++	case 0x11a65u: case 0x101a65u: ok = tfa_write_regs(addr, tfa6x_errata_d, sizeof(tfa6x_errata_d)/sizeof(tfa6x_errata_d[0])); break;
++	case 0x3a64u: case 0x13a64u: ok = tfa_write_regs(addr, tfa6x_errata_e, sizeof(tfa6x_errata_e)/sizeof(tfa6x_errata_e[0])); break;
++	default: ok = tfa_write_regs(addr, tfa6x_errata_c, sizeof(tfa6x_errata_c)/sizeof(tfa6x_errata_c[0])); break;
++	}
++	bool cl = tfa_w16(addr, TFA6X_REG_HIDDEN_KEY, 0x0000u);
++	if (!ok || !cl || !tfa_set_bf(addr, TFA6X_BF_PWDN, 1) ||
++	    !tfa_wait_manstate(addr, 0) || !tfa_set_bf(addr, TFA6X_BF_OPEN_PROTECT, 1)) {
++		return false;
++	}
++	*out_rev = ext_rev;
++	return true;
++}
++static bool tfa_cold_init_one(uint8_t addr, unsigned ch) {
++	uint16_t rev = 0, r6 = 0, audfs = 0, cskip = 0, rc = 0, cfg_audio = 0, prof_audio = 0, lnm = 0;
++	uint32_t ext_rev = 0;
++	if (!tfa_r16(addr, TFA6X_REG_REV, &rev) || !tfa_r16(addr, TFA6X_REG_TYPE_BITS, &r6)) return false;
++	uint16_t base_rev = (uint16_t)((((r6 & 0xf000u) | ((r6 >> 2) & 0x0300u) | (rev & 0xffu)) + 0x0a00u) & 0xffffu);
++	if (!tfa_get_bf(addr, TFA6X_BF_AUDFS, &audfs) || !tfa_get_bf(addr, TFA6X_BF_CSKIP_SAVE, &cskip)) return false;
++	if (!tfa_w16(addr, TFA6X_REG_SYS_CONTROL0, 0x0002u) ||
++	    !tfa_r16(addr, TFA6X_REG_SYS_CONTROL0, &rc) || (rc & 0x0002u) != 0 ||
++	    !tfa_set_bf(addr, TFA6X_BF_INIT_DONE, 1)) return false;
++	if (!tfa_apply_specific(addr, rev, base_rev, &ext_rev)) return false;
++	if (!tfa_r16(addr, TFA6X_REG_AUDIO_CTRL, &cfg_audio)) return false;
++	if (!tfa_set_bf(addr, TFA6X_BF_AUDFS, audfs) || !tfa_set_bf(addr, TFA6X_BF_CSKIP_SAVE, cskip)) return false;
++	if (!tfa_write_bfs(addr, tfa_cnt_dev_pre, sizeof(tfa_cnt_dev_pre)/sizeof(tfa_cnt_dev_pre[0]))) return false;
++	if (ch == 0) {
++		if (!tfa_set_bf(addr, 0x2183u, 0) || !tfa_set_bf(addr, 0x2130u, 1) ||
++		    !tfa_set_bf(addr, 0x21c3u, 1) || !tfa_set_bf(addr, 0x2203u, 0)) return false;
++	} else {
++		if (!tfa_set_bf(addr, 0x2183u, 1) || !tfa_set_bf(addr, 0x2130u, 1) ||
++		    !tfa_set_bf(addr, 0x21c3u, 0) || !tfa_set_bf(addr, 0x2203u, 1)) return false;
++	}
++	if (!tfa_write_bfs(addr, tfa_cnt_dev_post, sizeof(tfa_cnt_dev_post)/sizeof(tfa_cnt_dev_post[0])) ||
++	    !tfa_write_bfs(addr, tfa_cnt_prof_stereo, sizeof(tfa_cnt_prof_stereo)/sizeof(tfa_cnt_prof_stereo[0]))) return false;
++	if (!tfa_set_bf(addr, TFA6X_BF_SWPROFIL, 1) || !tfa_set_bf(addr, TFA6X_BF_SWVSTEP, 1) ||
++	    !tfa_r16(addr, TFA6X_REG_AUDIO_CTRL, &prof_audio) || prof_audio != cfg_audio ||
++	    !tfa_r16(addr, 0x7cu, &lnm) || ((lnm >> 14) & 3u) != 1u) return false;
++	tfa_ext_rev[ch & 1u] = ext_rev;
++	say("tfa9866: ch%u (0x%02x) cold init OK: rev=0x%04x r6=0x%04x ext_rev=0x%x\n", ch, addr, rev, r6, ext_rev);
++	return true;
++}
++static bool tfa_powerdown_one(uint8_t addr) {
++	bool a = tfa_set_bf(addr, TFA6X_BF_AMPE, 0);
++	tfa_mdelay(1);
++	bool b = tfa_set_bf(addr, TFA6X_BF_PWDN, 1);
++	bool c = tfa_wait_manstate(addr, 0);
++	bool d = c && tfa_set_bf(addr, TFA6X_BF_OPEN_PROTECT, 1);
++	bool e = tfa_w16(addr, TFA6X_REG_HIDDEN_KEY, 0x0000u);
++	return a && b && c && d && e;
++}
++static bool tfa_map_pins(void) {
++	const struct hakios_board *b = hakios_board();
++	if (tfa_tlmm_base == 0) {
++		vm_offset_t phys = (b != NULL && b->pins.tlmm != 0) ? (vm_offset_t)b->pins.tlmm : 0x0f100000UL;
++		tfa_tlmm_base = ml_io_map(phys, 0x000b8000UL);
++	}
++	if (tfa_tlmm_base == 0) return false;
++	if (!tfa_pins_saved) {
++		static const unsigned gpios[3] = { TFA_PIN_SDA, TFA_PIN_SCL, TFA_PIN_RCV_SW };
++		for (unsigned i = 0; i < 3; i++) {
++			tfa_saved_cfg[i] = tfa_gpio_rd(gpios[i], 0);
++			tfa_saved_io[i] = tfa_gpio_rd(gpios[i], 4) & 2u;
++		}
++		tfa_pins_saved = true;
++	}
++	tfa_gpio_wr(TFA_PIN_SDA, 4, 0);
++	tfa_gpio_wr(TFA_PIN_SCL, 4, 0);
++	tfa_gpio_wr(TFA_PIN_SDA, 0, tfa_od_in(TFA_PIN_SDA));
++	tfa_gpio_wr(TFA_PIN_SCL, 0, tfa_od_in(TFA_PIN_SCL));
++	tfa_gpio_out(TFA_PIN_RCV_SW, false); /* speaker stereo mode */
++	return true;
++}
++static bool tfa_byron_prepare(void) {
++	if (!tfa_map_pins()) return false;
++	for (unsigned ch = 0; ch < 2; ch++) {
++		if (!tfa_cold_init_one(tfa_addrs[ch], ch)) {
++			say("tfa9866: ch%u (0x%02x) prepare FAILED\n", ch, tfa_addrs[ch]);
++			(void)tfa_powerdown_one(tfa_addrs[0]);
++			(void)tfa_powerdown_one(tfa_addrs[1]);
++			return false;
++		}
++	}
++	tfa_prepared = true;
++	tfa_operating = false;
++	tfa_muted = false;
++	say("tfa9866: dual amps prepared (0x34 slot0, 0x35 slot1, stereo)\n");
++	return true;
++}
++static bool tfa_byron_start(void) {
++	if (!tfa_prepared) return false;
++	if (tfa_warm) {
++		bool ok = true;
++		for (unsigned ch = 0; ch < 2; ch++) {
++			uint16_t flg1 = 0;
++			if (!tfa_set_bf(tfa_addrs[ch], TFA6X_BF_AMPE, tfa_muted ? 0 : 1) ||
++			    !tfa_r16(tfa_addrs[ch], TFA6X_REG_STATUS_FLAGS1, &flg1) || (flg1 & 1u) == 0) {
++				ok = false;
++				break;
++			}
++		}
++		if (ok) {
++			tfa_operating = true;
++			return true;
++		}
++		tfa_warm = false;
++	}
++	for (unsigned ch = 0; ch < 2; ch++) {
++		uint8_t addr = tfa_addrs[ch];
++		uint16_t swprof = 0;
++		if (!tfa_r16(addr, TFA6X_REG_SWPROFIL, &swprof) || swprof != 1u) {
++			if (!tfa_cold_init_one(addr, ch)) return false;
++		}
++		if (!tfa_set_bf(addr, TFA6X_BF_PWDN, 0) ||
++		    !tfa_set_bf(addr, TFA6X_BF_MANSCONF, 1) ||
++		    !tfa_set_bf(addr, TFA6X_BF_AMPE, tfa_muted ? 0 : 1)) {
++			return false;
++		}
++		if ((tfa_ext_rev[ch] & 0xfffeu) == 0x3a64u) {
++			uint16_t f0 = 0;
++			if (!tfa_r16(addr, TFA6X_REG_MTP0, &f0) || !tfa_w16(addr, TFA6X_REG_MTP0, (uint16_t)(f0 & ~(1u << 9)))) {
++				return false;
++			}
++		}
++		uint16_t flg1 = 0, st0 = 0, r20 = 0, r21 = 0;
++		bool ready = false;
++		for (unsigned i = 0; i < 150; i++) {
++			if (!tfa_r16(addr, TFA6X_REG_STATUS_FLAGS1, &flg1) ||
++			    !tfa_r16(addr, TFA6X_REG_SYS_STATUS0, &st0)) return false;
++			if ((flg1 & 1u) != 0 && (flg1 & (1u << 2)) == 0 &&
++			    (st0 & 0xfu) >= (tfa_muted ? 6u : 9u) && (st0 & (1u << 13)) == 0) {
++				ready = true;
++				break;
++			}
++			tfa_mdelay(1);
++		}
++		(void)tfa_r16(addr, 0x20u, &r20);
++		(void)tfa_r16(addr, 0x21u, &r21);
++		if (!ready) {
++			say("tfa9866: ch%u (0x%02x) start timeout: flg1=0x%04x st0=0x%04x r20=0x%04x r21=0x%04x\n",
++			    ch, addr, flg1, st0, r20, r21);
++			(void)tfa_powerdown_one(tfa_addrs[0]);
++			(void)tfa_powerdown_one(tfa_addrs[1]);
++			return false;
++		}
++		say("tfa9866: ch%u (0x%02x) OPERATING: flg1=0x%04x st0=0x%04x r20=0x%04x r21=0x%04x\n",
++		    ch, addr, flg1, st0, r20, r21);
++	}
++	tfa_warm = true;
++	tfa_operating = true;
++	return true;
++}
++static bool tfa_byron_volume(uint32_t below_eighths_db) {
++	bool mute = (below_eighths_db >= HAKIOS_AUDIO_BELOW_MOST);
++	tfa_muted = mute;
++	if (!tfa_operating) return true;
++	return tfa_set_bf(tfa_addrs[0], TFA6X_BF_AMPE, mute ? 0 : 1) &&
++	       tfa_set_bf(tfa_addrs[1], TFA6X_BF_AMPE, mute ? 0 : 1);
++}
++static bool tfa_byron_healthy(void) {
++	if (!tfa_operating) return true;
++	for (unsigned ch = 0; ch < 2; ch++) {
++		uint16_t flg1 = 0, st0 = 0;
++		if (!tfa_r16(tfa_addrs[ch], TFA6X_REG_STATUS_FLAGS1, &flg1) ||
++		    !tfa_r16(tfa_addrs[ch], TFA6X_REG_SYS_STATUS0, &st0)) return false;
++		if ((flg1 & 1u) == 0 || (st0 & 0xfu) < 6u) {
++			say("tfa9866: ch%u (0x%02x) fault/clock lost: flg1=0x%04x st0=0x%04x\n",
++			    ch, tfa_addrs[ch], flg1, st0);
++			return false;
++		}
++	}
++	return true;
++}
++static void tfa_byron_standby(void) {
++	if (tfa_tlmm_base == 0 || !tfa_operating) return;
++	/* Fast warm standby: mute Class-D stage (AMPE=0) while keeping PLL locked for <1 ms wake. */
++	(void)tfa_set_bf(tfa_addrs[0], TFA6X_BF_AMPE, 0);
++	(void)tfa_set_bf(tfa_addrs[1], TFA6X_BF_AMPE, 0);
++	tfa_operating = false;
++}
++static void tfa_byron_stop(void) {
++	if (tfa_tlmm_base != 0) {
++		(void)tfa_powerdown_one(tfa_addrs[0]);
++		(void)tfa_powerdown_one(tfa_addrs[1]);
++	}
++	tfa_operating = false;
++	tfa_warm = false;
++	tfa_prepared = false;
++	if (tfa_pins_saved && tfa_tlmm_base != 0) {
++		static const unsigned gpios[3] = { TFA_PIN_SDA, TFA_PIN_SCL, TFA_PIN_RCV_SW };
++		for (unsigned i = 0; i < 3; i++) {
++			tfa_gpio_wr(gpios[i], 4, tfa_saved_io[i]);
++			tfa_gpio_wr(gpios[i], 0, tfa_saved_cfg[i]);
++		}
++		tfa_pins_saved = false;
++	}
++}
++static void tfa_byron_quiesce(void) {
++	if (tfa_tlmm_base == 0 || !tfa_operating) return;
++	tfa_quiescing = true;
++	(void)tfa_set_bf(tfa_addrs[0], TFA6X_BF_AMPE, 0);
++	(void)tfa_set_bf(tfa_addrs[1], TFA6X_BF_AMPE, 0);
++	(void)tfa_set_bf(tfa_addrs[0], TFA6X_BF_PWDN, 1);
++	(void)tfa_set_bf(tfa_addrs[1], TFA6X_BF_PWDN, 1);
++	tfa_operating = false;
++	tfa_warm = false;
++	tfa_quiescing = false;
++}
++static void tfa_byron_log_levels(const char *when) {
++	if (tfa_tlmm_base == 0) return;
++	for (unsigned ch = 0; ch < 2; ch++) {
++		uint16_t f0 = 0, f1 = 0, s0 = 0;
++		(void)tfa_r16(tfa_addrs[ch], TFA6X_REG_STATUS_FLAGS0, &f0);
++		(void)tfa_r16(tfa_addrs[ch], TFA6X_REG_STATUS_FLAGS1, &f1);
++		(void)tfa_r16(tfa_addrs[ch], TFA6X_REG_SYS_STATUS0, &s0);
++		say("tfa9866: %s ch%u(0x%02x): flg0=0x%04x flg1=0x%04x st0=0x%04x\n", when, ch, tfa_addrs[ch], f0, f1, s0);
++	}
++}
++
+ void
+ hakios_speaker_cs35l43_log_levels(const char *when)
+ {
++	if (is_byron_tfa()) { tfa_byron_log_levels(when); return; }
+ 	if (broken) {
+ 		return;
+ 	}
+@@ -931,6 +1471,7 @@ hakios_speaker_cs35l43_log_levels(const char *when)
+ bool
+ hakios_speaker_cs35l43_prepare(void)
+ {
++	if (is_byron_tfa()) { return tfa_byron_prepare(); }
+ 	if (!cs35l43_map_board()) {
+ 		say("cs35l43: prepare failed: TLMM unavailable\n");
+ 		return false;
+@@ -1065,6 +1606,7 @@ hakios_speaker_cs35l43_prepare(void)
+ bool
+ hakios_speaker_cs35l43_start(void)
+ {
++	if (is_byron_tfa()) { return tfa_byron_start(); }
+ 	if (broken || !cs_amps[0].prepared || !cs_amps[1].prepared) {
+ 		return false;
+ 	}
+@@ -1133,6 +1675,7 @@ hakios_speaker_cs35l43_start(void)
+ bool
+ hakios_speaker_cs35l43_volume(uint32_t below_eighths_db, uint32_t step_ms)
+ {
++	if (is_byron_tfa()) { (void)step_ms; return tfa_byron_volume(below_eighths_db); }
+ 	uint32_t target = below_eighths_db > CS35L43_VOL_LOWEST_BELOW ? CS35L43_VOL_LOWEST_BELOW : below_eighths_db;
+ 
+ 	if (broken || !cs_amps[0].started || !cs_amps[1].started) {
+@@ -1164,6 +1707,7 @@ hakios_speaker_cs35l43_volume(uint32_t below_eighths_db, uint32_t step_ms)
+ bool
+ hakios_speaker_cs35l43_healthy(void)
+ {
++	if (is_byron_tfa()) { return tfa_byron_healthy(); }
+ 	if (broken) {
+ 		return false;
+ 	}
+@@ -1200,6 +1744,7 @@ hakios_speaker_cs35l43_healthy(void)
+ void
+ hakios_speaker_cs35l43_standby(void)
+ {
++	if (is_byron_tfa()) { tfa_byron_standby(); return; }
+ 	if (tlmm == 0) {
+ 		return;
+ 	}
+@@ -1229,6 +1774,7 @@ hakios_speaker_cs35l43_standby(void)
+ void
+ hakios_speaker_cs35l43_stop(void)
+ {
++	if (is_byron_tfa()) { tfa_byron_stop(); return; }
+ 	if (tlmm == 0) {
+ 		return;
+ 	}
+@@ -1243,6 +1789,7 @@ hakios_speaker_cs35l43_stop(void)
+ void
+ hakios_speaker_cs35l43_quiesce(void)
+ {
++	if (is_byron_tfa()) { tfa_byron_quiesce(); return; }
+ 	if (tlmm == 0) {
+ 		return;
+ 	}
+diff --git a/include/board/audio.h b/include/board/audio.h
+old mode 100644
+new mode 100755
+index c17ab96..2241c86
+--- a/include/board/audio.h
++++ b/include/board/audio.h
+@@ -95,7 +95,8 @@ struct hakios_guard_report {
+ };
+ #define HAKIOS_GUARD_MAX_GAIN  (12 * 8)        /* the most gain before the guard: 12 dB */
+ void hakios_guard_configure(bool hpf, uint32_t gain);         /* the high-pass filter; `gain' before everything */
+-void hakios_guard_attenuation(uint32_t below);                 /* the amplifiers' level under Android's (or HAKIOS_GUARD_SILENT):
++void hakios_guard_attenuation(uint32_t below);
++void hakios_guard_pcm_volume(bool enable);                 /* the amplifiers' level under Android's (or HAKIOS_GUARD_SILENT):
+                                                                  * what the limits are reckoned from */
+ void hakios_guard_monitor(uint32_t below);                     /* a reduction asked for by hakios_speaker_monitor() */
+ void hakios_guard_process(int16_t *frames, uint32_t count);    /* stereo frames, in place */
+diff --git a/kernel/overlay/osfmk/arm/hakios_mach_timebase.h b/kernel/overlay/osfmk/arm/hakios_mach_timebase.h
+new file mode 100644
+index 0000000..3a8e4b8
+--- /dev/null
++++ b/kernel/overlay/osfmk/arm/hakios_mach_timebase.h
+@@ -0,0 +1,36 @@
++#ifndef _ARM_HAKIOS_MACH_TIMEBASE_H_
++#define _ARM_HAKIOS_MACH_TIMEBASE_H_
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <pexpert/pexpert.h>
++
++#define HAKIOS_HW_TIMEBASE_HZ   19200000
++#define HAKIOS_MACH_TIMEBASE_HZ 24000000
++
++static inline bool
++hakios_mach_timebase_scaled(void)
++{
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	return gPEClockFrequencyInfo.dec_clock_rate_hz == HAKIOS_HW_TIMEBASE_HZ &&
++	       gPEClockFrequencyInfo.timebase_frequency_hz == HAKIOS_MACH_TIMEBASE_HZ;
++#else
++	return false;
++#endif
++}
++
++/* iOS 26 CoreAudio/AudioToolbox hardcode 24 MHz host ticks; Qualcomm CNTVCT runs at 19.2 MHz. */
++static inline uint64_t
++hakios_hw_ticks_to_mach(uint64_t hardware_ticks)
++{
++	return hakios_mach_timebase_scaled() ? hardware_ticks + (hardware_ticks >> 2) : hardware_ticks;
++}
++
++/* Round up so hardware timer expiration never precedes the requested Mach deadline. */
++static inline uint32_t
++hakios_mach_interval_to_hw(uint32_t mach_interval)
++{
++	return hakios_mach_timebase_scaled() ? (uint32_t)(((uint64_t)mach_interval * 4 + 4) / 5) : mach_interval;
++}
++
++#endif
+diff --git a/kernel/patches/0002-platform-arm64.patch b/kernel/patches/0002-platform-arm64.patch
+index 85076fa..7bc5983 100644
+--- a/kernel/patches/0002-platform-arm64.patch
++++ b/kernel/patches/0002-platform-arm64.patch
+@@ -36,6 +36,17 @@ diff --git a/bsd/dev/arm/km.c b/bsd/dev/arm/km.c
+  		}
+  		if (cc > 1) {
+  			console_write((char *)buf, cc);
++diff --git a/osfmk/arm/Makefile b/osfmk/arm/Makefile
++--- a/osfmk/arm/Makefile
+++++ b/osfmk/arm/Makefile
++@@ -60,6 +60,7 @@ INSTALL_KF_MD_LCL_LIST = \
++ # Headers used to compile xnu
++ EXPORT_MD_LIST = \
++ 		caches_internal.h \
+++		hakios_mach_timebase.h \
++ 		cpu_topology.h \
++ 		dbgwrap.h \
++ 		machine_cpu.h \
+ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+ --- a/osfmk/arm/arm_init.c
+ +++ b/osfmk/arm/arm_init.c
+@@ -276,6 +287,25 @@ diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
+  #endif /* __ARM_V8_CRYPTO_EXTENSIONS__ */
+  
+  	*commpage_bits |= bits;
++diff --git a/osfmk/arm/cpuid.c b/osfmk/arm/cpuid.c
++--- a/osfmk/arm/cpuid.c
+++++ b/osfmk/arm/cpuid.c
++@@ -89,11 +89,12 @@ do_cpuid(void)
++ 	cpuid_cpu_info.value = machine_read_midr();
++ #if (__ARM_ARCH__ == 8)
++ 
++-#if defined(HAS_APPLE_PAC)
+++#if defined(HAS_APPLE_PAC) || defined(__arm64__)
+++	/* hakios: report CPU_SUBTYPE_ARM64E for arm64e iOS 26 userland (MobileGestalt arm64e -> ControlCenter bundles). */
++ 	cpuid_cpu_info.arm_info.arm_arch = CPU_ARCH_ARMv8E;
++-#else /* defined(HAS_APPLE_PAC) */
+++#else /* defined(HAS_APPLE_PAC) || defined(__arm64__) */
++ 	cpuid_cpu_info.arm_info.arm_arch = CPU_ARCH_ARMv8;
++-#endif /* defined(HAS_APPLE_PAC) */
+++#endif /* defined(HAS_APPLE_PAC) || defined(__arm64__) */
++ 
++ #else /* (__ARM_ARCH__ != 8) */
++ #error Unsupported arch
+ diff --git a/osfmk/arm/machine_cpuid.c b/osfmk/arm/machine_cpuid.c
+ --- a/osfmk/arm/machine_cpuid.c
+ +++ b/osfmk/arm/machine_cpuid.c
+@@ -426,7 +456,33 @@ diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+ diff --git a/osfmk/arm/rtclock.c b/osfmk/arm/rtclock.c
+ --- a/osfmk/arm/rtclock.c
+ +++ b/osfmk/arm/rtclock.c
+-@@ -468,7 +468,12 @@ absolutetime_to_microtime(uint64_t       abstime,
++@@ -58,6 +58,7 @@
++ #error Unsupported arch
++ #endif
++ #include <arm/rtclock.h>
+++#include <arm/hakios_mach_timebase.h>
++ 
++ #include <IOKit/IOPlatformExpert.h>
++ #include <libkern/OSAtomic.h>
++@@ -400,7 +401,7 @@ setPop(uint64_t time)
++ 	delay_time = deadline_to_decrementer(time, current_time);
++ 	cdp->rtcPop = delay_time + current_time;
++ 
++-	ml_set_decrementer((uint32_t) delay_time);
+++	ml_set_decrementer(hakios_mach_interval_to_hw((uint32_t) delay_time));
++ 
++ 	return delay_time;
++ }
++@@ -428,7 +429,7 @@ SetIdlePop(void)
++ 
++ 	delay_time = deadline_to_decrementer(time, current_time);
++ 	cdp->cpu_idle_pop = delay_time + current_time;
++-	ml_set_decrementer((uint32_t) delay_time);
+++	ml_set_decrementer(hakios_mach_interval_to_hw((uint32_t) delay_time));
++ 
++ 	return TRUE;
++ }
++@@ -468,7 +469,12 @@ absolutetime_to_microtime(uint64_t       abstime,
+  	*secs = t64 = abstime / rtclock_sec_divisor;
+  	abstime -= (t64 * rtclock_sec_divisor);
+  
+@@ -469,7 +525,7 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+  		platform_cache_idle_enter();
+  #endif
+  
+-@@ -612,6 +617,9 @@ cpu_idle(void)
++@@ -610,6 +615,9 @@ cpu_idle(void)
+  		__builtin_arm_dsb(DSB_SY);
+  #if HAS_RETENTION_STATE
+  		arm64_retention_wfi();
+@@ -479,6 +535,17 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+  #else
+  		__builtin_arm_wfi();
+  #endif
++diff --git a/osfmk/arm64/genassym.c b/osfmk/arm64/genassym.c
++--- a/osfmk/arm64/genassym.c
+++++ b/osfmk/arm64/genassym.c
++@@ -329,6 +329,7 @@ main(int     argc,
++ #endif
++ 	DECLARE("CPU_NUMBER_GS", offsetof(cpu_data_t, cpu_number));
++ 	DECLARE("CPU_PENDING_AST", offsetof(cpu_data_t, cpu_pending_ast));
+++	DECLARE("CPU_BASE_TIMEBASE", offsetof(cpu_data_t, cpu_base_timebase));
++ 	DECLARE("CPU_INT_STATE", offsetof(cpu_data_t, cpu_int_state));
++ 	DECLARE("CPU_USER_DEBUG", offsetof(cpu_data_t, cpu_user_debug));
++ 	DECLARE("CPU_STAT_IRQ", offsetof(cpu_data_t, cpu_stat.irq_ex_cnt));
+ diff --git a/osfmk/arm64/kpc.c b/osfmk/arm64/kpc.c
+ --- a/osfmk/arm64/kpc.c
+ +++ b/osfmk/arm64/kpc.c
+@@ -919,7 +986,65 @@ diff --git a/osfmk/arm64/kpc.c b/osfmk/arm64/kpc.c
+ diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+ --- a/osfmk/arm64/locore.s
+ +++ b/osfmk/arm64/locore.s
+-@@ -1061,15 +1061,48 @@ check_ktrr_sctlr_trap:
++@@ -980,6 +980,57 @@ el1_sp1_serror_vector_long:
++ .endmacro
++ 
++ el0_synchronous_vector_64_long:
+++#if defined(ARM64_BOARD_CONFIG_BCM2837) && !__ARM_KERNEL_PROTECT__ && !CONFIG_SPTM && !HAS_CONTINUOUS_HWCLOCK
+++	stp		x1, x2, [sp, #-32]!
+++	stp		x3, x4, [sp, #16]
+++	mrs		x1, ESR_EL1
+++	movz	w2, #0x5600, lsl #16
+++	movk	w2, #0x0080
+++	cmp		x1, x2
+++	b.ne	Lel0_sync_slowpath
+++	cmn		w16, #3
+++	b.eq	Lel0_timebase_fast_ok
+++	cmn		w16, #4
+++	b.ne	Lel0_sync_slowpath
+++Lel0_timebase_fast_ok:
+++	mrs		x1, TPIDR_EL1
+++	ldr		x1, [x1, ACT_CPUDATAP]
+++	ldr		w2, [x1, CPU_PENDING_AST]
+++	cbnz	w2, Lel0_sync_slowpath
+++1:
+++	adrp	x3, EXT(mach_absolutetime_asleep)@page
+++	add		x3, x3, EXT(mach_absolutetime_asleep)@pageoff
+++	ldr		x4, [x3]
+++	ldr		x2, [x1, CPU_BASE_TIMEBASE]
+++	isb
+++	mrs		x0, CNTVCT_EL0
+++	ldr		x3, [x1, CPU_BASE_TIMEBASE]
+++	cmp		x2, x3
+++	b.ne	1b
+++	adrp	x3, EXT(hakios_timebase_scale_125)@page
+++	add		x3, x3, EXT(hakios_timebase_scale_125)@pageoff
+++	ldr		w3, [x3]
+++	cbz		w3, 2f
+++	add		x0, x0, x0, lsr #2
+++2:
+++	add		x0, x0, x2
+++	cmn		w16, #4
+++	b.ne	3f
+++	dmb		ish
+++	adrp	x3, EXT(mach_absolutetime_asleep)@page
+++	add		x3, x3, EXT(mach_absolutetime_asleep)@pageoff
+++	ldr		x3, [x3]
+++	cmp		x4, x3
+++	b.ne	1b
+++	add		x0, x0, x4
+++3:
+++	ldp		x3, x4, [sp, #16]
+++	ldp		x1, x2, [sp], #32
+++	ERET_NO_STRAIGHT_LINE_SPECULATION
+++Lel0_sync_slowpath:
+++	ldp		x3, x4, [sp, #16]
+++	ldp		x1, x2, [sp], #32
+++#endif
++ 	EL0_64_VECTOR	sync
++ 	EL0_64_VECTOR_SWITCH_TO_KERN_STACK
++ 	adrp	x1, EXT(fleh_synchronous)@page			// Load address for fleh
++@@ -1061,15 +1112,48 @@ check_ktrr_sctlr_trap:
+  	.text
+  	.align 2
+  fleh_dispatch64:
+@@ -969,7 +1094,7 @@ diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+  	cmp		x23, #(PSR64_MODE_EL0)
+  	bne		1f
+  
+-@@ -1949,6 +1982,21 @@ Lskip_el0_eret_mapping:
++@@ -1949,6 +2033,21 @@ Lskip_el0_eret_mapping:
+  #endif /* !__ARM_KERNEL_PROTECT__ */
+  
+  Lexception_return_restore_registers:
+@@ -994,7 +1119,25 @@ diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+ --- a/osfmk/arm64/machine_routines.c
+ +++ b/osfmk/arm64/machine_routines.c
+-@@ -907,6 +907,9 @@ ml_get_machine_mem(void)
++@@ -38,6 +38,7 @@
++ #include <arm/machdep_call.h>
++ #include <arm/machine_routines.h>
++ #include <arm/rtclock.h>
+++#include <arm/hakios_mach_timebase.h>
++ #include <arm/cpuid_internal.h>
++ #include <arm/cpu_capabilities.h>
++ #include <console/serial_protos.h>
++@@ -499,6 +500,9 @@ user_cont_hwclock_allowed(void)
++ uint8_t
++ user_timebase_type(void)
++ {
+++	if (hakios_mach_timebase_scaled()) {
+++		return USER_TIMEBASE_NONE;
+++	}
++ #if HAS_ACNTVCT
++ 	return USER_TIMEBASE_NOSPEC_APPLE;
++ #elif HAS_APPLE_GENERIC_TIMER
++@@ -907,6 +911,9 @@ ml_get_machine_mem(void)
+  	return machine_info.memory_size;
+  }
+  
+@@ -1004,7 +1147,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+  __attribute__((noreturn))
+  void
+  halt_all_cpus(boolean_t reboot)
+-@@ -918,6 +921,9 @@ halt_all_cpus(boolean_t reboot)
++@@ -918,6 +925,9 @@ halt_all_cpus(boolean_t reboot)
+  		printf("CPU halted\n");
+  		PEHaltRestart(kPEHaltCPU);
+  	}
+@@ -1014,7 +1157,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+  	while (1) {
+  		;
+  	}
+-@@ -1140,6 +1146,61 @@ ml_read_chip_revision(unsigned int *rev __unused)
++@@ -1140,6 +1150,61 @@ ml_read_chip_revision(unsigned int *rev __unused)
+  #endif
+  }
+  
+@@ -1076,7 +1219,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+  void
+  ml_parse_cpu_topology(void)
+  {
+-@@ -1153,6 +1214,7 @@ ml_parse_cpu_topology(void)
++@@ -1153,6 +1218,7 @@ ml_parse_cpu_topology(void)
+  	int64_t cluster_max_cpu_phys_id[MAX_CPU_CLUSTER_PHY_ID + 1];
+  	const boolean_t cpus_boot_arg_present = PE_parse_boot_argn("cpus", &cpu_boot_arg, sizeof(cpu_boot_arg));
+  	const boolean_t cpumask_boot_arg_present = PE_parse_boot_argn("cpumask", &cpumask_boot_arg, sizeof(cpumask_boot_arg));
+@@ -1084,7 +1227,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+  
+  	// The cpus=N and cpumask=N boot args cannot be used simultaneously. Flag this
+  	// so that we trigger a panic later in the boot process, once serial is enabled.
+-@@ -1218,6 +1280,11 @@ ml_parse_cpu_topology(void)
++@@ -1218,6 +1284,11 @@ ml_parse_cpu_topology(void)
+  
+  		cpu->phys_id = (uint32_t)ml_readprop(child, "reg", ML_READPROP_MANDATORY);
+  
+@@ -1096,7 +1239,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+  		cpu->l2_cache_size = (uint32_t)ml_readprop(child, "l2-cache-size", 0);
+  		cpu->l2_cache_id = (uint32_t)ml_readprop(child, "l2-cache-id", 0);
+  		cpu->l3_cache_size = (uint32_t)ml_readprop(child, "l3-cache-size", 0);
+-@@ -1334,6 +1401,7 @@ ml_parse_cpu_topology(void)
++@@ -1334,6 +1405,7 @@ ml_parse_cpu_topology(void)
+  	cluster_offsets[0] = 0;
+  #endif
+  	assert(topology_info.boot_cpu != NULL);
+@@ -1104,7 +1247,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+  	ml_read_chip_revision(&topology_info.chip_revision);
+  	ml_cluster_power_override(&topology_info.cluster_power_down);
+  
+-@@ -1414,7 +1482,7 @@ ml_get_boot_cluster_type(void)
++@@ -1414,7 +1486,7 @@ ml_get_boot_cluster_type(void)
+  int
+  ml_get_cpu_number(uint32_t phys_id)
+  {
+@@ -1113,7 +1256,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+  
+  	for (unsigned i = 0; i < topology_info.num_cpus; i++) {
+  		if (topology_info.cpus[i].phys_id == phys_id) {
+-@@ -1705,6 +1773,12 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
++@@ -1705,6 +1777,12 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
+  
+  	processor_t processor = PERCPU_GET_WITH_BASE(other_percpu_base(this_cpu_datap->cpu_number), processor);
+  	*processor_out = processor;
+@@ -1126,7 +1269,42 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+  	if (!is_boot_cpu) {
+  		smr_cpu_init(*processor_out);
+  	}
+-@@ -2708,11 +2782,19 @@ _enable_virtual_timer(void)
++@@ -2517,14 +2595,14 @@ uint64_t
++ ml_get_hwclock()
++ {
++ 	uint64_t timebase = nonspeculative_timebase();
++-	return timebase;
+++	return hakios_hw_ticks_to_mach(timebase);
++ }
++ 
++ uint64_t
++ ml_get_hwclock_speculative()
++ {
++ 	uint64_t timebase = speculative_timebase();
++-	return timebase;
+++	return hakios_hw_ticks_to_mach(timebase);
++ }
++ 
++ uint64_t
++@@ -2587,7 +2665,7 @@ ml_get_speculative_timebase(void)
++ 	do {
++ 		timebase = getCpuDatap()->cpu_base_timebase;
++ 		os_compiler_barrier();
++-		clock = speculative_timebase();
+++		clock = ml_get_hwclock_speculative();
++ 
++ 		os_compiler_barrier();
++ 	} while (getCpuDatap()->cpu_base_timebase != timebase);
++@@ -2687,6 +2765,8 @@ _enable_timebase_event_stream(uint32_t bit_index)
++ 	 */
++ 	if (user_timebase_type() != USER_TIMEBASE_NONE) {
++ 		cntkctl |= (CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN);
+++	} else {
+++		cntkctl &= ~(CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN);
++ 	}
++ 
++ 	__builtin_arm_wsr64(KERNEL_CNTKCTL_EL1, cntkctl);
++@@ -2708,11 +2788,19 @@ _enable_virtual_timer(void)
+  	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
+  
+  	__builtin_arm_wsr64(KERNEL_CNTV_CTL_EL0, cntvctl);
+@@ -1146,7 +1324,16 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+  }
+  
+  void
+-@@ -3394,6 +3476,17 @@ ml_unsafe_kernel_text_init(void)
++@@ -2761,7 +2849,7 @@ wfe_timeout_configure(void)
++ 	} else {
++ 		events_per_sec = USEC_PER_SEC;
++ 	}
++-	ticks_per_sec = gPEClockFrequencyInfo.timebase_frequency_hz;
+++	ticks_per_sec = gPEClockFrequencyInfo.dec_clock_rate_hz;
++ 	ticks_per_event = ticks_per_sec / events_per_sec;
++ 
++ 	/* Bit index of next power of two greater than ticks_per_event */
++@@ -3394,6 +3482,17 @@ ml_unsafe_kernel_text_init(void)
+  	    size == sizeof(int)) {
+  		_unsafe_kernel_text_initialized = true;
+  		_unsafe_kernel_text = (0 == *(const int *)value);
+@@ -1958,6 +2145,38 @@ diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
+  #else
+  void
+  pe_init_fiq()
++diff --git a/pexpert/arm/pe_identify_machine.c b/pexpert/arm/pe_identify_machine.c
++--- a/pexpert/arm/pe_identify_machine.c
+++++ b/pexpert/arm/pe_identify_machine.c
++@@ -3,6 +3,7 @@
++  * Copyright (c) 2000-2006 Apple Computer, Inc. All rights reserved.
++  */
++ #include <pexpert/pexpert.h>
+++#include <arm/hakios_mach_timebase.h>
++ #include <pexpert/boot.h>
++ #include <pexpert/protos.h>
++ #include <pexpert/device_tree.h>
++@@ -22,6 +23,7 @@ extern void clean_mmu_dcache(void);
++ static char    *gPESoCDeviceType;
++ static char     gPESoCDeviceTypeBuffer[SOC_DEVICE_TYPE_BUFFER_SIZE];
++ static vm_offset_t gPESoCBasePhys;
+++uint32_t        hakios_timebase_scale_125 = 0;
++ 
++ static uint32_t pe_arm_init_timer(void *args);
++ 
++@@ -80,6 +82,12 @@ pe_identify_machine(boot_args * bootArgs)
++ 			}
++ 		}
++ 		gPEClockFrequencyInfo.dec_clock_rate_hz = gPEClockFrequencyInfo.timebase_frequency_hz;
+++#if defined(ARM64_BOARD_CONFIG_BCM2837)
+++		if (gPEClockFrequencyInfo.dec_clock_rate_hz == HAKIOS_HW_TIMEBASE_HZ) {
+++			gPEClockFrequencyInfo.timebase_frequency_hz = HAKIOS_MACH_TIMEBASE_HZ;
+++			hakios_timebase_scale_125 = 1;
+++		}
+++#endif
++ 
++ 		/* Find the bus frequency next. */
++ 		if (SecureDTGetProperty(cpu, "bus-frequency", &value, &size) == kSuccess) {
+ diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
+ --- a/pexpert/arm/pe_init.c
+ +++ b/pexpert/arm/pe_init.c
+@@ -2064,22 +2283,3 @@ diff --git a/pexpert/pexpert/arm64/boot.h b/pexpert/pexpert/arm64/boot.h
+  
+  /*
+   * Video information..
+-diff --git a/osfmk/arm/cpuid.c b/osfmk/arm/cpuid.c
+---- a/osfmk/arm/cpuid.c
+-+++ b/osfmk/arm/cpuid.c
+-@@ -89,11 +89,12 @@ do_cpuid(void)
+- 	cpuid_cpu_info.value = machine_read_midr();
+- #if (__ARM_ARCH__ == 8)
+- 
+--#if defined(HAS_APPLE_PAC)
+-+#if defined(HAS_APPLE_PAC) || defined(__arm64__)
+-+	/* hakios: report CPU_SUBTYPE_ARM64E for arm64e iOS 26 userland (MobileGestalt arm64e -> ControlCenter bundles). */
+- 	cpuid_cpu_info.arm_info.arm_arch = CPU_ARCH_ARMv8E;
+--#else /* defined(HAS_APPLE_PAC) */
+-+#else /* defined(HAS_APPLE_PAC) || defined(__arm64__) */
+- 	cpuid_cpu_info.arm_info.arm_arch = CPU_ARCH_ARMv8;
+--#endif /* defined(HAS_APPLE_PAC) */
+-+#endif /* defined(HAS_APPLE_PAC) || defined(__arm64__) */
+- 
+- #else /* (__ARM_ARCH__ != 8) */
+- #error Unsupported arch
