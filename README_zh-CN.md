@@ -17,7 +17,7 @@
 | **Stage 2：XNU 12377 内核 + 多核 + 板级驱动（纯内存）** | **实机验证通过** — `Darwin Kernel Version 12377.121.6` 通过 `xnuloader` 启动成功（`7/7` SMP 核心在线、`7935 MB` 内存窗口、挂载 APFS ramdisk 并运行 PID 1 `/sbin/launchd`；`display-scan` 121.4 Hz、`scmi-perf` 双集群满频、`ddr-rpmh`、`buttons-pmic` 628/628 零失败、`PMK8850 RTC`、`Synaptics S3910` 触控 SPI 1200×2608 全部实机跑通并干净返回 `xnuloader`） |
 | **Stage 3：Adreno 840v2 GPU 与 iOS 26.6.2（`23G90`）用户态（纯内存）** | **实机验证通过** — Adreno 840v2 GPU 15 级 Bringup 一次全通（`chip 0x44050a31`，GMU/HFI/SQE/ZAP PAS 13/DCVS 160–1200 MHz）；**iOS 26.6.2（`23G90`）纯内存成功启动至 SpringBoard 桌面与 App 资源库**（USB 3.0 仅用 17.1 秒传输 3.6 GiB `system26-prune.apfs`、FIPSPOST 23/23 全通过、`4,971+` 帧 120 Hz 刷新、触控与按键可用、退出后干净返回 `xnuloader`） |
 | **Stage 4：Adreno 840v2（`0x44050a31`）硬件 Metal 与 Liquid Glass** | **实机验证通过** — Mesa 26.2.5（`libhakios-air.dylib`，含 A8xx CCU/缓存屏障与 `pixlodenable` 修复）+ `metal_driver.m`（`HakiosMetal.bundle`）+ `RELEASE` 版 UEFI（`byron-usb-hakios-release.img`，彻底消除 `DwcGetNextEvent` 黑条）：**Liquid Glass 毛玻璃效果基本正常**，Adreno 840v2 峰值达 `9,461` 次提交 / 5 秒（平均 `180 µs`/次），`21,370+` 帧 120 Hz 刷新，`backboardd`/`SpringBoard` 零崩溃 |
-| **Stage 5：外设适配与系统完善（背光 / 震动 / ADSP / Wi-Fi 7 / 蓝牙 / 控制中心 / VM）** | **实机验证通过（Wi-Fi 7 / 背光 / 震动 / ADSP / 控制中心 / VM 稳定性与蓝牙 A2DP 已通；蓝牙远距断连暂缓）** — **WCN786x（"Peach" `17cb:110e`）Wi-Fi 7** 完整跑通扫描、WPA2/WPA3、DHCP 与 Safari 上网；**控制中心**通过上报 `CPU_SUBTYPE_ARM64E` 彻底修复；**VM 压缩池与 kmem 虚拟地址**修复（`ZONE_MAP_VA_SIZE=12 GB` + 8 GB `compressor_pool_size` 上限，移除 `vm_compression_limit=65536`，彻底消除 Jetsam `code 0xc` 强杀风暴与 `configd` 掉线，待机小核 3%–7% @ 790 MHz）；**WCN7861（"Brahma"）蓝牙**合入运行时 IBS 唤醒/休眠、`net_test name`（设备名 `"iPhone"`）及 `brhbtnv20.b36`+`brhbcscal20.bin`+本机 `calibration.bin` 校准 NVM（79 段），**已支持 AirPods Pro 配对与 A2DP 音乐播放**（AirPods 远距/遮挡断连暂缓，先推进蜂窝基带）；MIPI DCS 背光、PMIH010x 线性马达、双镜像 ADSP 与 `/private/var` 预热种子均已实机验证 |
+| **Stage 5：外设适配与系统完善（背光 / 震动 / ADSP / Wi-Fi 7 / 蓝牙 / 控制中心 / VM / 5G 蜂窝）** | **实机验证通过（Wi-Fi 7 / 5G 蜂窝数据与 UI / 背光 / 震动 / ADSP / 控制中心 / VM 稳定性与蓝牙 A2DP 已通；语音通话与蓝牙远距断连暂缓）** — **SM8850 MPSS + IPA v5.5 + GSI v5.0 5G/LTE 蜂窝数据**（`modem=1`）：修复 SM8850 IPA v5.5 BCM 投票、Android `0xb000` SRAM 布局、资源组、QMI `0x21` 偏移与端点位图（`en1` 通过 `net_test cell` 获取运营商 IPv4/DNS 实机 5G 上网正常）、NAS UTF-16LE 中文运营商名、状态栏 5G/信号格（`sb_cellular.c`）与 iOS 26.6.2 设置 → 蜂窝网络（`MobileGestalt_get_*` 拦截 + `23G90` `keep_sim_fields` `+0x1e6b8`/`+0x1e728`，全程纯内存只读 EFS 零写入 UFS）；**WCN786x（"Peach"）Wi-Fi 7**、**控制中心**（`CPU_SUBTYPE_ARM64E`）、**VM 压缩池/kmem**（0 Jetsam 强杀）、**WCN7861 蓝牙 A2DP**、MIPI DCS 背光、PMIH010x 线性马达与双镜像 ADSP 均已实机验证 |
 
 ## 硬件工作情况
 
@@ -44,7 +44,7 @@
 | **扬声器** | 双 NXP TFA98xx（`i2c13@1980000`，`0x34`/`0x35`） | **暂不支持** | `byron` 采用 NXP TFA98xx（非 Cirrus CS35L43），需单独编写功放驱动 |
 | **电池 / 电量计** | SM8850 SOCCP `PMIC_RTR_SOCCP_APPS` / TI BQ27Z561 | **暂不支持** | SM8850 已将 `pmic_glink` 从 ADSP 迁至 SOCCP（`PMIC_RTR_SOCCP_APPS`），ADSP 不再提供 `PMIC_RTR_ADSP_APPS` |
 | **摄像头** | S5KHP9 / OV50M / IMX882 / OV32D40 | **暂未启用** | `cam=0 cam8850=0` |
-| **蜂窝基带** | SM8850 MPSS | **下一阶段（Stage M1）** | `modem=0`（原厂基带与 IPA 固件已提取至本地，开始 SM8850 PAS/QMI/QRTR 基带点亮） |
+| **蜂窝基带** | SM8850 MPSS + IPA v5.5 / GSI v5.0 | **正常工作（5G/LTE 上网与 UI 已通；通话/热点待完善）** | `modem=1`：纯内存 MPSS/RMTFS/TFTP/QMI + SM8850 Android IPA v5.5（BCM `x/y`、`0xb000` SRAM、QMI `0x21`、ep17/ep24）+ `en1` 5G/LTE 移动数据上网（`net_test cell`）+ NAS 中文运营商名 + 状态栏 5G 信号格（`sb_cellular.c`）+ 设置 → 蜂窝网络可进入（`libhakios-cellular.dylib` 拦截 `MobileGestalt_get_*` + `23G90` `keep_sim_fields`）；语音通话（VoLTE/IMS）与蜂窝/热点实时开关待后续阶段 |
 | **传感器** | ADSP / SSC 传感器 | **暂未启用** | `sensors=0` |
 | **UFS 存储** | 512 GB UFS 4.1（`ufshc@1d84000`） | **只读 / 纯内存模式** | UEFI `UFSDxe` 补丁已通；iOS 100% 驻留 RAM 运行，零写入物理分区 |
 
@@ -71,7 +71,7 @@
 │   ├── hardware-byron.md      脱敏硬件参数与内存布局记录
 │   └── porting-plan.md        WSL 构建步骤与 Stage 1–5 路线图
 ├── patches/
-│   └── hakios-pudding/        按阶段整理的 HakiOS 内核与用户态干净补丁（0001–0007，不含闭源固件与外部 GPL 目标文件）
+│   └── hakios-pudding/        按阶段整理的 HakiOS 内核与用户态干净补丁（0001–0008，不含闭源固件与外部 GPL 目标文件）
 ├── scripts/
 │   ├── check-privacy.py       提交前隐私检查脚本（阻止提交设备指纹与私有文件）
 │   └── install-hooks.sh       安装本地 pre-commit 隐私检查钩子

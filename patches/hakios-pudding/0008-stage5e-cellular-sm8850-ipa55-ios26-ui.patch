@@ -1,0 +1,4008 @@
+diff --git a/components/cellular/cellular.m b/components/cellular/cellular.m
+new file mode 100644
+index 0000000..7d4e675
+--- /dev/null
++++ b/components/cellular/cellular.m
+@@ -0,0 +1,1812 @@
++/*
++ * Cellular in Settings and Control Center, built into the system (2026-11-24): libhakios-cellular.dylib, put into SpringBoard
++ * and Settings (Preferences) by the kernel (etc/inject.conf). It is Enable Cellular 2.7 (com.ioshyper.cellular,
++ * ~/port/tweaks27/EnableCellular/Tweak.x) unchanged but for two things: its Logos %ctor is a plain constructor, and
++ * ElleKit's MSHookMessageEx is the ObjC runtime's (below: the method replaced on the class itself, added there first when it
++ * is only inherited -- what MSHookMessageEx does). The user called Control Center's button done (green, its bars from the
++ * kernel), so the package left the tweak list (tweaks-built-in: an installed com.ioshyper.cellular is removed at boot).
++ * Compiled without ARC, as the tweak was.
++ */
++/*
++ * Enable Cellular (com.ioshyper.cellular, 2026-11-15, todo #13). This phone's modem works under our kernel (mobile data through
++ * en1, bsd/dev/hakios.cell.c) but iOS's own telephony stack -- CommCenter, Apple's baseband -- does not run, so Settings hides
++ * its Cellular and Personal Hotspot rows. The plan: show Apple's own rows and panes, and feed them our kernel's data.
++ *
++ * 1.0 probed (logs/cell-probe-1.0.txt): the root list has no isTelephonyDevice / shouldShowTethering; the rows come from
++ * PreferencesUI.framework/Settings.plist with requiredCapabilities ["cellular-data"] (CELLULAR, bundle SettingsCellular) and
++ * ["personal-hotspot", "cellular-data"] (PERSONAL_HOTSPOT, bundle WirelessModemSettings).
++ *
++ * 1.1, in Settings only (lines "hakios-cell: ..." on /dev/console):
++ *  - the rows: Preferences.framework checks requiredCapabilities through PSCapabilityManager. Its three checks --
++ *    -capabilityBoolAnswer:, -capabilityAnswer:, -hasCapabilities: -- answer YES for the keys in `ours` and ask the original
++ *    for everything else. Each key asked is logged once. Hooked only when the method's type encoding is the expected one.
++ *  - the panes: a few of the methods Apple's Cellular / Hotspot code decides with are wrapped and their answers logged
++ *    (first 6 calls each), not changed -- the input for 1.2, which feeds them the kernel's data.
++ * 1.1 on the phone: both rows pass their capability check; Cellular shows but its pane is empty (PSSimStatusCache
++ * subscriptionContexts nil -> shouldShowNoSIMsOrActivatePlansUI YES -> 0 specifiers); Hotspot stays hidden by a later check.
++ * 1.2: a stand-in for CommCenter in CoreTelephonyClient's proxies (below): a subscription in slot 1, every other request
++ * passed on and logged.
++ * 1.2 on the phone: the subscription reached the pane, which then asked getSIMStatus:completion: and still showed no SIM
++ * (isSimPresent=NO). 1.3: SIM present and good, in use and valid; getSIMStatus answered Ready; shouldShowTethering found.
++ * 1.3 on the phone: both rows and panes show; Hotspot's pane is right. 1.4 (user): Settings was white 2-3 s at launch (the
++ * class scan) -> direct hook; the per-app CELLULAR DATA section spun forever -> not built; data switch from the kernel.
++ * No MobileGestalt C hooks: MGGetBoolAnswer / MGCopyAnswer are short stubs on iOS 16 and patching them can break the code
++ * after them.
++ */
++#import <Foundation/Foundation.h>
++#import <UIKit/UIKit.h>
++#import <objc/runtime.h>
++#import <objc/message.h>
++#import <mach-o/dyld.h>
++#include <objc/runtime.h>
++
++static void
++MSHookMessageEx(Class cls, SEL sel, IMP mine, IMP *orig)
++{
++	Method m = cls != Nil ? class_getInstanceMethod(cls, sel) : NULL;
++	IMP old;
++
++	if (m == NULL) {
++		return;
++	}
++	old = method_getImplementation(m);
++	if (!class_addMethod(cls, sel, mine, method_getTypeEncoding(m))) {
++		old = method_setImplementation(class_getInstanceMethod(cls, sel), mine);
++	}
++	if (orig != NULL) {
++		*orig = old;
++	}
++}
++#include <fcntl.h>
++#include <sys/sysctl.h>
++#include <stdarg.h>
++#include <string.h>
++#include <unistd.h>
++
++static int said;
++
++static void
++say(const char *format, ...)
++{
++	char line[400];
++	int n = snprintf(line, sizeof(line), "hakios-cell: %s[%d]: ", getprogname(), getpid());
++	va_list ap;
++
++	if (said++ > 8000) {    /* (12-01: 2500 -> 8000, answers logged on change for as long as Settings is open) */
++		return;
++	}
++	va_start(ap, format);
++	n += vsnprintf(line + n, sizeof(line) - (size_t)n, format, ap);
++	va_end(ap);
++	if (n > (int)sizeof(line) - 2) n = sizeof(line) - 2;
++	line[n++] = '\n';
++	int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
++	if (fd >= 0) {
++		write(fd, line, (size_t)n);
++		close(fd);
++	}
++}
++
++/* ---- the rows: PSCapabilityManager ---- */
++
++static NSSet *ours;          /* the capabilities this phone has but MobileGestalt does not say */
++static NSMutableSet *asked;  /* keys already logged */
++
++static void
++note(NSString *key, const char *how, BOOL answer)
++{
++	if (![key isKindOfClass:[NSString class]]) return;
++	@synchronized (asked) {
++		if ([asked containsObject:key]) return;
++		[asked addObject:key];
++	}
++	say("capability %s %s -> %s%s", key.UTF8String, how, answer ? "YES" : "NO", [ours containsObject:key] ? " (ours)" : "");
++}
++
++static BOOL (*orig_bool_answer)(id, SEL, id);
++static BOOL
++my_bool_answer(id self, SEL _cmd, id key)
++{
++	if ([ours containsObject:key]) {
++		note(key, "bool", YES);
++		return YES;
++	}
++	BOOL answer = orig_bool_answer(self, _cmd, key);
++	note(key, "bool", answer);
++	return answer;
++}
++
++static id (*orig_answer)(id, SEL, id);
++static id
++my_answer(id self, SEL _cmd, id key)
++{
++	if ([ours containsObject:key]) {
++		note(key, "answer", YES);
++		return @YES;
++	}
++	id answer = orig_answer(self, _cmd, key);
++	note(key, "answer", answer != nil && (![answer respondsToSelector:@selector(boolValue)] || [answer boolValue]));
++	return answer;
++}
++
++/* 1.3: the Hotspot row passes its capability check and still stays hidden. PreferencesUI sends shouldShowTethering
++ * and isTetheringEnabled, which PSUIPrefsListController itself does not have: find every class that defines them
++ * (not inherited), say which, and answer YES to shouldShowTethering there. Once, when the root list asks about
++ * personal-hotspot. */
++static BOOL ret_yes(id self, SEL _cmd) { return YES; }
++/* 1.4: 1.3's scan of all 77096 classes found it on PSSystemConfigurationDynamicStoreNETRBWatcher (Preferences.framework)
++ * -- and cost Settings 2-3 s of white screen at launch. Hooked there directly now (try_hooks). */
++static void
++noop_arg(id self, SEL _cmd, id arg)
++{
++}
++
++/* kern.hakios.cellular_data: 1 while the kernel's data session is up (bsd/dev/hakios.mpss.c) */
++static BOOL
++kernel_data_up(void)
++{
++	int v = 0;
++	size_t n = sizeof(v);
++
++	return sysctlbyname("kern.hakios.cellular_data", &v, &n, NULL, 0) == 0 && v != 0;
++}
++
++static BOOL (*orig_data_enabled_cache)(id, SEL);
++static BOOL
++my_data_enabled_cache(id self, SEL _cmd)
++{
++	return kernel_data_up();
++}
++
++static BOOL (*orig_data_enabled_list)(id, SEL);
++static BOOL
++my_data_enabled_list(id self, SEL _cmd)
++{
++	return kernel_data_up();
++}
++
++/* An array of keys (strings) and dictionaries ({key: wanted value}): ours are dropped, the rest go to the original. */
++static BOOL (*orig_has)(id, SEL, id);
++static BOOL
++my_has(id self, SEL _cmd, id caps)
++{
++	if (![caps isKindOfClass:[NSArray class]]) {
++		return orig_has(self, _cmd, caps);
++	}
++	NSMutableArray *rest = [NSMutableArray array];
++	BOOL dropped = NO;
++
++	for (id c in (NSArray *)caps) {
++		if ([ours containsObject:c]) {
++			dropped = YES;
++		} else {
++			[rest addObject:c];
++		}
++	}
++	if (!dropped) {
++		return orig_has(self, _cmd, caps);
++	}
++	BOOL answer = rest.count == 0 ? YES : orig_has(self, _cmd, rest);
++	say("hasCapabilities: %s -> %s", [[caps description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "].UTF8String,
++	    answer ? "YES" : "NO");
++	return answer;
++}
++
++static BOOL done_caps;
++
++static void
++hook_one(Class cls, const char *name, const char *want, IMP mine, IMP *orig)
++{
++	SEL sel = sel_registerName(name);
++	Method m = class_getInstanceMethod(cls, sel);
++	const char *types = m ? method_getTypeEncoding(m) : NULL;
++
++	if (m == NULL) {
++		say("-[%s %s] missing", class_getName(cls), name);
++	} else if (types == NULL || strcmp(types, want) != 0) {
++		say("-[%s %s] is %s, not %s: left alone", class_getName(cls), name, types ?: "?", want);
++	} else {
++		MSHookMessageEx(cls, sel, mine, orig);
++		say("-[%s %s] hooked", class_getName(cls), name);
++	}
++}
++
++static void
++hook_caps(Class cls)
++{
++	hook_one(cls, "capabilityBoolAnswer:", "B24@0:8@16", (IMP)my_bool_answer, (IMP *)&orig_bool_answer);
++	hook_one(cls, "capabilityAnswer:", "@24@0:8@16", (IMP)my_answer, (IMP *)&orig_answer);
++	hook_one(cls, "hasCapabilities:", "B24@0:8@16", (IMP)my_has, (IMP *)&orig_has);
++}
++
++/* ---- the panes: log what Apple's code decides ---- */
++
++enum kind { K_BOOL, K_OBJ, K_OBJ_ARG };
++
++/* (12-01) logged: the first 6 calls, and after them every call whose answer is not the one before -- the rows go grey
++ * in a Settings that has been open a while (a fresh launch has them right), so the first answers alone never showed it */
++struct watch {
++	const char *cls, *sel;
++	enum kind kind;
++	BOOL done;
++	IMP orig;
++	int calls;
++	NSUInteger last;        /* the last answer: the BOOL, or the hash of its description */
++	int changes;
++};
++
++static BOOL
++should_say(struct watch *w, NSUInteger answer)
++{
++	BOOL first = w->calls++ < 6, changed = w->calls > 1 && answer != w->last;
++
++	w->last = answer;
++	if (changed && !first && w->changes++ < 200) {
++		return YES;
++	}
++	return first;
++}
++
++static struct watch watches[] = {
++	{ "PSUIPrefsListController", "cellularDataStatusForSpecifier:", K_OBJ_ARG },
++	{ "PSUIPrefsListController", "getTetheringStatus:", K_OBJ_ARG },
++	{ "PSUICellularController", "specifiers", K_OBJ },
++	{ "PSUICellularController", "isCellularDisabled", K_BOOL },
++	{ "PSUICellularController", "shouldShowNoSIMsOrActivatePlansUI", K_BOOL },
++	{ "PSUICellularController", "shouldShowDataPlans", K_BOOL },
++	{ "PSUICellularController", "showDataPlanOnly", K_BOOL },
++	{ "PSUICellularController", "createPersonalHotspotSpecifier", K_OBJ },
++	{ "PSUICellularController", "_deadTelephonySpecifiers", K_OBJ },
++	{ "PSUICoreTelephonyDataCache", "isAirplaneModeEnabled", K_BOOL },
++	{ "PSSimStatusCache", "isDualSimCapable", K_BOOL },
++	{ "PSSimStatusCache", "subscriptionInfo", K_OBJ },
++	{ "PSSimStatusCache", "subscriptionContexts", K_OBJ },
++	{ "PSSimStatusCache", "isAnySimPresent", K_BOOL },
++	{ "WirelessModemController", "specifiers", K_OBJ },
++};
++#define NWATCH (sizeof(watches) / sizeof(watches[0]))
++
++static struct watch *
++find_watch(id self, SEL _cmd)
++{
++	for (unsigned i = 0; i < NWATCH; i++) {
++		struct watch *w = &watches[i];
++		if (w->done && w->orig != NULL && sel_isEqual(sel_registerName(w->sel), _cmd) &&
++		    [self isKindOfClass:objc_getClass(w->cls)]) {
++			return w;
++		}
++	}
++	return NULL;
++}
++
++static NSString *
++describe(id o)
++{
++	if (o == nil) return @"nil";
++	if ([o isKindOfClass:[NSArray class]]) {
++		NSMutableArray *ids = [NSMutableArray array];
++		for (id e in (NSArray *)o) {
++			id ident = [e respondsToSelector:@selector(identifier)] ? [e performSelector:@selector(identifier)] : nil;
++			[ids addObject:ident ? [ident description] : NSStringFromClass([e class])];
++		}
++		return [NSString stringWithFormat:@"%lu: %@", (unsigned long)[(NSArray *)o count], [ids componentsJoinedByString:@","]];
++	}
++	return [[o description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
++}
++
++static BOOL
++w_bool(id self, SEL _cmd)
++{
++	struct watch *w = find_watch(self, _cmd);
++	BOOL r = w ? ((BOOL (*)(id, SEL))w->orig)(self, _cmd) : NO;
++	if (w && should_say(w, r ? 1 : 0)) say("-[%s %s] -> %s (call %d)", w->cls, w->sel, r ? "YES" : "NO", w->calls);
++	return r;
++}
++
++static id
++w_obj(id self, SEL _cmd)
++{
++	struct watch *w = find_watch(self, _cmd);
++	id r = w ? ((id (*)(id, SEL))w->orig)(self, _cmd) : nil;
++	if (w) {
++		NSString *d = describe(r);
++		if (should_say(w, d.hash)) say("-[%s %s] -> %.300s (call %d)", w->cls, w->sel, d.UTF8String, w->calls);
++	}
++	return r;
++}
++
++static id
++w_obj_arg(id self, SEL _cmd, id arg)
++{
++	struct watch *w = find_watch(self, _cmd);
++	id r = w ? ((id (*)(id, SEL, id))w->orig)(self, _cmd, arg) : nil;
++	if (w) {
++		NSString *d = describe(r);
++		if (should_say(w, d.hash)) say("-[%s %s] -> %.300s (call %d)", w->cls, w->sel, d.UTF8String, w->calls);
++	}
++	return r;
++}
++
++static void
++hook_watches(void)
++{
++	static const char *const want[] = { [K_BOOL] = "B16@0:8", [K_OBJ] = "@16@0:8", [K_OBJ_ARG] = "@24@0:8@16" };
++	static const IMP mine[] = { [K_BOOL] = (IMP)w_bool, [K_OBJ] = (IMP)w_obj, [K_OBJ_ARG] = (IMP)w_obj_arg };
++
++	for (unsigned i = 0; i < NWATCH; i++) {
++		struct watch *w = &watches[i];
++		Class cls;
++
++		if (w->done || (cls = objc_getClass(w->cls)) == Nil) continue;
++		w->done = YES;
++		/* only a method the class itself has (not inherited): the hook goes on the class that defines it */
++		SEL sel = sel_registerName(w->sel);
++		Method m = NULL;
++		unsigned count = 0;
++		Method *list = class_copyMethodList(cls, &count);
++		for (unsigned k = 0; k < count; k++) {
++			if (sel_isEqual(method_getName(list[k]), sel)) m = list[k];
++		}
++		free(list);
++		if (m == NULL) {
++			say("watch -[%s %s] missing", w->cls, w->sel);
++		} else if (strcmp(method_getTypeEncoding(m) ?: "", want[w->kind]) != 0) {
++			say("watch -[%s %s] is %s: left alone", w->cls, w->sel, method_getTypeEncoding(m) ?: "?");
++		} else {
++			MSHookMessageEx(cls, sel, mine[w->kind], &w->orig);
++		}
++	}
++}
++
++/* ---- 1.2: a stand-in for CommCenter inside CoreTelephonyClient ----
++ *
++ * Every request CoreTelephonyClient makes goes through an NSXPC proxy to CommCenter, which does not run here, so
++ * each one ends in its error handler and the panes see no SIM. The proxy getters below are wrapped: requests we can
++ * answer are answered here (a subscription in slot 1), every other one goes on to the real proxy as before and is
++ * logged once -- the list of what the panes ask for. */
++
++static id the_context;       /* CTXPCServiceSubscriptionContext, slot 1 */
++static id the_info;          /* CTXPCServiceSubscriptionInfo holding it */
++static NSMutableSet *ct_seen;
++
++/* Every method (instance and class) of cls with its types, and its instance variables. */
++static void
++list_methods(Class cls, const char *unused)
++{
++	for (int meta = 0; meta < 2; meta++) {
++		unsigned count = 0;
++		Method *methods = class_copyMethodList(meta ? object_getClass(cls) : cls, &count);
++
++		for (unsigned i = 0; i < count; i++) {
++			say("%c[%s %s] %s", meta ? '+' : '-', class_getName(cls), sel_getName(method_getName(methods[i])),
++			    method_getTypeEncoding(methods[i]) ?: "?");
++		}
++		free(methods);
++	}
++	unsigned nivars = 0;
++	Ivar *ivars = class_copyIvarList(cls, &nivars);
++	for (unsigned i = 0; i < nivars; i++) {
++		say("  ivar %s.%s %s", class_getName(cls), ivar_getName(ivars[i]), ivar_getTypeEncoding(ivars[i]) ?: "?");
++	}
++	free(ivars);
++}
++
++/* list_methods() for classes that only show up later (CoreTelephony's), once each */
++static void
++list_once(const char *name)
++{
++	static NSMutableSet *done;
++	Class cls = objc_getClass(name);
++
++	if (done == nil) done = [[NSMutableSet alloc] init];
++	if (cls == Nil || [done containsObject:@(name)]) return;
++	[done addObject:@(name)];
++	say("== %s (superclass %s)", name, class_getName(class_getSuperclass(cls)));
++	list_methods(cls, NULL);
++}
++
++static void
++kvc_try(id obj, NSString *key, id value)
++{
++	@try {
++		[obj setValue:value forKey:key];
++		say("  %s.%s set", object_getClassName(obj), key.UTF8String);
++	} @catch (NSException *e) {
++		say("  %s.%s: %s", object_getClassName(obj), key.UTF8String, e.name.UTF8String);
++	}
++}
++
++/*
++ * (12-01, all54) -[CoreTelephonyClient getActiveContexts:] answered too: Settings asks it at launch, it went to CommCenter
++ * (not running) and ended in error 4099 -- Settings then knew of no active SIM, and the next refresh of its main list drew
++ * Cellular and Personal Hotspot disabled (dimmed, not tappable) until Settings was started again. The answer: a CTXPCContexts
++ * with our one subscription (CTXPCContextInfo: the context's UUID, slot 1), preferred for voice and data. Each property is
++ * set only when its instance variable's type is the one given (an NSUUID, the info, an array), else left out and logged.
++ */
++static id the_active;        /* CTXPCContexts */
++
++static void
++set_typed(id obj, const char *ivar_name, NSString *key, id value)
++{
++	Ivar iv = class_getInstanceVariable(object_getClass(obj), ivar_name);
++	const char *type = iv != NULL ? ivar_getTypeEncoding(iv) : NULL;
++	const char *want = [value isKindOfClass:[NSUUID class]] ? "NSUUID" : [value isKindOfClass:[NSArray class]] ? "NSArray" :
++	    object_getClassName(value);
++
++	if (type == NULL || strstr(type, want) == NULL) {
++		say("  %s.%s is %s, not %s: left out", object_getClassName(obj), ivar_name, type ?: "missing", want);
++		return;
++	}
++	kvc_try(obj, key, value);
++}
++
++static void
++make_active_contexts(void)
++{
++	Class cx = objc_getClass("CTXPCContexts"), ci = objc_getClass("CTXPCContextInfo");
++	SEL init3 = sel_registerName("initWithUUID:andAccountID:andSlot:");
++
++	if (the_active != nil || cx == Nil || ci == Nil || the_context == nil) return;
++	list_once("CTXPCContexts");
++	list_once("CTXPCContextInfo");
++	id uuid = [the_context respondsToSelector:@selector(uuid)] ? [the_context performSelector:@selector(uuid)] : nil;
++	if (![uuid isKindOfClass:[NSUUID class]] || ![ci instancesRespondToSelector:init3]) {
++		say("active contexts: no UUID or no initializer: not answered");
++		return;
++	}
++	id info = ((id (*)(id, SEL, id, id, long))objc_msgSend)([ci alloc], init3, uuid, @"hakios-sim-1", 1);
++	if (info == nil) return;
++	if ([info respondsToSelector:@selector(setLabelID:)]) kvc_try(info, @"labelID", @"hakios-sim-1");
++	if ([info respondsToSelector:@selector(setLabel:)]) kvc_try(info, @"label", @"Primary");
++	the_active = [[cx alloc] init];
++	set_typed(the_active, "_subscriptions", @"subscriptions", @[ info ]);
++	set_typed(the_active, "_existingUserSubscriptions", @"existingUserSubscriptions", @[ info ]);
++	set_typed(the_active, "_voicePreferred", @"voicePreferred", uuid);
++	set_typed(the_active, "_dataPreferred", @"dataPreferred", uuid);
++	say("active contexts: %.300s", [[the_active description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "].UTF8String);
++}
++
++static void
++make_subscription(void)
++{
++	Class ctx_cls = objc_getClass("CTXPCServiceSubscriptionContext");
++	Class info_cls = objc_getClass("CTXPCServiceSubscriptionInfo");
++
++	if (the_info != nil || ctx_cls == Nil || info_cls == Nil) return;
++	list_once("CTXPCServiceSubscriptionContext");
++	list_once("CTXPCServiceSubscriptionInfo");
++	if (![ctx_cls respondsToSelector:@selector(contextWithSlot:)]) {
++		say("no +contextWithSlot:");
++		return;
++	}
++	the_context = [((id (*)(id, SEL, long))objc_msgSend)(ctx_cls, @selector(contextWithSlot:), 1) retain];
++	/* 1.3: a SIM that is there and good (1.2's said isSimPresent=NO: the pane then showed "no SIM", 0 rows) */
++	if ([the_context respondsToSelector:@selector(setIsSimPresent:)]) {
++		((void (*)(id, SEL, BOOL))objc_msgSend)(the_context, @selector(setIsSimPresent:), YES);
++	}
++	if ([the_context respondsToSelector:@selector(setIsSimGood:)]) {
++		((void (*)(id, SEL, BOOL))objc_msgSend)(the_context, @selector(setIsSimGood:), YES);
++	}
++	if ([the_context respondsToSelector:@selector(setLabelID:)]) kvc_try(the_context, @"labelID", @"hakios-sim-1");
++	if ([the_context respondsToSelector:@selector(setUserDataPreferred:)]) kvc_try(the_context, @"userDataPreferred", @YES);
++	if ([the_context respondsToSelector:@selector(setUserDefaultVoice:)]) kvc_try(the_context, @"userDefaultVoice", @YES);
++	if ([the_context respondsToSelector:@selector(setLabel:)]) kvc_try(the_context, @"label", @"Primary");
++	the_info = [[info_cls alloc] init];
++	kvc_try(the_info, @"subscriptions", @[ the_context ]);
++	kvc_try(the_info, @"subscriptionsInUse", @[ the_context ]);
++	kvc_try(the_info, @"subscriptionsValid", @[ the_context ]);
++	say("subscription: %.300s", [[the_info description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "].UTF8String);
++	make_active_contexts();
++}
++
++@interface HakiosFakeCommCenter : NSProxy {
++@public
++	id real;
++	BOOL sync;           /* from a synchronous proxy getter: the caller waits for the completion inline */
++}
++@end
++
++@implementation HakiosFakeCommCenter
++
++- (NSMethodSignature *)methodSignatureForSelector:(SEL)sel
++{
++	return [real methodSignatureForSelector:sel];
++}
++
++/* the last argument is a completion block taking (value, NSError *): call it with (value, nil) */
++static BOOL
++answer_with(NSInvocation *inv, id value, BOOL sync)
++{
++	NSMethodSignature *sig = inv.methodSignature;
++	NSUInteger last = sig.numberOfArguments - 1;
++
++	if (value == nil || last < 2 || strncmp([sig getArgumentTypeAtIndex:last], "@?", 2) != 0) {
++		return NO;
++	}
++	void (^done)(id, id) = nil;
++	[inv getArgument:&done atIndex:(NSInteger)last];
++	if (done == nil) {
++		return YES;
++	}
++	if (sync) {
++		done(value, nil);
++	} else {
++		void (^later)(id, id) = [done copy];
++		id kept = [value retain];
++		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++			later(kept, nil);
++			[later release];
++			[kept release];
++		});
++	}
++	return YES;
++}
++
++- (void)forwardInvocation:(NSInvocation *)inv
++{
++	const char *name = sel_getName(inv.selector);
++	BOOL answered = NO;
++
++	make_subscription();
++	if (strcmp(name, "getSubscriptionInfo:") == 0) {
++		answered = answer_with(inv, the_info, sync);
++	} else if (strcmp(name, "getCurrentDataSubscriptionContext:") == 0 ||
++	    strcmp(name, "getPreferredDataSubscriptionContext:") == 0) {
++		answered = answer_with(inv, the_context, sync);
++	} else if (strcmp(name, "getActiveContexts:") == 0) {
++		answered = the_active != nil && answer_with(inv, the_active, sync);
++	} else if (strcmp(name, "getSIMStatus:completion:") == 0) {
++		/* CoreTelephony's kCTSIMSupportSIMStatusReady is this very string */
++		answered = answer_with(inv, @"kCTSIMSupportSIMStatusReady", sync);
++	}
++	@synchronized (ct_seen) {
++		NSString *key = @(name);
++		if (![ct_seen containsObject:key]) {
++			[ct_seen addObject:key];
++			say("CommCenter asked %s (%s)%s", name, inv.methodSignature ? "signature" : "?", answered ? ": ANSWERED here" : "");
++		}
++	}
++	if (!answered) {
++		[inv invokeWithTarget:real];
++	}
++}
++
++- (BOOL)respondsToSelector:(SEL)sel
++{
++	return [real respondsToSelector:sel];
++}
++
++- (void)dealloc
++{
++	[real release];
++	[super dealloc];
++}
++
++@end
++
++static id
++wrap_proxy(id proxy, BOOL sync)
++{
++	if (proxy == nil) return nil;
++	HakiosFakeCommCenter *f = [HakiosFakeCommCenter alloc];
++	f->real = [proxy retain];
++	f->sync = sync;
++	return [f autorelease];
++}
++
++/*
++ * (12-01) the error handlers of CommCenter's proxies, logged: a request not answered above goes to CommCenter, which does
++ * not run here, and ends in the caller's error handler -- the suspect for the rows going grey in a Settings open a while.
++ * The first 5 errors, then each one whose domain/code differs from the one before, then every 100th.
++ */
++static void
++ct_error_seen(NSError *e)
++{
++	static int count;
++	static NSInteger last_code;
++	static NSUInteger last_domain;
++	int n;
++	BOOL changed;
++
++	@synchronized ([NSObject class]) {
++		n = ++count;
++		changed = e.code != last_code || e.domain.hash != last_domain;
++		last_code = e.code;
++		last_domain = e.domain.hash;
++	}
++	if (n <= 5 || changed || n % 100 == 0) {
++		say("CommCenter error #%d: %s %ld %.160s", n, e.domain.UTF8String ?: "?", (long)e.code,
++		    [e.localizedDescription stringByReplacingOccurrencesOfString:@"\n" withString:@" "].UTF8String ?: "");
++	}
++}
++
++static id
++wrap_handler(id handler)
++{
++	if (handler == nil) return nil;
++	void (^theirs)(NSError *) = [handler copy];
++	void (^mine)(NSError *) = [^(NSError *e) { ct_error_seen(e); theirs(e); } copy];
++	[theirs release];       /* (the block copied above keeps it) */
++	return [mine autorelease];
++}
++
++static id (*orig_proxy1)(id, SEL, id);
++static id my_proxy1(id self, SEL _cmd, id handler) { return wrap_proxy(orig_proxy1(self, _cmd, wrap_handler(handler)), NO); }
++static id (*orig_proxy2)(id, SEL, id);
++static id my_proxy2(id self, SEL _cmd, id handler) { return wrap_proxy(orig_proxy2(self, _cmd, wrap_handler(handler)), YES); }
++static id (*orig_proxy3)(id, SEL, id);
++static id my_proxy3(id self, SEL _cmd, id handler) { return wrap_proxy(orig_proxy3(self, _cmd, wrap_handler(handler)), YES); }
++static id (*orig_proxy4)(id, SEL, id, id);
++static id my_proxy4(id self, SEL _cmd, id queue, id handler) { return wrap_proxy(orig_proxy4(self, _cmd, queue, wrap_handler(handler)), NO); }
++
++static BOOL done_ct;
++
++static void
++hook_ct(Class cls)
++{
++	hook_one(cls, "proxyWithErrorHandler:", "@24@0:8@?16", (IMP)my_proxy1, (IMP *)&orig_proxy1);
++	hook_one(cls, "synchronousProxyWithErrorHandler:", "@24@0:8@?16", (IMP)my_proxy2, (IMP *)&orig_proxy2);
++	hook_one(cls, "proxyWithErrorHandler_sync:", "@24@0:8@?16", (IMP)my_proxy3, (IMP *)&orig_proxy3);
++	hook_one(cls, "proxyWithQueue:errorHandler:", "@32@0:8@16@?24", (IMP)my_proxy4, (IMP *)&orig_proxy4);
++}
++
++static BOOL done_tether, done_usage, done_cache, done_list, done_spec, done_detail;
++
++/*
++ * (12-01, iOS 27) the rows' state. 27 has no PSUIPrefsListController (the 16.5 hooks above never attach), and the Cellular /
++ * Personal Hotspot rows went grey at random in a Settings open a while -- right at launch, grey after the main list was
++ * rebuilt (seen when a follow-up arrived). Preferences.framework's helpers for those rows ask MobileGestalt, which says this
++ * phone has neither: +[PSCellularDataSettingsDetail deviceSupportsCellularData], +[PSHotspotModeSettingsDetail
++ * deviceSupportsPersonalHotspot] -> YES here; +[PSCellularDataSettingsDetail isEnabled] -> the kernel's data session (as the
++ * Cellular Data switch). Each answer logged when it changes.
++ */
++static BOOL
++my_supports(id self, SEL _cmd)
++{
++	static int told;
++	if (told++ < 4) say("+[%s %s] -> YES (ours)", class_getName(self), sel_getName(_cmd));
++	return YES;
++}
++
++/*
++ * (12-01, all53) the helpers above were never even called while the rows went grey. So the greying itself is caught: a row
++ * is disabled by its specifier's "enabled" property (-[PSSpecifier setProperty:forKey:]) or its cell's -setCellEnabled:.
++ * For the rows CELLULAR and PERSONAL_HOTSPOT only (both work on this phone: mobile data and the kernel's hotspot), a NO is
++ * turned into YES, and each such attempt is logged with the caller's stack (image + offset, for work/syms27.txt).
++ */
++static BOOL
++ours_row(id specifier)
++{
++	id ident = [specifier respondsToSelector:@selector(identifier)] ? [specifier performSelector:@selector(identifier)] : nil;
++	return [ident isKindOfClass:[NSString class]] &&
++	    ([ident isEqualToString:@"CELLULAR"] || [ident isEqualToString:@"PERSONAL_HOTSPOT"]);
++}
++
++static void
++say_stack(const char *what, id specifier)
++{
++	static int told;
++	if (told++ >= 12) return;
++	id ident = [specifier performSelector:@selector(identifier)];
++	say("%s for %s: turned into YES; called from:", what, [ident UTF8String]);
++	NSArray *frames = [NSThread callStackSymbols];
++	for (NSUInteger i = 2; i < frames.count && i < 16; i++) {
++		say("   %s", [[frames objectAtIndex:i] UTF8String]);
++	}
++}
++
++static void (*orig_set_property)(id, SEL, id, id);
++static void
++my_set_property(id self, SEL _cmd, id value, id key)
++{
++	if ([key isKindOfClass:[NSString class]] && [(NSString *)key length] == 7 && [key isEqualToString:@"enabled"] &&
++	    [value respondsToSelector:@selector(boolValue)] && ![value boolValue] && ours_row(self)) {
++		say_stack("specifier enabled=NO", self);
++		value = [NSNumber numberWithBool:YES];
++	}
++	orig_set_property(self, _cmd, value, key);
++}
++
++static void (*orig_cell_enabled)(id, SEL, BOOL);
++static void
++my_cell_enabled(id self, SEL _cmd, BOOL enabled)
++{
++	if (!enabled) {
++		id spec = [self respondsToSelector:@selector(specifier)] ? [self performSelector:@selector(specifier)] : nil;
++		if (spec != nil && ours_row(spec)) {
++			say_stack("cell setCellEnabled:NO", spec);
++			enabled = YES;
++		}
++	}
++	orig_cell_enabled(self, _cmd, enabled);
++}
++
++/*
++ * (12-01, all55) a watcher of the rows themselves: they still went dim (not tappable) with Settings open the whole time,
++ * and none of the hooks above saw it. Every 3 s, on the main thread, the cells on screen whose text says Cellular or
++ * Personal Hotspot are described -- the cell's class, userInteractionEnabled, alpha, its labels' enabled, and its
++ * specifier's class, identifier and properties -- and the description is logged whenever it changes.
++ */
++/* (all57) the first label under V whose text is Cellular or Personal Hotspot: 27's list cells keep their text in a content
++ * configuration's own label views, not in textLabel (all56's watcher found no row at all) */
++static BOOL
++is_ours_title(NSString *t)
++{
++	if (t == nil) return NO;
++	return [t isEqualToString:@"Cellular"] || [t isEqualToString:@"Personal Hotspot"] ||
++	    [t isEqualToString:@"Mobile Data"] ||
++	    [t isEqualToString:@"\u8702\u7a9d\u7f51\u7edc"] ||
++	    [t isEqualToString:@"\u4e2a\u4eba\u70ed\u70b9"] ||
++	    [t isEqualToString:@"\u79fb\u52a8\u6570\u636e"] ||
++	    [t isEqualToString:@"\u884c\u52d5\u7db2\u8def"] ||
++	    [t isEqualToString:@"\u500b\u4eba\u71b1\u9ede"] ||
++	    [t isEqualToString:@"\u884c\u52d5\u6578\u64da"];
++}
++
++static UILabel *
++row_label(UIView *v, int depth)
++{
++	if (depth > 12) return nil;
++	if ([v isKindOfClass:[UILabel class]]) {
++		NSString *t = ((UILabel *)v).text;
++		if (is_ours_title(t)) return (UILabel *)v;
++	}
++	for (UIView *s in v.subviews) {
++		UILabel *l = row_label(s, depth + 1);
++		if (l != nil) return l;
++	}
++	return nil;
++}
++
++static void
++find_rows(UIView *v, NSMutableArray *out, int depth)
++{
++	if (depth > 40) return;
++	if (([v isKindOfClass:[UITableViewCell class]] || [v isKindOfClass:[UICollectionViewCell class]]) && row_label(v, 0) != nil) {
++		[out addObject:v];
++		return;
++	}
++	for (UIView *s in v.subviews) find_rows(s, out, depth + 1);
++}
++
++static NSString *
++short_props(id spec)
++{
++	if (![spec respondsToSelector:@selector(properties)]) return @"-";
++	NSDictionary *p = [spec performSelector:@selector(properties)];
++	if (![p isKindOfClass:[NSDictionary class]]) return @"-";
++	NSMutableArray *parts = [NSMutableArray array];
++	for (id k in [[p allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
++		id v = [p objectForKey:k];
++		NSString *d = [v isKindOfClass:[NSString class]] || [v isKindOfClass:[NSNumber class]] ? [v description] :
++		    NSStringFromClass([v class]);
++		[parts addObject:[NSString stringWithFormat:@"%@=%@", k, d.length > 40 ? [d substringToIndex:40] : d]];
++	}
++	return [parts componentsJoinedByString:@" "];
++}
++
++static void
++watch_rows(void)
++{
++	static NSMutableDictionary *last;
++	if (last == nil) last = [[NSMutableDictionary alloc] init];
++	NSMutableArray *rows = [NSMutableArray array];
++	/* (12-09) a scene app's windows are its scenes' ([UIApplication windows] is empty in Settings 27: nothing was ever seen) */
++	NSMutableArray *windows = [NSMutableArray array];
++	for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
++		if ([scene isKindOfClass:[UIWindowScene class]]) [windows addObjectsFromArray:((UIWindowScene *)scene).windows];
++	}
++	if (windows.count == 0) [windows addObjectsFromArray:[UIApplication sharedApplication].windows];
++	for (UIWindow *w in windows) find_rows(w, rows, 0);
++	static int saidRows;
++	static NSUInteger lastOurs = (NSUInteger)-1;
++	NSUInteger oursNow = 0;
++	for (UIView *cell in rows) {
++		id sp = [cell respondsToSelector:@selector(specifier)] ? [cell performSelector:@selector(specifier)] : nil;
++		NSString *t = row_label(cell, 0).text;
++		if ((sp != nil && ours_row(sp)) || is_ours_title(t)) oursNow++;
++	}
++	if (saidRows < 3 || oursNow != lastOurs) {
++		saidRows++;
++		lastOurs = oursNow;
++		say("row watch: %lu windows, %lu rows, %lu ours", (unsigned long)windows.count, (unsigned long)rows.count,
++		    (unsigned long)oursNow);
++	}
++	for (UIView *cell in rows) {
++		UILabel *label = row_label(cell, 0);
++		NSString *text = label.text;
++		id spec = [cell respondsToSelector:@selector(specifier)] ? [cell performSelector:@selector(specifier)] : nil;
++		/* (12-09) only our two rows: as written the keeper would have re-enabled any disabled row of Settings */
++		if (!((spec != nil && ours_row(spec)) || is_ours_title(text))) continue;
++		id disabled = @"-";
++		if ([cell respondsToSelector:@selector(configurationState)]) {
++			@try { disabled = [cell valueForKeyPath:@"configurationState.disabled"]; } @catch (NSException *e) { disabled = @"?"; }
++		}
++		NSString *d = [NSString stringWithFormat:@"%@ uie=%d alpha=%.2f content.alpha=%.2f label.enabled=%d label.alpha=%.2f "
++		    "label.color=%@ notEnabledTrait=%d cell.notEnabledTrait=%d state.disabled=%@ cellEnabled=%@ spec=%@(%@) %@",
++		    NSStringFromClass([cell class]), cell.userInteractionEnabled, cell.alpha,
++		    [cell isKindOfClass:[UITableViewCell class]] || [cell isKindOfClass:[UICollectionViewCell class]] ?
++		        [(id)cell contentView].alpha : -1.0,
++		    label.enabled, label.alpha, [label.textColor description],
++		    (label.accessibilityTraits & UIAccessibilityTraitNotEnabled) != 0, (cell.accessibilityTraits & UIAccessibilityTraitNotEnabled) != 0,
++		    disabled, [cell respondsToSelector:@selector(cellEnabled)] ? [cell valueForKey:@"cellEnabled"] : @"-",
++		    spec ? NSStringFromClass([spec class]) : @"nil",
++		    [spec respondsToSelector:@selector(identifier)] ? [spec performSelector:@selector(identifier)] : @"-",
++		    short_props(spec)];
++		NSString *key = text ?: @"?";
++		if (![[last objectForKey:key] isEqualToString:d]) {
++			[last setObject:d forKey:key];
++			say("row \"%s\": %.900s", key.UTF8String, d.UTF8String);
++		}
++		/*
++		 * (12-01, owner: these two rows are OURS -- added for this phone, both work -- keep them usable.) Whatever made the
++		 * row dim, it is undone here, each part that was off named once: the cell, its content, its label, its specifier.
++		 */
++		NSMutableArray *fixed = [NSMutableArray array];
++		if (!cell.userInteractionEnabled) { cell.userInteractionEnabled = YES; [fixed addObject:@"interaction"]; }
++		if (cell.alpha < 0.99) { cell.alpha = 1; [fixed addObject:@"alpha"]; }
++		if ([cell isKindOfClass:[UITableViewCell class]] || [cell isKindOfClass:[UICollectionViewCell class]]) {
++			UIView *content = [(id)cell contentView];
++			if (content.alpha < 0.99) { content.alpha = 1; [fixed addObject:@"content alpha"]; }
++		}
++		if (!label.enabled) { label.enabled = YES; [fixed addObject:@"label"]; }
++		if (label.alpha < 0.99) { label.alpha = 1; [fixed addObject:@"label alpha"]; }
++		if ([cell respondsToSelector:@selector(cellEnabled)] && ![[cell valueForKey:@"cellEnabled"] boolValue] &&
++		    [cell respondsToSelector:@selector(setCellEnabled:)]) {
++			((void (*)(id, SEL, BOOL))objc_msgSend)(cell, @selector(setCellEnabled:), YES);
++			[fixed addObject:@"cellEnabled"];
++		}
++		if (spec != nil && ours_row(spec) && [spec respondsToSelector:@selector(propertyForKey:)]) {
++			id en = [spec performSelector:@selector(propertyForKey:) withObject:@"enabled"];
++			if (en != nil && [en respondsToSelector:@selector(boolValue)] && ![en boolValue]) {
++				((void (*)(id, SEL, id, id))objc_msgSend)(spec, @selector(setProperty:forKey:), @YES, @"enabled");
++				[fixed addObject:@"specifier"];
++			}
++		}
++		if (fixed.count > 0) {
++			static int told;
++			if ([cell respondsToSelector:@selector(setNeedsUpdateConfiguration)]) {
++				[(id)cell setNeedsUpdateConfiguration];
++			}
++			if (told++ < 20) say("row \"%s\" was dim (%s): made usable again", key.UTF8String,
++			    [[fixed componentsJoinedByString:@", "] UTF8String]);
++		}
++	}
++}
++
++static void
++start_row_watch(void)
++{
++	static dispatch_source_t t;
++	if (t != NULL) return;
++	t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
++	dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), 1 * NSEC_PER_SEC, NSEC_PER_SEC / 4);
++	dispatch_source_set_event_handler(t, ^{
++		@autoreleasepool {
++			@try {
++				watch_rows();
++			} @catch (NSException *e) {
++				say("row watch: %s", e.reason.UTF8String ?: "?");
++			}
++		}
++	});
++	dispatch_resume(t);
++}
++
++static BOOL
++my_detail_enabled(id self, SEL _cmd)
++{
++	static int last = -1;
++	BOOL up = kernel_data_up();
++	if (last != up) say("+[PSCellularDataSettingsDetail isEnabled] -> %s (the kernel's data session)", up ? "YES" : "NO");
++	last = up;
++	return up;
++}
++
++/* (2.2) the pane's switch: on while the kernel's data session is up; a flip shows it again rather than switching */
++static id my_spec_enabled(id self, SEL _cmd, id specifier) { return @(kernel_data_up()); }
++static void
++my_spec_set(id self, SEL _cmd, id value, id specifier)
++{
++	say("the Cellular Data switch was flipped (%s): display-only, it shows the kernel's session again", [[value description] UTF8String]);
++	id host = [self respondsToSelector:sel_registerName("hostController")] ?
++	    ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("hostController")) : nil;
++	if (host != nil && [host respondsToSelector:sel_registerName("reloadSpecifier:")]) {
++		dispatch_async(dispatch_get_main_queue(), ^{
++			((void (*)(id, SEL, id))objc_msgSend)(host, sel_registerName("reloadSpecifier:"), self);
++		});
++	}
++}
++
++/*
++ * (2026-11-24, user: Settings > About said "Carrier: Not Available" -- "can it actually detect my carrier? I don't wanna just
++ * replace the text") The operator's name as the MODEM gives it: the kernel asks it (QMI NAS Get PLMN Name: the SIM's service
++ * provider name, else the network's) for the network it is registered on, and publishes it as kern.hakios.cellular_operator.
++ * CoreTelephonyClient's operator-name questions (which go to CommCenter, absent here) are answered with it; with no name
++ * yet (not registered), the original asks as before.
++ */
++static NSString *
++modem_operator(void)
++{
++	char name[64] = "";
++	size_t n = sizeof(name) - 1;
++
++	if (sysctlbyname("kern.hakios.cellular_operator", name, &n, NULL, 0) != 0 || name[0] == 0) {
++		return nil;
++	}
++	return [NSString stringWithUTF8String:name];
++}
++
++static void (*orig_copy_operator)(id, SEL, id, id);
++static void (*orig_copy_localized_operator)(id, SEL, id, id);
++static void (*orig_copy_abbreviated_operator)(id, SEL, id, id);
++static id (*orig_get_operator)(id, SEL, id, id *);
++static id (*orig_get_localized_operator)(id, SEL, id, id *);
++
++static void
++answer_operator(SEL _cmd, void (*orig)(id, SEL, id, id), id self, id context, void (^completion)(id, id))
++{
++	NSString *name = modem_operator();
++	static int said_op;
++
++	if (said_op++ < 6) {
++		say("%s -> %s", sel_getName(_cmd), name ? name.UTF8String : "(none: CommCenter asked)");
++	}
++	if (name == nil || completion == nil) {
++		orig(self, _cmd, context, completion);
++		return;
++	}
++	void (^later)(id, id) = [completion copy];
++	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++		later(name, nil);
++		[later release];
++	});
++}
++
++static void my_copy_operator(id self, SEL _cmd, id c, id done) { answer_operator(_cmd, orig_copy_operator, self, c, done); }
++static void my_copy_localized_operator(id self, SEL _cmd, id c, id done) { answer_operator(_cmd, orig_copy_localized_operator, self, c, done); }
++static void my_copy_abbreviated_operator(id self, SEL _cmd, id c, id done) { answer_operator(_cmd, orig_copy_abbreviated_operator, self, c, done); }
++
++static id
++my_get_operator(id self, SEL _cmd, id c, id *error)
++{
++	NSString *name = modem_operator();
++
++	say("%s -> %s", sel_getName(_cmd), name ? name.UTF8String : "(none: CommCenter asked)");
++	if (name == nil) return orig_get_operator(self, _cmd, c, error);
++	if (error) *error = nil;
++	return name;
++}
++
++static id
++my_get_localized_operator(id self, SEL _cmd, id c, id *error)
++{
++	NSString *name = modem_operator();
++
++	say("%s -> %s", sel_getName(_cmd), name ? name.UTF8String : "(none: CommCenter asked)");
++	if (name == nil) return orig_get_localized_operator(self, _cmd, c, error);
++	if (error) *error = nil;
++	return name;
++}
++
++/*
++ * (2026-11-24) Settings > About's "Carrier" (AboutSettings.bundle) reads PSUICoreTelephonyCarrierBundleCache's carrierName: /
++ * carrierBundleVersion: and PSUICoreTelephonyRegistrationCache's localizedOperatorName: (SettingsCellularUI), filled by
++ * CommCenter -- absent: "Not Available". Found here as CommCenter finds it: the carrier bundle of the network the modem is
++ * registered on (kern.hakios.cellular_mcc/mnc) -- /System/Library/Carrier Bundles/iPhone/<x>.bundle whose carrier.plist
++ * SupportedSIMs has "MCCMNC"; of several (an MVNO shares its network's code: Swisscom_Wingo_ch, ...) the one whose CarrierName
++ * is the SIM's own name (kern.hakios.cellular_operator, from the modem), else the shortest bundle name. Its CarrierName and
++ * Info.plist CFBundleVersion (Swisscom_ch: "Swisscom" 72.0.1) are the answers. Looked up once, in the background.
++ */
++static NSString *bundle_carrier_name, *bundle_carrier_version;
++
++static int
++kernel_int(const char *name)
++{
++	int v = 0;
++	size_t n = sizeof(v);
++
++	return sysctlbyname(name, &v, &n, NULL, 0) == 0 ? v : 0;
++}
++
++static void
++find_carrier_bundle(void)
++{
++	NSString *root = @"/System/Library/Carrier Bundles/iPhone";
++	int mcc = 0, mnc = 0;
++
++	for (int tries = 0; tries < 60 && (mcc = kernel_int("kern.hakios.cellular_mcc")) == 0; tries++) {
++		sleep(2);       /* (not registered yet) */
++	}
++	mnc = kernel_int("kern.hakios.cellular_mnc");
++	if (mcc == 0) {
++		say("carrier bundle: no network from the modem");
++		return;
++	}
++	NSArray *codes = @[ [NSString stringWithFormat:@"%03d%02d", mcc, mnc], [NSString stringWithFormat:@"%03d%03d", mcc, mnc] ];
++	NSString *sim = modem_operator();
++	/* (the answer kept for the next launch: About asked before the scan of 671 bundles was through, 11-24) */
++	NSString *cache = @"/var/mobile/Library/Caches/com.hakios.carrier-bundle.plist";
++	NSString *key = [NSString stringWithFormat:@"%@ %@", codes[0], sim ?: @""];
++	NSDictionary *kept = [NSDictionary dictionaryWithContentsOfFile:cache];
++	if ([kept[@"key"] isEqual:key] && [kept[@"name"] isKindOfClass:[NSString class]]) {
++		bundle_carrier_version = [kept[@"version"] copy];
++		bundle_carrier_name = [kept[@"name"] copy];
++		say("carrier bundle for %s: kept from the last launch -- \"%s\" %s", [codes[0] UTF8String], bundle_carrier_name.UTF8String,
++		    bundle_carrier_version ? bundle_carrier_version.UTF8String : "");
++		return;
++	}
++	NSString *best = nil, *best_name = nil;
++	unsigned seen = 0;
++
++	for (NSString *b in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:root error:NULL]) @autoreleasepool {
++		if (![b hasSuffix:@".bundle"]) continue;
++		NSDictionary *c = [NSDictionary dictionaryWithContentsOfFile:[NSString stringWithFormat:@"%@/%@/carrier.plist", root, b]];
++		NSArray *sims = [c[@"SupportedSIMs"] isKindOfClass:[NSArray class]] ? c[@"SupportedSIMs"] : nil;
++		BOOL ours = NO;
++
++		seen += c != nil;
++		for (NSString *code in codes) ours = ours || [sims containsObject:code];
++		if (!ours) continue;
++		NSString *name = [c[@"CarrierName"] isKindOfClass:[NSString class]] ? c[@"CarrierName"] : nil;
++		BOOL named = sim != nil && name != nil && [name caseInsensitiveCompare:sim] == NSOrderedSame;
++		BOOL best_named = sim != nil && best_name != nil && [best_name caseInsensitiveCompare:sim] == NSOrderedSame;
++
++		if (best == nil || (named && !best_named) || (named == best_named && b.length < best.length)) {
++			best = b;               /* (the directory listing outlives this pool) */
++			[best_name release];    /* (the plist does not: kept by hand, no ARC here) */
++			best_name = [name retain];
++		}
++	}
++	[best_name autorelease];
++	if (best == nil) {
++		say("carrier bundle: none of %u lists %s (SIM \"%s\")", seen, [codes[0] UTF8String], sim ? sim.UTF8String : "");
++		return;
++	}
++	NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[NSString stringWithFormat:@"%@/%@/Info.plist", root, best]];
++	bundle_carrier_version = [info[@"CFBundleVersion"] copy];
++	bundle_carrier_name = [(best_name ?: sim) copy];
++	[@{ @"key": key, @"name": bundle_carrier_name, @"version": bundle_carrier_version ?: @"", @"bundle": best }
++	    writeToFile:cache atomically:YES];
++	say("carrier bundle for %s (SIM \"%s\"): %s -- \"%s\" %s", [codes[0] UTF8String], sim ? sim.UTF8String : "", best.UTF8String,
++	    bundle_carrier_name ? bundle_carrier_name.UTF8String : "", bundle_carrier_version ? bundle_carrier_version.UTF8String : "");
++}
++
++static id (*orig_cache_carrier_name)(id, SEL, id);
++static id (*orig_cache_bundle_version)(id, SEL, id);
++static id (*orig_reg_operator_name)(id, SEL, id);
++
++static id
++my_cache_carrier_name(id self, SEL _cmd, id context)
++{
++	id theirs = orig_cache_carrier_name(self, _cmd, context);
++	NSString *mine = bundle_carrier_name ?: modem_operator();
++	static int said_cn;
++
++	if (said_cn++ < 4) say("About: carrierName: CommCenter's %s, ours %s", theirs ? [[theirs description] UTF8String] : "nil",
++	    mine ? mine.UTF8String : "nil");
++	return mine ?: theirs;
++}
++
++static id
++my_cache_bundle_version(id self, SEL _cmd, id context)
++{
++	id theirs = orig_cache_bundle_version(self, _cmd, context);
++	static int said_bv;
++
++	if (said_bv++ < 4) say("About: carrierBundleVersion: CommCenter's %s, ours %s", theirs ? [[theirs description] UTF8String] : "nil",
++	    bundle_carrier_version ? bundle_carrier_version.UTF8String : "nil");
++	return bundle_carrier_version ?: theirs;
++}
++
++static id
++my_reg_operator_name(id self, SEL _cmd, id context)
++{
++	id theirs = orig_reg_operator_name(self, _cmd, context);
++	NSString *mine = modem_operator();
++
++	return mine ?: theirs;
++}
++
++static BOOL done_about;
++
++static void
++hook_about_caches(void)
++{
++	Class bundle = objc_getClass("PSUICoreTelephonyCarrierBundleCache");
++	Class reg = objc_getClass("PSUICoreTelephonyRegistrationCache");
++
++	if (done_about || bundle == Nil || reg == Nil) {
++		return;
++	}
++	done_about = YES;
++	hook_one(bundle, "carrierName:", "@24@0:8@16", (IMP)my_cache_carrier_name, (IMP *)&orig_cache_carrier_name);
++	hook_one(bundle, "carrierBundleVersion:", "@24@0:8@16", (IMP)my_cache_bundle_version, (IMP *)&orig_cache_bundle_version);
++	hook_one(reg, "localizedOperatorName:", "@24@0:8@16", (IMP)my_reg_operator_name, (IMP *)&orig_reg_operator_name);
++}
++
++static void
++hook_operator_name(Class cls)
++{
++	hook_one(cls, "copyOperatorName:completion:", "v32@0:8@16@?24", (IMP)my_copy_operator, (IMP *)&orig_copy_operator);
++	hook_one(cls, "copyLocalizedOperatorName:completion:", "v32@0:8@16@?24", (IMP)my_copy_localized_operator,
++	    (IMP *)&orig_copy_localized_operator);
++	hook_one(cls, "copyAbbreviatedOperatorName:completion:", "v32@0:8@16@?24", (IMP)my_copy_abbreviated_operator,
++	    (IMP *)&orig_copy_abbreviated_operator);
++	hook_one(cls, "getOperatorName:error:", "@32@0:8@16^@24", (IMP)my_get_operator, (IMP *)&orig_get_operator);
++	hook_one(cls, "getLocalizedOperatorName:error:", "@32@0:8@16^@24", (IMP)my_get_localized_operator,
++	    (IMP *)&orig_get_localized_operator);
++}
++
++static void
++try_hooks(void)
++{
++	Class cls;
++
++	if (!done_detail && objc_getClass("PSCellularDataSettingsDetail") != Nil && objc_getClass("PSHotspotModeSettingsDetail") != Nil) {
++		Class cell = object_getClass(objc_getClass("PSCellularDataSettingsDetail"));
++		Class spot = object_getClass(objc_getClass("PSHotspotModeSettingsDetail"));
++		done_detail = YES;
++		hook_one(cell, "deviceSupportsCellularData", "B16@0:8", (IMP)my_supports, NULL);
++		hook_one(spot, "deviceSupportsPersonalHotspot", "B16@0:8", (IMP)my_supports, NULL);
++		hook_one(cell, "isEnabled", "B16@0:8", (IMP)my_detail_enabled, NULL);
++	}
++	static BOOL done_force;
++	if (!done_force && objc_getClass("PSSpecifier") != Nil && objc_getClass("PSTableCell") != Nil) {
++		done_force = YES;
++		hook_one(objc_getClass("PSSpecifier"), "setProperty:forKey:", "v32@0:8@16@24", (IMP)my_set_property,
++		    (IMP *)&orig_set_property);
++		hook_one(objc_getClass("PSTableCell"), "setCellEnabled:", "v20@0:8B16", (IMP)my_cell_enabled, (IMP *)&orig_cell_enabled);
++	}
++	if (!done_tether && (cls = objc_getClass("PSSystemConfigurationDynamicStoreNETRBWatcher")) != Nil) {
++		done_tether = YES;
++		hook_one(cls, "shouldShowTethering", "B16@0:8", (IMP)ret_yes, NULL);
++	}
++	/* the "CELLULAR DATA" section of per-app usage: it waits on dataUsageForLastPeriods:completion:, which nothing
++	 * answers, and spins forever (user, 1.3) -- not built at all now */
++	if (!done_usage && (cls = objc_getClass("PSUICellularController")) != Nil) {
++		done_usage = YES;
++		hook_one(cls, "setUpAppUsageGroup:", "v24@0:8@16", (IMP)noop_arg, NULL);
++	}
++	/* the Cellular Data switch and the root row: the kernel's session, not CommCenter's (absent: always NO) */
++	if (!done_cache && (cls = objc_getClass("PSUICoreTelephonyDataCache")) != Nil) {
++		done_cache = YES;
++		hook_one(cls, "isCellularDataEnabled", "B16@0:8", (IMP)my_data_enabled_cache, (IMP *)&orig_data_enabled_cache);
++	}
++	/*
++	 * (2.2, iOS 27) the pane's Cellular Data switch is PSUICellularDataSpecifier (SettingsCellularUI): its getter
++	 * -_isCellularDataEnabled: answers the kernel's session; a flip (-_setCellularDataEnabled:specifier:) changes nothing --
++	 * display-only as on 16.5 (mobile data is the phone's only internet while Wi-Fi is parked) -- and the switch shows again.
++	 */
++	if (!done_spec && (cls = objc_getClass("PSUICellularDataSpecifier")) != Nil) {
++		done_spec = YES;
++		hook_one(cls, "_isCellularDataEnabled:", "@24@0:8@16", (IMP)my_spec_enabled, NULL);
++		hook_one(cls, "_setCellularDataEnabled:specifier:", "v32@0:8@16@24", (IMP)my_spec_set, NULL);
++	}
++	if (!done_list && (cls = objc_getClass("PSUIPrefsListController")) != Nil) {
++		done_list = YES;
++		hook_one(cls, "isCellularDataEnabled", "B16@0:8", (IMP)my_data_enabled_list, (IMP *)&orig_data_enabled_list);
++	}
++	if (!done_ct) {
++		Class cls = objc_getClass("CoreTelephonyClient");
++		if (cls != Nil) {
++			done_ct = YES;
++			hook_ct(cls);
++			hook_operator_name(cls);
++		}
++	}
++	if (!done_caps) {
++		Class cls = objc_getClass("PSCapabilityManager");
++		if (cls != Nil) {
++			done_caps = YES;
++			hook_caps(cls);
++		}
++	}
++	hook_about_caches();
++	hook_watches();
++}
++
++/*
++ * 1.5 (2026-11-16, user: "there's no cellular toggle in Control Center"), in SpringBoard only: Control Center's Connectivity
++ * module makes its Cellular Data button only if +[CCUIConnectivityCellularDataViewController isSupported] -- MobileGestalt's
++ * "cellular-data", NO here. Answered YES, and the button shows the kernel's data session (setEnabled:, as -_updateState does
++ * from CommCenter); a tap shows it again rather than switching anything (-_toggleState goes to CommCenter, which does not
++ * run here, and mobile data is the phone's only internet while Wi-Fi is parked) -- display-only, as the Settings switch.
++ * Nothing of the Settings stand-ins above is hooked in SpringBoard.
++ */
++static void
++cc_show_state(id self)
++{
++	((void (*)(id, SEL, BOOL))objc_msgSend)(self, sel_registerName("setEnabled:"), kernel_data_up());
++	if ([self respondsToSelector:sel_registerName("setInoperative:")]) {
++		((void (*)(id, SEL, BOOL))objc_msgSend)(self, sel_registerName("setInoperative:"), NO);
++	}
++}
++
++static void my_cc_update_state(id self, SEL _cmd) { cc_show_state(self); }
++static BOOL my_cc_toggle_state(id self, SEL _cmd) { cc_show_state(self); return kernel_data_up(); }
++
++static BOOL done_cc;
++
++/*
++ * 2.0 (2026-11-23, iOS 27): Control Center's cellular button is a module of its own, CCUICellularDataModuleViewController
++ * (ControlCenterUI): +isSupported, -updateStateAnimated:, -buttonTapped:forEvent: and the control template's primary action.
++ * Same deal as 1.5: supported, it shows the kernel's data session (selected = up), and a tap shows it again (display-only).
++ */
++static void
++cc27_show_state(id self)
++{
++	BOOL up = kernel_data_up();
++
++	/* (2.1) never greyed: enabled (the grey was the module's own enabled state, from CommCenter), selected = data up */
++	if ([self respondsToSelector:sel_registerName("setEnabled:")]) {
++		((void (*)(id, SEL, BOOL))objc_msgSend)(self, sel_registerName("setEnabled:"), YES);
++	}
++	if ([self respondsToSelector:sel_registerName("setSelected:")]) {
++		((void (*)(id, SEL, BOOL))objc_msgSend)(self, sel_registerName("setSelected:"), up);
++	}
++}
++
++/*
++ * (2.3) the Connectivity platter does not draw the module's own button: it shows a CCUIRoundButton
++ * (-buttonViewForCollapsedConnectivityModule) and, expanded, a CCUIControlTemplateView
++ * (-templateViewForExpandedConnectivityModule), each a control with its own enabled / selected state, left at "unavailable"
++ * while 2.2 replaced Apple's update. Now Apple's update runs (with _isEnabled answered YES), then both views are set too.
++ */
++static void
++cc27_set_view(id view, BOOL up)
++{
++	if (view == nil) {
++		return;
++	}
++	if ([view respondsToSelector:sel_registerName("setEnabled:")]) {
++		((void (*)(id, SEL, BOOL))objc_msgSend)(view, sel_registerName("setEnabled:"), YES);
++	}
++	if ([view respondsToSelector:sel_registerName("setSelected:")]) {
++		((void (*)(id, SEL, BOOL))objc_msgSend)(view, sel_registerName("setSelected:"), up);
++	}
++}
++
++static void
++cc27_show_all(id self)
++{
++	BOOL up = kernel_data_up();
++	static int said_views;
++
++	cc27_show_state(self);
++	for (const char *getter = "buttonViewForCollapsedConnectivityModule"; getter != NULL;
++	     getter = strcmp(getter, "buttonViewForCollapsedConnectivityModule") == 0 ? "templateViewForExpandedConnectivityModule" : NULL) {
++		id view = [self respondsToSelector:sel_registerName(getter)] ? ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName(getter)) : nil;
++
++		cc27_set_view(view, up);
++		if (said_views++ < 6) {
++			/* (2.5) and its glyph state: the grey may be a named state ("disabled"?), not enabled / selected */
++			id glyph = view && [view respondsToSelector:sel_registerName("glyphState")] ?
++			    ((id (*)(id, SEL))objc_msgSend)(view, sel_registerName("glyphState")) : nil;
++			id own = [self respondsToSelector:sel_registerName("glyphState")] ?
++			    ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("glyphState")) : nil;
++			say("control center: %s = %s: enabled, selected %d; its glyph state %s, the module's %s", getter,
++			    view ? object_getClassName(view) : "(none)", up, glyph ? [[glyph description] UTF8String] : "nil",
++			    own ? [[own description] UTF8String] : "nil");
++		}
++	}
++}
++
++/* (2.4) the platter's views get our state the moment the module is handed them (the getters were nil at every update) */
++static void (*orig_set_button_view)(id, SEL, id);
++static void (*orig_set_template_view)(id, SEL, id);
++static void
++my_set_button_view(id self, SEL _cmd, id view)
++{
++	orig_set_button_view(self, _cmd, view);
++	cc27_set_view(view, kernel_data_up());
++	say("control center: the platter's round button handed over (%s): enabled, selected %d", view ? object_getClassName(view) : "nil",
++	    kernel_data_up());
++}
++static void
++my_set_template_view(id self, SEL _cmd, id view)
++{
++	orig_set_template_view(self, _cmd, view);
++	cc27_set_view(view, kernel_data_up());
++}
++
++static void (*orig_cc27_update)(id, SEL, BOOL);
++static void (*orig_cc27_private_update)(id, SEL, BOOL);
++
++/*
++ * (2.6, 2026-11-24) WHY IT STAYED GREY: -[CCUICellularDataModuleViewController _applyStateWithCapable:enabled:airplaneMode:
++ * animated:] (disassembled, 24A437) lights the button only for capable == 1 && enabled == 1 && airplaneMode == 0 and draws
++ * "not capable" its own way; its values come from CoreTelephony on a serial queue (_updateStateAnimated:'s block), which
++ * answers "not capable" without CommCenter -- after 2.1-2.5 had set the views. Now that method gets capable 1, enabled =
++ * the kernel's data session, airplane 0, and is also called directly at every update (no wait for CoreTelephony).
++ */
++static void (*orig_cc27_apply)(id, SEL, unsigned char, unsigned char, unsigned char, BOOL);
++static void
++my_cc27_apply(id self, SEL _cmd, unsigned char capable, unsigned char enabled, unsigned char airplane, BOOL animated)
++{
++	static int said_apply;
++	unsigned char up = kernel_data_up() ? 1 : 0;
++
++	if (said_apply++ < 6) {
++		say("control center: state from iOS capable %d enabled %d airplane %d -> ours capable 1 enabled %d airplane 0",
++		    capable, enabled, airplane, up);
++	}
++	orig_cc27_apply(self, _cmd, 1, up, 0, animated);
++}
++
++/*
++ * (2.7, 2026-11-24, user: "the symbol inside is greyed out ... showing like 0 bars") -_glyphImageForSignalStrength: makes the
++ * SF Symbol "cellularbars" filled to the strength CoreTelephony reports -- none here, so 0 bars. Now the same symbol, with
++ * Apple's configuration, filled to the kernel's bars (kern.hakios.cellular_bars, 0..4, as the status bar shows them).
++ */
++static int
++kernel_bars(void)
++{
++	int v = 0;
++	size_t n = sizeof(v);
++
++	if (sysctlbyname("kern.hakios.cellular_bars", &v, &n, NULL, 0) != 0) {
++		return 0;
++	}
++	return v < 0 ? 0 : v > 4 ? 4 : v;
++}
++
++static id (*orig_cc27_glyph)(id, SEL, id);
++static id
++my_cc27_glyph(id self, SEL _cmd, id strength)
++{
++	UIImage *apple = orig_cc27_glyph(self, _cmd, strength);
++	SEL make = sel_registerName("systemImageNamed:variableValue:withConfiguration:");
++	UIImage *mine = nil;
++	static int said_glyph;
++
++	if ([UIImage respondsToSelector:make]) {
++		mine = ((id (*)(id, SEL, id, double, id))objc_msgSend)([UIImage class], make, @"cellularbars", kernel_bars() / 4.0,
++		    [apple respondsToSelector:@selector(symbolConfiguration)] ? apple.symbolConfiguration : nil);
++	}
++	if (said_glyph++ < 4) {
++		say("control center: glyph: %d bars (%s)", kernel_bars(), mine != nil ? "ours" : "Apple's: no symbol made");
++	}
++	return mine ?: apple;
++}
++
++static void
++cc27_apply_now(id self, BOOL animated)
++{
++	SEL apply = sel_registerName("_applyStateWithCapable:enabled:airplaneMode:animated:");
++	SEL glyphs = sel_registerName("_updateGlyphImagesWithSignalStrength:");
++
++	if (orig_cc27_apply != NULL && [self respondsToSelector:apply]) {
++		((void (*)(id, SEL, unsigned char, unsigned char, unsigned char, BOOL))objc_msgSend)(self, apply, 1,
++		    kernel_data_up() ? 1 : 0, 0, animated);
++	}
++	if (orig_cc27_glyph != NULL && [self respondsToSelector:glyphs]) {
++		((void (*)(id, SEL, id))objc_msgSend)(self, glyphs, nil);      /* (our glyph above ignores the strength) */
++	}
++}
++
++static BOOL ret_no(id self, SEL _cmd) { return NO; }
++static BOOL my_cc27_toggle(id self, SEL _cmd) { cc27_show_all(self); return kernel_data_up(); }
++static void
++my_cc27_update(id self, SEL _cmd, BOOL animated)
++{
++	if (orig_cc27_update != NULL) {
++		orig_cc27_update(self, _cmd, animated);
++	}
++	cc27_apply_now(self, animated);
++	cc27_show_all(self);
++}
++static void
++my_cc27_private_update(id self, SEL _cmd, BOOL animated)
++{
++	if (orig_cc27_private_update != NULL) {
++		orig_cc27_private_update(self, _cmd, animated);
++	}
++	cc27_apply_now(self, animated);
++	cc27_show_all(self);
++}
++static void my_cc27_tapped(id self, SEL _cmd, id button, id event) { cc27_apply_now(self, YES); cc27_show_all(self); }
++static void my_cc27_primary(id self, SEL _cmd, id view) { cc27_apply_now(self, YES); cc27_show_all(self); }
++
++static void
++try_cc_hooks(void)
++{
++	Class cls;
++
++	if (done_cc) {
++		return;
++	}
++	if ((cls = objc_getClass("CCUICellularDataModuleViewController")) != Nil) {         /* iOS 27 */
++		done_cc = YES;
++		hook_one(object_getClass(cls), "isSupported", "B16@0:8", (IMP)ret_yes, NULL);
++		hook_one(cls, "updateStateAnimated:", "v20@0:8B16", (IMP)my_cc27_update, (IMP *)&orig_cc27_update);
++		/* (2.1) the private updater (called directly by its observers), its enabled / restricted checks, its toggle */
++		hook_one(cls, "_updateStateAnimated:", "v20@0:8B16", (IMP)my_cc27_private_update, (IMP *)&orig_cc27_private_update);
++		hook_one(cls, "_isEnabled", "B16@0:8", (IMP)ret_yes, NULL);
++		hook_one(cls, "_applyStateWithCapable:enabled:airplaneMode:animated:", "v32@0:8C16C20C24B28", (IMP)my_cc27_apply,
++		    (IMP *)&orig_cc27_apply);
++		hook_one(cls, "_glyphImageForSignalStrength:", "@24@0:8@16", (IMP)my_cc27_glyph, (IMP *)&orig_cc27_glyph);
++		hook_one(cls, "setButtonViewForCollapsedConnectivityModule:", "v24@0:8@16", (IMP)my_set_button_view,
++		    (IMP *)&orig_set_button_view);
++		hook_one(cls, "setTemplateViewForExpandedConnectivityModule:", "v24@0:8@16", (IMP)my_set_template_view,
++		    (IMP *)&orig_set_template_view);
++		hook_one(cls, "_isCellularDataRestricted", "B16@0:8", (IMP)ret_no, NULL);
++		hook_one(cls, "_toggleState", "B16@0:8", (IMP)my_cc27_toggle, NULL);
++		hook_one(cls, "buttonTapped:forEvent:", "v32@0:8@16@24", (IMP)my_cc27_tapped, NULL);
++		hook_one(cls, "performPrimaryActionForControlTemplateView:", "v24@0:8@16", (IMP)my_cc27_primary, NULL);
++		return;
++	}
++	if ((cls = objc_getClass("CCUIConnectivityCellularDataViewController")) == Nil) {     /* iOS 16 */
++		return;
++	}
++	done_cc = YES;
++	hook_one(object_getClass(cls), "isSupported", "B16@0:8", (IMP)ret_yes, NULL);
++	hook_one(cls, "_updateState", "v16@0:8", (IMP)my_cc_update_state, NULL);
++	hook_one(cls, "_toggleState", "B16@0:8", (IMP)my_cc_toggle_state, NULL);
++}
++
++static BOOL in_springboard;
++
++static void
++image_added(const struct mach_header *mh, intptr_t slide)
++{
++	if (in_springboard) {
++		try_cc_hooks();
++	} else {
++		try_hooks();
++	}
++}
++
++/*
++ * (12-11, all299) the Cellular / Personal Hotspot rows still went GREY a few minutes in (owner: at Settings' list refresh),
++ * after all274 answered the CommCenter calls. Settings 27's SettingsApp.CellularTelephonyStateSnapshot (Preferences
++ * +0x3b118, returned packed in x0) = airplaneModeEnabled (byte 0, from data settings), simIsMissing (byte 1, provider byte
++ * +0x78), simIsRequired (2), basebandRadioModuleIsDead (3), cellularDataEnabled (4), simNotSupported (byte 5 = none of
++ * provider bytes +0x48/+0x58/+0x68 set), personalHotspotState (6). The two SIM fields come from subscription state that
++ * never arrives here (no CommCenter): at the refresh they say "SIM missing / not supported" -> rows grey. The SIM is real
++ * and works (calls, SMS, data), so those two are fixed to false IN PLACE (two instructions, each checked first; iOS 27.0
++ * 24A437's Preferences only). Airplane mode, the data switch and the hotspot state stay as Settings computes them.
++ */
++#include <mach/mach.h>
++#include <libkern/OSCacheControl.h>
++
++static void
++keep_sim_fields(void)
++{
++	struct sim_patch { uint32_t off, was, now; const char *what; };
++	static const struct {
++		const char *build;
++		struct sim_patch p[2];
++	} profiles[] = {
++		{ "23G90", {
++			{ 0x1e6b8, 0x9a8913f8u, 0xaa1f03f8u, "simNotSupported (csel x24 -> mov x24, xzr)" },
++			{ 0x1e728, 0x9a9f116bu, 0xaa1f03ebu, "simIsMissing (csel x11 -> mov x11, xzr)" },
++		} },
++		{ "24A437", {
++			{ 0x3b25c, 0x9a8913f8u, 0xaa1f03f8u, "simNotSupported (csel x24 -> mov x24, xzr)" },
++			{ 0x3b2cc, 0x9a9f116bu, 0xaa1f03ebu, "simIsMissing (csel x11 -> mov x11, xzr)" },
++		} },
++	};
++	const struct mach_header *mh = NULL;
++
++	for (uint32_t i = 0; i < _dyld_image_count(); i++) {
++		const char *n = _dyld_get_image_name(i);
++		size_t l = n ? strlen(n) : 0;
++
++		if (l > 28 && strcmp(n + l - 28, "/Preferences.app/Preferences") == 0) {
++			mh = _dyld_get_image_header(i);
++			break;
++		}
++	}
++	if (mh == NULL) {
++		say("sim fields: Settings' executable not found: left alone");
++		return;
++	}
++	const struct sim_patch *patch = NULL;
++	const char *matched_build = NULL;
++	for (size_t b = 0; b < sizeof(profiles) / sizeof(profiles[0]); b++) {
++		if (*(const uint32_t *)((uintptr_t)mh + profiles[b].p[0].off) == profiles[b].p[0].was &&
++		    *(const uint32_t *)((uintptr_t)mh + profiles[b].p[1].off) == profiles[b].p[1].was) {
++			patch = profiles[b].p;
++			matched_build = profiles[b].build;
++			break;
++		}
++	}
++	if (patch == NULL) {
++		say("sim fields: Preferences did not match 23G90 (+0x1e6b8=%08x/+0x1e728=%08x) or 24A437: NOTHING patched",
++		    *(const uint32_t *)((uintptr_t)mh + 0x1e6b8), *(const uint32_t *)((uintptr_t)mh + 0x1e728));
++		return;
++	}
++	uintptr_t a0 = (uintptr_t)mh + patch[0].off;
++	uintptr_t a1 = (uintptr_t)mh + patch[1].off;
++	vm_address_t page0 = (vm_address_t)a0 & ~(vm_address_t)(vm_page_size - 1);
++	vm_address_t page1 = (vm_address_t)a1 & ~(vm_address_t)(vm_page_size - 1);
++	if (page0 == page1) {
++		kern_return_t kr = vm_protect(mach_task_self(), page0, vm_page_size, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
++		if (kr != KERN_SUCCESS) {
++			say("sim fields (%s): page not writable (%d)", matched_build, kr);
++			return;
++		}
++		*(volatile uint32_t *)a0 = patch[0].now;
++		*(volatile uint32_t *)a1 = patch[1].now;
++		kr = vm_protect(mach_task_self(), page0, vm_page_size, false, VM_PROT_READ | VM_PROT_EXECUTE);
++		sys_icache_invalidate((void *)a0, 4);
++		sys_icache_invalidate((void *)a1, 4);
++		say("sim fields (%s): patched %s & %s%s", matched_build, patch[0].what, patch[1].what,
++		    kr == KERN_SUCCESS ? "" : " (protection not put back)");
++		return;
++	}
++	for (size_t k = 0; k < 2; k++) {
++		uintptr_t a = (uintptr_t)mh + patch[k].off;
++		vm_address_t page = (vm_address_t)a & ~(vm_address_t)(vm_page_size - 1);
++		kern_return_t kr = vm_protect(mach_task_self(), page, vm_page_size, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
++
++		if (kr != KERN_SUCCESS) {
++			say("sim fields (%s): %s: page not writable (%d)", matched_build, patch[k].what, kr);
++			continue;
++		}
++		*(volatile uint32_t *)a = patch[k].now;
++		kr = vm_protect(mach_task_self(), page, vm_page_size, false, VM_PROT_READ | VM_PROT_EXECUTE);
++		sys_icache_invalidate((void *)a, 4);
++		say("sim fields (%s): %s: patched%s", matched_build, patch[k].what, kr == KERN_SUCCESS ? "" : " (protection not put back)");
++	}
++}
++
++__attribute__((constructor)) static void
++hakios_cellular_init(void)
++{
++	in_springboard = strcmp(getprogname(), "SpringBoard") == 0;
++	if (in_springboard) {
++		try_cc_hooks();
++		_dyld_register_func_for_add_image(image_added);
++		say("built in (libhakios-cellular) in SpringBoard (Control Center's cellular button %s)", done_cc ? "hooked" : "later");
++		return;
++	}
++	/* owned (no ARC here): they live as long as the process */
++	ours = [[NSSet alloc] initWithObjects:@"cellular-data", @"personal-hotspot", nil];
++	asked = [[NSMutableSet alloc] init];
++	ct_seen = [[NSMutableSet alloc] init];
++	/* (the carrier bundle looked up from the start: About's first question comes early) */
++	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ @autoreleasepool { find_carrier_bundle(); } });
++	try_hooks();
++	_dyld_register_func_for_add_image(image_added);
++	say("built in (libhakios-cellular) in %s (capabilities %s)", getprogname(), done_caps ? "hooked" : "later");
++	/* (12-01) the Cellular / Personal Hotspot rows, described when they change and kept usable -- Settings only */
++	if (strcmp(getprogname(), "Preferences") == 0) {
++		start_row_watch();
++		keep_sim_fields();
++	}
++}
++
++
++/*
++ * (12-09, all274) Settings 27 asks CommCenter through CoreTelephony's C calls (CTServerConnection), not CoreTelephonyClient:
++ * its CellularTelephonyStateSnapshot comes from the bytes these three fill. With no CommCenter each one errs, the bytes stay 0,
++ * and the snapshot says "not available": the Cellular and Personal Hotspot rows go at Settings' next refresh. Interposed by
++ * dyld (this library is inserted): the real call first, and when it errs, success with what a working phone answers.
++ */
++typedef struct { int32_t domain; int32_t error; } hk_ct_error_t;
++extern hk_ct_error_t _CTServerConnectionGetCellularDataSettings(void *, uint8_t *, uint8_t *, uint8_t *) __attribute__((weak_import));
++extern hk_ct_error_t _CTServerConnectionGetRadioModuleIsDead(void *, uint8_t *) __attribute__((weak_import));
++extern hk_ct_error_t _CTServerConnectionIsUserIdentityModuleRequired(void *, uint8_t *) __attribute__((weak_import));
++
++static void
++hk_ct_said(const char *call, hk_ct_error_t real, const char *answer)
++{
++	static int told[3];
++	static int32_t last[3] = { -1, -1, -1 };
++	int i = call[0] == 'd' ? 0 : call[0] == 'r' ? 1 : 2;
++
++	if (told[i] < 3 || real.domain != last[i]) {
++		told[i]++;
++		last[i] = real.domain;
++		say("CT: %s -> err %d/%d: %s", call, real.domain, real.error, answer);
++	}
++}
++
++static hk_ct_error_t
++hk_ct_data_settings(void *conn, uint8_t *a, uint8_t *b, uint8_t *c)
++{
++	hk_ct_error_t r = _CTServerConnectionGetCellularDataSettings(conn, a, b, c);
++
++	if (r.domain == 0) {
++		hk_ct_said("data settings", r, "CommCenter's own answer");
++		return r;
++	}
++	if (a != NULL) *a = 1;
++	if (b != NULL) *b = 1;
++	if (c != NULL) *c = 0;
++	hk_ct_said("data settings", r, "answered here (1 1 0)");
++	return (hk_ct_error_t){ 0, 0 };
++}
++
++static hk_ct_error_t
++hk_ct_radio_dead(void *conn, uint8_t *dead)
++{
++	hk_ct_error_t r = _CTServerConnectionGetRadioModuleIsDead(conn, dead);
++
++	if (r.domain == 0) {
++		hk_ct_said("radio dead", r, "CommCenter's own answer");
++		return r;
++	}
++	if (dead != NULL) *dead = 0;
++	hk_ct_said("radio dead", r, "answered here (alive)");
++	return (hk_ct_error_t){ 0, 0 };
++}
++
++static hk_ct_error_t
++hk_ct_sim_required(void *conn, uint8_t *required)
++{
++	hk_ct_error_t r = _CTServerConnectionIsUserIdentityModuleRequired(conn, required);
++
++	if (r.domain == 0) {
++		hk_ct_said("sim required", r, "CommCenter's own answer");
++		return r;
++	}
++	if (required != NULL) *required = 1;
++	hk_ct_said("sim required", r, "answered here (yes)");
++	return (hk_ct_error_t){ 0, 0 };
++}
++
++/*
++ * (12-11, all300) with all299 Cellular stays, Personal Hotspot alone still goes grey (owner). Its snapshot field
++ * (personalHotspotState) = unavailable when Netrb's global service state (first word) is below 1022 or its second word
++ * is 4; 1022 = off, 1023 = on (Preferences +0x3b20c..0x3b2ac). Netrb answers "unavailable" here (no CommCenter behind
++ * it). The real answer first; when it says unavailable, "off" instead (the Hotspot pane is our own, display-only).
++ */
++extern int _NETRBClientGetGlobalServiceState(void *, uint32_t *, uint32_t *) __attribute__((weak_import));
++
++static int
++hk_netrb_state(void *client, uint32_t *state, uint32_t *detail)
++{
++	static int told;
++	static uint32_t last_state = 0xffffffffu, last_detail = 0xffffffffu;
++	int r = _NETRBClientGetGlobalServiceState(client, state, detail);
++	uint32_t s = state != NULL ? *state : 0, d = detail != NULL ? *detail : 0;
++	bool fix = state != NULL && (s < 1022 || (detail != NULL && d == 4));
++
++	if (fix) {
++		*state = 1022;
++		if (detail != NULL && d == 4) {
++			*detail = 0;
++		}
++	}
++	if (told < 3 || s != last_state || d != last_detail) {
++		told++;
++		last_state = s;
++		last_detail = d;
++		say("NETRB: hotspot state %u/%u (ret %d): %s", s, d, r, fix ? "answered here (off)" : "Netrb's own answer");
++	}
++	return r;
++}
++
++
++/*
++ * iOS 26/27 Settings & Control Center query MobileGestalt directly (MGGetBoolAnswer /
++ * MGCopyAnswer / MGCopyAnswerWithError) for cellular-data / personal-hotspot / HasBaseband.
++ * Interposing via __DATA,__interpose works cleanly in both Preferences and SpringBoard
++ * without touching instruction memory or depending on MobileGestaltHelper's cache file.
++ */
++extern Boolean MGGetBoolAnswer(CFStringRef key) __attribute__((weak_import));
++extern CFTypeRef MGCopyAnswer(CFStringRef key, CFDictionaryRef options) __attribute__((weak_import));
++extern CFTypeRef MGCopyAnswerWithError(CFStringRef key, CFDictionaryRef options, int *error) __attribute__((weak_import));
++/* iOS 26/27 Settings.app (Preferences) calls these direct libMobileGestalt getters instead of MGGetBoolAnswer */
++extern Boolean MobileGestalt_get_cellularDataCapability(void *device) __attribute__((weak_import));
++extern Boolean MobileGestalt_get_personalHotspotCapability(void *device) __attribute__((weak_import));
++extern Boolean MobileGestalt_get_telephonyCapability(void *device) __attribute__((weak_import));
++
++static Boolean
++hk_mg_get_cellular(void *device)
++{
++	static int told;
++	if (told++ < 10) {
++		say("MobileGestalt_get_cellularDataCapability(%p) -> YES (ours)", device);
++	}
++	return true;
++}
++
++static Boolean
++hk_mg_get_hotspot(void *device)
++{
++	static int told;
++	if (told++ < 10) {
++		say("MobileGestalt_get_personalHotspotCapability(%p) -> YES (ours)", device);
++	}
++	return true;
++}
++
++static Boolean
++hk_mg_get_telephony(void *device)
++{
++	static int told;
++	if (told++ < 10) {
++		say("MobileGestalt_get_telephonyCapability(%p) -> YES (ours)", device);
++	}
++	return true;
++}
++
++static int
++hk_mg_is_cell_key(CFStringRef key)
++{
++	char buf[96] = "";
++	static const char *const keys[] = {
++		"cellular-data",                 "L5al7b+7JATD/izSJeH0aQ",
++		"personal-hotspot",              "wlxZYdEZITDTzgs/OnnV+Q",
++		"HasBaseband",                   "AJFQheZDyUbvI6RmBMT9Cg",
++		"telephony",                     "ZApuwHXWV8RCz0iVzMnqLw",
++		"cellular-telephony-capability", "V3uadqnEGILtPkfVTZsWjQ",
++		"DeviceSupports5G",              "s80DB2WadDJE8iQzpoxrIA",
++		"DeviceSupportsLTE",             "rcg6kX1wr1iY6tq/tXk4Pw",
++	};
++
++	if (key == NULL || !CFStringGetCString(key, buf, sizeof(buf), kCFStringEncodingUTF8)) {
++		return 0;
++	}
++	for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
++		if (strcmp(buf, keys[i]) == 0) {
++			return 1;
++		}
++	}
++	return 0;
++}
++
++static Boolean
++hk_MGGetBoolAnswer(CFStringRef key)
++{
++	if (hk_mg_is_cell_key(key)) {
++		static int told;
++		if (told++ < 20) {
++			char buf[96] = "";
++			CFStringGetCString(key, buf, sizeof(buf), kCFStringEncodingUTF8);
++			say("MGGetBoolAnswer(%s) -> YES (ours)", buf);
++		}
++		return true;
++	}
++	return MGGetBoolAnswer(key);
++}
++
++static CFTypeRef
++hk_MGCopyAnswer(CFStringRef key, CFDictionaryRef options)
++{
++	if (hk_mg_is_cell_key(key)) {
++		static int told;
++		if (told++ < 20) {
++			char buf[96] = "";
++			CFStringGetCString(key, buf, sizeof(buf), kCFStringEncodingUTF8);
++			say("MGCopyAnswer(%s) -> kCFBooleanTrue (ours)", buf);
++		}
++		return CFRetain(kCFBooleanTrue);
++	}
++	return MGCopyAnswer(key, options);
++}
++
++static CFTypeRef
++hk_MGCopyAnswerWithError(CFStringRef key, CFDictionaryRef options, int *error)
++{
++	if (hk_mg_is_cell_key(key)) {
++		static int told;
++		if (told++ < 20) {
++			char buf[96] = "";
++			CFStringGetCString(key, buf, sizeof(buf), kCFStringEncodingUTF8);
++			say("MGCopyAnswerWithError(%s) -> kCFBooleanTrue (ours)", buf);
++		}
++		if (error != NULL) {
++			*error = 0;
++		}
++		return CFRetain(kCFBooleanTrue);
++	}
++	return MGCopyAnswerWithError(key, options, error);
++}
++
++__attribute__((used)) static struct { const void *replacement, *replacee; } hk_ct_interpose[] __attribute__((section("__DATA,__interpose"))) = {
++	{ (const void *)hk_ct_data_settings, (const void *)_CTServerConnectionGetCellularDataSettings },
++	{ (const void *)hk_ct_radio_dead, (const void *)_CTServerConnectionGetRadioModuleIsDead },
++	{ (const void *)hk_ct_sim_required, (const void *)_CTServerConnectionIsUserIdentityModuleRequired },
++	{ (const void *)hk_netrb_state, (const void *)_NETRBClientGetGlobalServiceState },
++	{ (const void *)hk_MGGetBoolAnswer, (const void *)MGGetBoolAnswer },
++	{ (const void *)hk_MGCopyAnswer, (const void *)MGCopyAnswer },
++	{ (const void *)hk_MGCopyAnswerWithError, (const void *)MGCopyAnswerWithError },
++	{ (const void *)hk_mg_get_cellular, (const void *)MobileGestalt_get_cellularDataCapability },
++	{ (const void *)hk_mg_get_hotspot, (const void *)MobileGestalt_get_personalHotspotCapability },
++	{ (const void *)hk_mg_get_telephony, (const void *)MobileGestalt_get_telephonyCapability },
++};
+diff --git a/components/statusbar/sb_cellular.c b/components/statusbar/sb_cellular.c
+new file mode 100644
+index 0000000..27be899
+--- /dev/null
++++ b/components/statusbar/sb_cellular.c
+@@ -0,0 +1,164 @@
++/*
++ * The status bar's cellular entry -- signal bars, the carrier's name, LTE / 5G -- built into SpringBoard (libhakios-sb.dylib;
++ * 2026-11-24: was the tweak Enable Status Bar 2.2, com.ioshyper.statusbar, whose other part, the items' offsets, is gone: the
++ * loader's island=2868 screen gets Apple's own layout). On a real iPhone CommCenter fills this entry; it cannot run here,
++ * and the kernel's modem driver answers instead (drivers/board/mpss.c + nas.c: kern.hakios.cellular_up, _registered, _bars,
++ * _operator, _radio, _dbm). Every 5 s, when that changed, the entry is published through SystemStatus's status bar
++ * OVERRIDES (STStatusBarOverridesStatusDomainPublisher, what simctl's "status_bar override" uses), so every status bar shows
++ * it: home screen, lock screen (the carrier at the top left), applications.
++ *
++ * SystemStatus (24A437): the data's key is "cellularEntry" (STStatusBarData's property; "mainCellularEntry" throws
++ * NSUnknownKeyException and kills SpringBoard); +[STStatusBarDataCellularEntry entryWithType:...]: type 3 Edge-ish GSM,
++ * 4 UMTS, 6 LTE, 10 5G; status 3 searching, 5 connected.
++ * Only with the modem in this boot (cell=1, kern.hakios.cellular_up). Lines on /dev/console: "statusbar: cellular: ...".
++ */
++#include <Block.h>
++#include <dispatch/dispatch.h>
++#include <fcntl.h>
++#include <objc/message.h>
++#include <objc/runtime.h>
++#include <stdarg.h>
++#include <stdbool.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/sysctl.h>
++#include <unistd.h>
++#include <CoreFoundation/CoreFoundation.h>
++
++static void
++sc_say(const char *format, ...)
++{
++	static int said;
++	char line[300];
++	int n = snprintf(line, sizeof(line), "statusbar: cellular: ");
++	va_list ap;
++
++	if (said++ > 60) {
++		return;
++	}
++	va_start(ap, format);
++	n += vsnprintf(line + n, sizeof(line) - (size_t)n, format, ap);
++	va_end(ap);
++	if (n > (int)sizeof(line) - 2) {
++		n = sizeof(line) - 2;
++	}
++	line[n++] = '\n';
++	int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
++	if (fd >= 0) {
++		write(fd, line, (size_t)n);
++		close(fd);
++	}
++}
++
++static int
++kint(const char *name)
++{
++	int v = 0;
++	size_t n = sizeof(v);
++
++	return sysctlbyname(name, &v, &n, NULL, 0) == 0 ? v : 0;
++}
++
++static void
++kstring(const char *name, char *buf, size_t size)
++{
++	size_t n = size - 1;
++
++	memset(buf, 0, size);
++	if (sysctlbyname(name, buf, &n, NULL, 0) != 0) {
++		buf[0] = 0;
++	}
++}
++
++typedef id (*entry_fn)(Class, SEL, long long, id, id, id, BOOL, BOOL, BOOL, BOOL, BOOL, long long, BOOL, long long, long long,
++    BOOL);
++
++static id publisher;
++static char last_published[200];
++
++static void
++cellular_look(void)
++{
++	Class pub_cls = objc_getClass("STStatusBarOverridesStatusDomainPublisher");
++	Class entry_cls = objc_getClass("STStatusBarDataCellularEntry");
++	SEL make = sel_registerName("entryWithType:stringValue:crossfadeStringValue:badgeStringValue:wifiCalling:callForwarding:"
++	    "showsSOSWhenDisabled:sosAvailable:isBootstrapCellular:status:lowDataMode:rawValue:displayValue:displayRawValue:");
++	char op[128], key[200];
++	id name = nil, entry;
++
++	if (pub_cls == Nil || entry_cls == Nil || !class_respondsToSelector(object_getClass((id)entry_cls), make)) {
++		static bool told;
++
++		if (!told) {
++			told = true;
++			sc_say("no overrides publisher (%p) or cellular entry (%p): nothing published", pub_cls, entry_cls);
++		}
++		return;
++	}
++	if (kint("kern.hakios.cellular_up") == 0) {
++		return;
++	}
++	int registered = kint("kern.hakios.cellular_registered"), bars = kint("kern.hakios.cellular_bars");
++	int radio = kint("kern.hakios.cellular_radio"), dbm = kint("kern.hakios.cellular_dbm");
++	long long type = radio == 12 ? 10 : radio == 8 ? 6 : radio == 5 ? 4 : radio == 4 ? 3 : 6;
++	long long status = registered ? 5 : 3;
++
++	kstring("kern.hakios.cellular_operator", op, sizeof(op));
++	bars = bars < 0 ? 0 : bars > 4 ? 4 : bars;
++	snprintf(key, sizeof(key), "%d %d %lld %s", registered, bars, type, op);
++	if (strcmp(key, last_published) == 0) {
++		return;
++	}
++	if (publisher == nil) {
++		publisher = ((id (*)(id, SEL))objc_msgSend)(((id (*)(Class, SEL))objc_msgSend)(pub_cls, sel_registerName("alloc")),
++		    sel_registerName("init"));
++		sc_say("overrides publisher made: %p", publisher);
++		if (publisher == nil) {
++			return;
++		}
++	}
++	if (registered && op[0] != 0) {
++		name = (id)CFStringCreateWithCString(kCFAllocatorDefault, op, kCFStringEncodingUTF8);
++	}
++	entry = ((entry_fn)objc_msgSend)(entry_cls, make, type, name, nil, nil, NO, NO, NO, NO, NO, status, NO, (long long)dbm,
++	    (long long)bars, NO);
++	if (name != nil) {
++		CFRelease((CFTypeRef)name);
++	}
++	if (entry == nil) {
++		sc_say("no entry made");
++		return;
++	}
++	((id (*)(id, SEL))objc_msgSend)(entry, sel_registerName("retain"));      /* (kept until the block has run) */
++	strlcpy(last_published, key, sizeof(last_published));
++	void (^update)(id) = Block_copy(^(id data) {
++		SEL set = sel_registerName("setEntry:forKey:");
++
++		if (data != nil && class_respondsToSelector(object_getClass(data), set)) {
++			((void (*)(id, SEL, id, id))objc_msgSend)(data, set, entry, (id)CFSTR("cellularEntry"));
++		}
++		((void (*)(id, SEL))objc_msgSend)(entry, sel_registerName("release"));
++	});
++	((void (*)(id, SEL, id))objc_msgSend)(publisher, sel_registerName("updateDataWithBlock:"), (id)(void *)update);
++	sc_say("published %s, %d bars, %s (radio %d, %d dBm)", registered ? "registered" : "searching", bars,
++	    op[0] ? op : "(no name)", radio, dbm);
++}
++
++__attribute__((constructor))
++static void
++hakios_sb_cellular_init(void)
++{
++	static dispatch_source_t timer;
++
++	if (strcmp(getprogname(), "SpringBoard") != 0) {
++		return;
++	}
++	timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
++	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 10 * (int64_t)NSEC_PER_SEC), 5 * NSEC_PER_SEC,
++	    NSEC_PER_SEC);
++	dispatch_source_set_event_handler(timer, ^{
++		cellular_look();
++	});
++	dispatch_resume(timer);
++	sc_say("built in (libhakios-sb): signal, carrier and network type from the kernel's modem, every 5 s");
++}
+diff --git a/darwin/userland/inj26.sh b/darwin/userland/inj26.sh
+index 352695d..cf2b98a 100755
+--- a/darwin/userland/inj26.sh
++++ b/darwin/userland/inj26.sh
+@@ -42,7 +42,7 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios.dylib -framework CoreFounda
+ # the status bar's clock past the hole punch: components/statusbar/inject_statusbar.c (16.5's statusbar.c checks 16.5's addresses)
+ # (what it knows of each board, user_boards.h, is made from the device packages that are there now)
+ "$RN/../tools/boards.py" gen --out "$O/boards" > /dev/null
+-$DYN "${SB_DEFS[@]}" -DHAKIOS_POSTER_SWITCHER=1 -dynamiclib -install_name /hakios/lib/libhakios-sb.dylib -framework CoreFoundation -framework IOKit -lobjc -o "$O/libhakios-sb.dylib" "$O/src/inject_sb.c" -I"$O/boards" "$RN/../components/statusbar/inject_statusbar.c"
++$DYN "${SB_DEFS[@]}" -fblocks -DHAKIOS_POSTER_SWITCHER=1 -dynamiclib -install_name /hakios/lib/libhakios-sb.dylib -framework CoreFoundation -framework IOKit -lobjc -o "$O/libhakios-sb.dylib" "$O/src/inject_sb.c" -I"$O/boards" "$RN/../components/statusbar/inject_statusbar.c" "$RN/../components/statusbar/sb_cellular.c"
+ # Camera.app's preview given a size where AVFoundation leaves it none (components/camera/src/inject_camera_app.c)
+ $DYN -dynamiclib -install_name /hakios/lib/libhakios-camapp.dylib -lobjc -o "$O/libhakios-camapp.dylib" "$RN/../components/camera/src/inject_camera_app.c"
+ # (libhakios-statusbar.dylib, in every application, also names an uncaught exception on the console: darwin/userland/uncaught.c)
+@@ -84,6 +84,9 @@ $DYN -O2 -DHAKIOS_IOS27 -dynamiclib -install_name /hakios/lib/libhakios-capture.
+ # locationd's Mescal signer given up before it waits on fairplayd for good (components/location/inject_locationd.c)
+ $DYN -dynamiclib -install_name /hakios/lib/liblocationd-silo.dylib -lobjc -o "$O/liblocationd-silo.dylib" "$RN/../components/location/inject_locationd.c"
+ # the brightness slider and Auto-Brightness to the kernel's hw.backlight (any device: components/brightness/inject_brightness.c)
++# cellular in Settings and Control Center (components/cellular/cellular.m)
++$DYN -fblocks -dynamiclib -install_name /hakios/lib/libhakios-cellular.dylib -framework Foundation -framework UIKit -lobjc \
++	-Wl,-U,__CTServerConnectionGetCellularDataSettings -Wl,-U,__CTServerConnectionGetRadioModuleIsDead -Wl,-U,__CTServerConnectionIsUserIdentityModuleRequired -Wl,-U,__NETRBClientGetGlobalServiceState -Wl,-U,_MGGetBoolAnswer -Wl,-U,_MGCopyAnswer -Wl,-U,_MGCopyAnswerWithError -Wl,-U,_MobileGestalt_get_cellularDataCapability -Wl,-U,_MobileGestalt_get_personalHotspotCapability -Wl,-U,_MobileGestalt_get_telephonyCapability -o "$O/libhakios-cellular.dylib" "$RN/../components/cellular/cellular.m"
+ $DYN -dynamiclib -install_name /hakios/lib/libhakios-brightness.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-brightness.dylib" "$RN/../components/brightness/inject_brightness.c"
+ for f in "$O"/*.dylib "$O/HakiosAudio"; do
+ 	pac_strip "$f"
+diff --git a/drivers/board/cell.c b/drivers/board/cell.c
+index a14ead6..0980464 100644
+--- a/drivers/board/cell.c
++++ b/drivers/board/cell.c
+@@ -353,6 +353,19 @@ cell_poll(void)
+ 		printf("cell: the IPA's data path is stopped: en1's link is taken down\n");
+ 		hakios_net_link_state_unit(CELL_UNIT, false);
+ 	}
++	{
++		static bool bitmap_fixed;
++		if (session.up && !bitmap_fixed) {
++			extern void hakios_ipa55_fix_bitmap(void);
++			uint32_t fix = 1;
++
++			bitmap_fixed = true;
++			PE_parse_boot_argn("cell_fix_bitmap", &fix, sizeof(fix));
++			if (fix != 0) {
++				hakios_ipa55_fix_bitmap();
++			}
++		}
++	}
+ 
+ 	if (++ticks % 30000 == 0 && (cell_count.to_modem != 0 || cell_count.from_modem != 0 || cell_count.dropped_out != 0)) {
+ 		char line[256];
+diff --git a/drivers/board/ipa.c b/drivers/board/ipa.c
+index 0464076..6e8e522 100644
+--- a/drivers/board/ipa.c
++++ b/drivers/board/ipa.c
+@@ -283,11 +283,11 @@ ipa_profile_init(void)
+ 		ipa_regs_size = IPA_REGS_SIZE_V55;
+ 		gsi_phys = GSI_V55_PHYS_DEFAULT;
+ 		gsi_size = GSI_SIZE_V55;
+-		/* SM8850 IPA v5.5 channel/endpoint map (Linux drivers/net/ipa/data/ipa_data-v5.5.c) */
+-		command.id = 12; command.endpoint = 14; command.tlv = 20; command.rsrc_grp = 0;
+-		lan_rx.id = 13;  lan_rx.endpoint = 16;  lan_rx.tlv = 9;   lan_rx.rsrc_grp = 0;
+-		modem_tx.id = 11; modem_tx.endpoint = 2; modem_tx.tlv = 25; modem_tx.rsrc_grp = 0;
+-		modem_rx.id = 1;  modem_rx.endpoint = 23; modem_rx.tlv = 9; modem_rx.rsrc_grp = 1;
++		/* Android SM8850 IPA v5.5 channel/endpoint map (dataipa [IPA_5_5]): LAN=17/ch14, WAN_CONS=24/ch1 */
++		command.id = 12;  command.endpoint = 14;  command.tlv = 20;  command.rsrc_grp = 0;
++		lan_rx.id = 14;   lan_rx.endpoint = 17;   lan_rx.tlv = 9;    lan_rx.rsrc_grp = 0;
++		modem_tx.id = 11; modem_tx.endpoint = 2;  modem_tx.tlv = 25; modem_tx.rsrc_grp = 0;
++		modem_rx.id = 1;  modem_rx.endpoint = 24; modem_rx.tlv = 9;  modem_rx.rsrc_grp = 1;
+ 	}
+ 	if (base_arg != 0) {
+ 		if (ipa_v55 && base_arg == IPA_V55_BASE_DEFAULT) {
+@@ -635,8 +635,9 @@ ipa_command(const char *what, uint8_t opcode, const void *payload, size_t size)
+  * headers 0x688, 0x440 bytes in all.
+  */
+ #define FILTERED_ENDPOINTS_V411 ((1ull << 2) | (1ull << 5) | (1ull << 8))
+-#define FILTERED_ENDPOINTS_V55  ((1ull << 2) | (1ull << 12) | (1ull << 15))
+-#define FILTER_ENTRIES          4               /* the bitmap and one per filtering endpoint */
++/* Android SM8850 IPA v5.5 filtering endpoints (0x94e6): 1, 2, 5, 6, 7, 10, 12, 15 (bitmap + 8 entries = 9) */
++#define FILTERED_ENDPOINTS_V55  ((1ull << 1) | (1ull << 2) | (1ull << 5) | (1ull << 6) | (1ull << 7) | (1ull << 10) | (1ull << 12) | (1ull << 15))
++#define FILTER_ENTRIES          (ipa_v55 ? 9u : 4u)     /* the bitmap and one per filtering endpoint */
+ #define ROUTE_ENTRIES_V411      15
+ #define ROUTE_ENTRIES_V55       19
+ 
+@@ -675,14 +676,15 @@ tables_setup(void)
+ 	}
+ 	dma_sync(table.virt, (2 + route_entries) * 8);
+ 	if (ipa_v55) {
+-		if (!table_init("IPv4 route table init", IPA_CMD_IP_V4_ROUTING_INIT, false, 0x1488, 0x1528) ||
+-		    !table_init("IPv6 route table init", IPA_CMD_IP_V6_ROUTING_INIT, false, 0x15c8, 0x1668) ||
+-		    !table_init("IPv4 filter table init", IPA_CMD_IP_V4_FILTER_INIT, true, 0x1288, 0x1308) ||
+-		    !table_init("IPv6 filter table init", IPA_CMD_IP_V6_FILTER_INIT, true, 0x1388, 0x1408)) {
++		/* Android SM8850 ipa_5_5_mem_part table offsets */
++		if (!table_init("IPv4 route table init", IPA_CMD_IP_V4_ROUTING_INIT, false, 0x0608, 0x06a8) ||
++		    !table_init("IPv6 route table init", IPA_CMD_IP_V6_ROUTING_INIT, false, 0x0748, 0x07e8) ||
++		    !table_init("IPv4 filter table init", IPA_CMD_IP_V4_FILTER_INIT, true, 0x0408, 0x0488) ||
++		    !table_init("IPv6 filter table init", IPA_CMD_IP_V6_FILTER_INIT, true, 0x0508, 0x0588)) {
+ 			return false;
+ 		}
+ 		headers.hdr_table_addr = zero.phys;
+-		headers.flags = 0x420u | (mem_offset + 0x1708u) << 12;
++		headers.flags = (0x240u + 0x1e0u) | (mem_offset + 0x0888u) << 12;
+ 		headers.reserved = 0;
+ 		if (!ipa_command("header table init", IPA_CMD_HDR_INIT_LOCAL, &headers, sizeof(headers))) {
+ 			return false;
+@@ -1004,3 +1006,34 @@ hakios_ipa_data_setup(void)
+ 	    command.endpoint, lan_rx.endpoint, modem_tx.endpoint, modem_rx.endpoint, line);
+ 	return true;
+ }
++
++/*
++ * SM8850 IPA v5.5: the modem rewrites filter tables during IPA init and clears the endpoint
++ * filter bitmap at 0x408/0x488/0x508/0x588 to 0, causing packets to fall back to the default
++ * LAN route. Restore FILTERED_ENDPOINTS_V55 (0x94e6) and flush the filter/route caches.
++ */
++void hakios_ipa55_fix_bitmap(void);
++
++void
++hakios_ipa55_fix_bitmap(void)
++{
++	static const uint16_t tables[] = { 0x0408, 0x0488, 0x0508, 0x0588 };
++	static volatile uint32_t *sram;
++
++	if (!ipa_v55 || !ready || ipa_regs == 0) {
++		return;
++	}
++	if (sram == NULL) {
++		sram = (volatile uint32_t *)ml_io_map(0x03f50000ull + mem_offset, 0x5000);
++	}
++	if (sram == NULL) {
++		return;
++	}
++	for (unsigned i = 0; i < sizeof(tables) / sizeof(tables[0]); i++) {
++		sram[tables[i] / 4] = (uint32_t)FILTERED_ENDPOINTS_V55;
++		sram[tables[i] / 4 + 1] = (uint32_t)(FILTERED_ENDPOINTS_V55 >> 32);
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	ipa_wr(IPA_FILT_ROUT_HASH_FLUSH, 0x11);
++	printf("ipa: v5.5 filter bitmap restored (%#llx) and caches flushed\n", (unsigned long long)FILTERED_ENDPOINTS_V55);
++}
+diff --git a/drivers/board/mpss.c b/drivers/board/mpss.c
+index 35dcb36..fd43418 100644
+--- a/drivers/board/mpss.c
++++ b/drivers/board/mpss.c
+@@ -1016,26 +1016,50 @@ rpmh_command(const char *name, uint32_t value)
+ }
+ 
+ #define BCM_VOTE(on, vote)      (1u << 30 | (uint32_t)(on) << 29 | ((vote) & 0x3fffu))
++#define BCM_VOTE_XY(on, x, y)   (1u << 30 | 1u << 29 | ((on) ? ((((uint32_t)(x) & 0x3fffu) << 14) | ((uint32_t)(y) & 0x3fffu)) : 0u))
+ 
+ /* The IPA's clock, on or off: the BCM "IP0" (dt of Linux: clocks = <&rpmhcc RPMH_IPA_CLK>). */
+ static bool
+ ipa_clock(bool on)
+ {
+-	bool ok = rpmh_command("IP0", BCM_VOTE(on, on ? 0x3fffu : 0));
++	bool ok;
+ 
+-	/*
+-	 * The buses on the IPA's way to memory, voted for as Android's driver does while the IPA is on (its
+-	 * ipa3_enable_clks(): "ICC Voting for BW", the paths ipa_to_llcc, llcc_to_ebi1 and appss_to_ipa of the
+-	 * device tree): the BCMs of the sc7280 interconnect driver on that way -- SN8 (aggre2 noc, the IPA's
+-	 * master), SH0 (gem noc to the last-level cache), MC0 and ACV (the memory controller) -- all in the
+-	 * command database. Whether a NoC that nobody votes for stays clocked for the IPA's own traffic is
+-	 * what this tells (modem_ipa_bus=0: not voted).
+-	 */
++	if (ipa_hw_v55) {
++		/*
++		 * SM8850 (IPA v5.5) RPMh BCM encoding: valid=1, commit=1, x in [27:14], y in [13:0].
++		 * IP0 takes y=1 (override via modem_ipa_ip0); SN3/SN0/SH0/MC0 take 0x400/0x400; ACV takes 8/8.
++		 * Voting 0x3fff on IP0 fails/hangs the IPA bus on SM8850.
++		 */
++		uint32_t ip0_y = 1;
++		static const struct {
++			const char *name;
++			uint32_t x, y;
++		} buses_v55[] = {
++			{ "SN3", 0x400u, 0x400u },
++			{ "SN0", 0x400u, 0x400u },
++			{ "SH0", 0x400u, 0x400u },
++			{ "MC0", 0x400u, 0x400u },
++			{ "ACV", 8u, 8u },
++		};
++
++		PE_parse_boot_argn("modem_ipa_ip0", &ip0_y, sizeof(ip0_y));
++		ok = rpmh_command("IP0", BCM_VOTE_XY(on, 0u, ip0_y));
++		if (!option("modem_ipa_bus_off")) {
++			for (unsigned b = 0; b < sizeof(buses_v55) / sizeof(buses_v55[0]); b++) {
++				rpmh_command(buses_v55[b].name, BCM_VOTE_XY(on, buses_v55[b].x, buses_v55[b].y));
++			}
++		}
++		tell("mpss: ipa: v5.5 clock/buses (IP0 y=%u, SN3/SN0/SH0/MC0/ACV) %s: %s\n",
++		    ip0_y, on ? "on" : "off", ok ? "ok" : "FAILED");
++		return ok;
++	}
++
++	ok = rpmh_command("IP0", BCM_VOTE(on, on ? 0x3fffu : 0));
+ 	if (!option("modem_ipa_bus_off")) {
+-		static const char *const buses[] = { "SN8", "SH0", "MC0", "ACV" };
++		static const char *const buses_v411[] = { "SN8", "SH0", "MC0", "ACV" };
+ 
+-		for (unsigned b = 0; b < sizeof(buses) / sizeof(buses[0]); b++) {
+-			rpmh_command(buses[b], BCM_VOTE(on, on ? 0x3fffu : 0));
++		for (unsigned b = 0; b < sizeof(buses_v411) / sizeof(buses_v411[0]); b++) {
++			rpmh_command(buses_v411[b], BCM_VOTE(on, on ? 0x3fffu : 0));
+ 		}
+ 	}
+ 	return ok;
+@@ -1403,6 +1427,26 @@ dsp_listen(const struct smp2p *theirs)
+ 		smp2p_agreed = true;
+ 		printf("mpss: %u: the DSP and we agree on SMP2P: version %u, features %#x\n", step, ours.version & 0xff, features);
+ 	}
++	/* SM8850 IPA clock query handshake: answer modem's "ipa" bit 0 with our "ipa" = 3 once IPA is up */
++	if (ipa_hw_v55 && ipa_loaded) {
++		static bool ipa_query_answered;
++		int te = smp2p_entry(theirs, "ipa");
++
++		if (te >= 0 && (theirs->entry[te].value & 1u) != 0 && !ipa_query_answered) {
++			uint32_t our_at = our_item_find();
++			struct smp2p ours_ipa;
++
++			if (our_at != 0 && smem_peek(our_at, &ours_ipa, sizeof(ours_ipa)) &&
++			    ours_ipa.magic == SMP2P_MAGIC && smp2p_entry(&ours_ipa, "ipa") == 1) {
++				smem_poke(our_at + SMP2P_AT_VALUE(1), 3);
++				settle();
++				need(&ipcc);
++				wr(ipcc.base + IPCC_SEND, IPCC_MPSS << 16 | IPCC_SMP2P);
++				ipa_query_answered = true;
++				tell("mpss: ipa: answered modem SMP2P clock query (our \"ipa\" = 3, doorbell rung)\n");
++			}
++		}
++	}
+ 	if (smp2p_restart_acks && ((theirs->flags & SMP2P_RESTART_DONE) != 0) != smp2p_restart_acked) {
+ 		smp2p_restart_acked = !smp2p_restart_acked;
+ 		printf("mpss: %u: the DSP's flags say it has restarted (%#x): answered in our flags (bit 1 = %u), and its SMP2P doorbell\n",
+@@ -1679,7 +1723,7 @@ pas_init_and_setup(const char *label, uint32_t pas_id, const struct mpss_mdt_ima
+ 	snprintf(what, sizeof(what), "to take the %s header (PAS %#x)", label, pas_id);
+ 	result = scm(what, SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_id, meta_out->pa, 0, 0, &answer);
+ 	if (result != 0 || answer != 0) {
+-		printf("mpss: %u: TRUSTZONE DOES NOT TAKE THE %s HEADER (PAS %#x): returns %d, answer %#llx\n", step, label,
++		tell("mpss: %u: TRUSTZONE DOES NOT TAKE THE %s HEADER (PAS %#x): returns %d, answer %#llx\n", step, label,
+ 		    pas_id, result, answer);
+ 		pas_meta_release(meta_out);
+ 		return false;
+@@ -1689,7 +1733,7 @@ pas_init_and_setup(const char *label, uint32_t pas_id, const struct mpss_mdt_ima
+ 	snprintf(what, sizeof(what), "where the %s image will be (PAS %#x)", label, pas_id);
+ 	result = scm(what, SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, pas_id, region_base, setup_size, 0, &answer);
+ 	if (result != 0 || answer != 0) {
+-		printf("mpss: %u: TRUSTZONE DOES NOT TAKE THE %s PLACE (PAS %#x): returns %d, answer %#llx\n", step, label,
++		tell("mpss: %u: TRUSTZONE DOES NOT TAKE THE %s PLACE (PAS %#x): returns %d, answer %#llx\n", step, label,
+ 		    pas_id, result, answer);
+ 		(void)scm("to roll back PAS init", SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, pas_id, 0, 0, 0, &answer);
+ 		pas_meta_release(meta_out);
+@@ -1726,11 +1770,19 @@ step_header(void)
+ 
+ 	announce("hand the modem header(s) to TrustZone to check signature(s) and register memory region(s)");
+ 	if (pas_mpss_dtb != 0) {
+-		/*
+-		 * SM8850 (qcom_q6v5_pas.ko adsp_load -> adsp_start): modem_dtb (PAS 0x26) is initialized,
+-		 * loaded, and authenticated FIRST; primary modem (PAS 4) is initialized and loaded
+-		 * immediately after PAS_AUTH_AND_RESET(0x26) inside step_start().
+-		 */
++		if (ipa_hw_v55) {
++			if (!mpss_dsm_assign(true)) {
++				tell("mpss: %u: DSM memory assignment did not complete: continuing\n", step);
++			}
++			if (!rails_asked) {
++				if (!rails(384)) {
++					tell("mpss: %u: rails(384) failed before modem DTB PAS\n", step);
++					return false;
++				}
++				rails_asked = true;
++			}
++			(void)mailbox_send("{class: image, res: load_state, name: modem, val: on}");
++		}
+ 		return pas_init_and_setup("modem DTB", pas_mpss_dtb, &dtb_image, mpss_dtb_memory, dtb_image.size,
+ 		    MPSS_LOWDMA_DTB_META_OFF, &pas_meta_dtb);
+ 	}
+@@ -1966,19 +2018,24 @@ step_our_item(void)
+ 	 * driver here). Off unless modem_ipa=1 (valid, off) or 3 (on): with the entry the run of 23 October hung.
+ 	 */
+ 	{
+-		uint32_t ipa = 3;                       /* (the modem's IPA driver waits for this entry to exist: see the IPA's handshake) */
++		uint32_t ipa = ipa_hw_v55 ? 0u : 3u;    /* SM8850: publish "ipa"=0 if IPA enabled, reply 3 on modem query */
++		uint32_t ipa_fw = 1u;
++		bool has_ipa_entry;
+ 
++		PE_parse_boot_argn("modem_ipa_fw", &ipa_fw, sizeof(ipa_fw));
+ 		PE_parse_boot_argn("modem_ipa", &ipa, sizeof(ipa));
+-		if (ipa != 0) {
++		has_ipa_entry = ipa != 0 || (ipa_hw_v55 && ipa_fw != 0);
++		if (has_ipa_entry) {
+ 			bzero(name, sizeof(name));
+ 			strlcpy((char *)name, "ipa", sizeof(name));
+ 			for (uint32_t word = 0; word < 4; word++) {
+ 				smem_poke(our_item + SMP2P_AT_NAME(1) + 4 * word, name[word]);
+ 			}
+ 			smem_poke(our_item + SMP2P_AT_VALUE(1), ipa);
+-			printf("mpss: %u: our entry \"ipa\" = %#x\n", step, ipa);
++			printf("mpss: %u: our entry \"ipa\" = %#x%s\n", step, ipa,
++			    (ipa_hw_v55 && ipa == 0) ? " (waiting for modem query)" : "");
+ 		}
+-		smem_poke(our_item + SMP2P_AT_COUNTS, 16 | (ipa != 0 ? 2u : 1u) << 16);
++		smem_poke(our_item + SMP2P_AT_COUNTS, 16 | (has_ipa_entry ? 2u : 1u) << 16);
+ 	}
+ 	smem_poke(our_item + SMP2P_AT_VERSION, SMP2P_RESTART_ACKS << 8);
+ 	settle();
+@@ -2002,7 +2059,7 @@ step_our_item(void)
+ 	 * (modem_ipa_item=0: not; our SMMU context maps all of DDR, so the item needs no mapping of its own).
+ 	 */
+ 	{
+-		uint32_t ipa_item = 497, ipa_size = 0;
++		uint32_t ipa_item = ipa_hw_v55 ? 0u : 497u, ipa_size = 0; /* SM8850 modem allocates item 497 itself */
+ 
+ 		PE_parse_boot_argn("modem_ipa_item", &ipa_item, sizeof(ipa_item));
+ 		if (ipa_item != 0) {
+@@ -2101,14 +2158,14 @@ ipa_memory_init(void)
+ 	static const struct {
+ 		uint16_t offset, canaries;
+ 	} regions_v55[] = {
+-		/* Linux drivers/net/ipa/data/ipa_data-v5.5.c ipa_mem_local_data[] */
+-		{ 0x1288, 2 }, { 0x1308, 2 }, { 0x1388, 2 }, { 0x1408, 2 },
+-		{ 0x1488, 2 }, { 0x1528, 2 }, { 0x15c8, 2 }, { 0x1668, 2 },
+-		{ 0x1708, 2 }, { 0x1b40, 2 }, { 0x2868, 2 }, { 0x29b8, 2 },
+-		{ 0x2cd0, 2 }, { 0x3898, 2 }, { 0x4ee8, 2 },
++		/* Android SM8850 dataipa ipa_5_5_mem_part (NOT mainline SM8550): canaries at R-4 and R-8 */
++		{ 0x0408, 2 }, { 0x0488, 2 }, { 0x0508, 2 }, { 0x0588, 2 },
++		{ 0x0608, 2 }, { 0x06a8, 2 }, { 0x0748, 2 }, { 0x07e8, 2 },
++		{ 0x0888, 2 }, { 0x0cc0, 2 }, { 0x19e8, 2 }, { 0x2e78, 2 },
++		{ 0x44c8, 2 },
+ 	};
+-	const uint32_t size = ipa_hw_v55 ? 0x5000u : 0x3000u;
+-	const uint32_t zero_from = ipa_hw_v55 ? 0x1280u : 0x0288u;
++	const uint32_t size = ipa_hw_v55 ? 0x4518u : 0x3000u;
++	const uint32_t zero_from = ipa_hw_v55 ? 0x0400u : 0x0288u;
+ 
+ 	if ((uint64_t)ipa_mem_offset + size > ipa_sram.size) {
+ 		printf("mpss: ipa: its local memory said to begin at offset %#x: %#x bytes from there are not inside the %#x mapped; "
+@@ -2121,12 +2178,13 @@ ipa_memory_init(void)
+ 		wr(ipa_sram.base + ipa_mem_offset + at, 0);
+ 	}
+ 	if (ipa_hw_v55) {
++		wr(ipa_sram.base + ipa_mem_offset + 0, 0);              /* descriptor RAM word 0, leaving uC 0x4..0x400 alone */
+ 		for (unsigned r = 0; r < sizeof(regions_v55) / sizeof(regions_v55[0]); r++) {
+ 			for (unsigned c = 1; c <= regions_v55[r].canaries; c++) {
+ 				wr(ipa_sram.base + ipa_mem_offset + regions_v55[r].offset - 4 * c, 0xdeadbeef);
+ 			}
+ 		}
+-		wr(ipa_regs.base + 0x478, ipa_mem_offset + 0x1b40u);    /* v5.5 LOCAL_PKT_PROC_CNTXT */
++		wr(ipa_regs.base + 0x478, ipa_mem_offset + 0x0cc0u);    /* Android v5.5 LOCAL_PKT_PROC_CNTXT */
+ 	} else {
+ 		for (unsigned r = 0; r < sizeof(regions_v411) / sizeof(regions_v411[0]); r++) {
+ 			for (unsigned c = 1; c <= regions_v411[r].canaries; c++) {
+@@ -2173,52 +2231,46 @@ ipa_hardware_init(void)
+ 
+ 	need(&ipa_regs);
+ 	if (ipa_hw_v55) {
+-		/* IPA v5.5 (SM8850): Linux drivers/net/ipa/data/ipa_data-v5.5.c + reg/ipa_reg-v5.5.c */
++		static const struct { uint8_t dst, type, pair, xmin, xmax, ymin, ymax; } limits[] = {
++			{ 0, 0, 0, 3, 9, 4, 10 }, { 0, 0, 2, 1, 63, 0, 63 },
++			{ 0, 1, 0, 9, 9, 12, 12 }, { 0, 1, 2, 10, 10, 0, 0 },
++			{ 0, 2, 0, 9, 9, 24, 24 }, { 0, 2, 2, 20, 20, 0, 0 },
++			{ 0, 3, 0, 0, 63, 0, 63 }, { 0, 3, 2, 1, 63, 0, 63 },
++			{ 0, 4, 0, 22, 22, 16, 16 }, { 0, 4, 2, 16, 16, 0, 0 },
++			{ 1, 0, 0, 6, 6, 5, 5 }, { 1, 0, 3, 39, 39, 0, 0 },
++			{ 1, 1, 0, 0, 3, 0, 3 },
++			{ 1, 2, 0, 0, 63, 0, 63 },
++		};
++
++		/* Android SM8850 IPA v5.5: ROUTE pipe 17 (0x8001111), zero all 5x4 src & 3x4 dst groups first */
++		wr(ipa_regs.base + IPA_V55_ROUTE, 17u | (17u << 8) | (1u << 27));
++		for (unsigned t = 0; t < 5; t++) {
++			for (unsigned p = 0; p < 4; p++) {
++				wr(ipa_regs.base + IPA_V55_SRC_RSRC_GRP(t, p), 0);
++				if (t < 3) {
++					wr(ipa_regs.base + IPA_V55_DST_RSRC_GRP(t, p), 0);
++				}
++			}
++		}
++		for (unsigned i = 0; i < sizeof(limits) / sizeof(limits[0]); i++) {
++			uint32_t lv = RSRC(limits[i].xmin, limits[i].xmax, limits[i].ymin, limits[i].ymax);
++			wr(ipa_regs.base + (limits[i].dst ? IPA_V55_DST_RSRC_GRP(limits[i].type, limits[i].pair) :
++			    IPA_V55_SRC_RSRC_GRP(limits[i].type, limits[i].pair)), lv);
++		}
+ 		value = rd(ipa_regs.base + IPA_V55_QSB_MAX_WRITES);
+-		wr(ipa_regs.base + IPA_V55_QSB_MAX_WRITES, value & ~0xffu);                     /* DDR=0 (unlimited), PCIe=0 */
++		wr(ipa_regs.base + IPA_V55_QSB_MAX_WRITES, value & ~0xfu);
+ 		value = rd(ipa_regs.base + IPA_V55_QSB_MAX_READS);
+-		wr(ipa_regs.base + IPA_V55_QSB_MAX_READS, (value & ~0xffff00ffu) | 12u | (8u << 4));
+-		wr(ipa_regs.base + IPA_V55_TIMERS_XO_CLK_DIV_CFG, 0);
+-		wr(ipa_regs.base + IPA_V55_QTIME_TIMESTAMP_CFG, 0x180e8e);
+-		wr(ipa_regs.base + IPA_V55_TIMERS_PULSE_GRAN_CFG, 0x123);
+-		wr(ipa_regs.base + IPA_V55_TIMERS_XO_CLK_DIV_CFG, 0xbf);
+-		wr(ipa_regs.base + IPA_V55_TIMERS_XO_CLK_DIV_CFG, 0x800000bf);
++		wr(ipa_regs.base + IPA_V55_QSB_MAX_READS, (value & ~0x00ff000fu) | 12u);
+ 		value = rd(ipa_regs.base + IPA_V55_COMP_CFG);
+ 		wr(ipa_regs.base + IPA_V55_COMP_CFG, value | (1u << 7) | (1u << 8));
+ 		wr(ipa_regs.base + IPA_V55_IDLE_INDICATION_CFG, 256);
+-		/* Source resource groups 0..5 across 5 resource types */
+-		wr(ipa_regs.base + IPA_V55_SRC_RSRC_GRP(0, 0), RSRC(3, 9, 4, 10));
+-		wr(ipa_regs.base + IPA_V55_SRC_RSRC_GRP(0, 1), 0);
+-		wr(ipa_regs.base + IPA_V55_SRC_RSRC_GRP(0, 2), RSRC(1, 63, 0, 63));
+-		wr(ipa_regs.base + IPA_V55_SRC_RSRC_GRP(1, 0), RSRC(9, 9, 12, 12));
+-		wr(ipa_regs.base + IPA_V55_SRC_RSRC_GRP(1, 1), 0);
+-		wr(ipa_regs.base + IPA_V55_SRC_RSRC_GRP(1, 2), RSRC(10, 10, 0, 0));
+-		wr(ipa_regs.base + IPA_V55_SRC_RSRC_GRP(2, 0), RSRC(9, 9, 24, 24));
+-		wr(ipa_regs.base + IPA_V55_SRC_RSRC_GRP(2, 1), 0);
+-		wr(ipa_regs.base + IPA_V55_SRC_RSRC_GRP(2, 2), RSRC(20, 20, 0, 0));
+-		wr(ipa_regs.base + IPA_V55_SRC_RSRC_GRP(3, 0), RSRC(0, 63, 0, 63));
+-		wr(ipa_regs.base + IPA_V55_SRC_RSRC_GRP(3, 1), 0);
+-		wr(ipa_regs.base + IPA_V55_SRC_RSRC_GRP(3, 2), RSRC(1, 63, 0, 63));
+-		wr(ipa_regs.base + IPA_V55_SRC_RSRC_GRP(4, 0), RSRC(22, 22, 16, 16));
+-		wr(ipa_regs.base + IPA_V55_SRC_RSRC_GRP(4, 1), 0);
+-		wr(ipa_regs.base + IPA_V55_SRC_RSRC_GRP(4, 2), RSRC(16, 16, 0, 0));
+-		/* Destination resource groups 0..6 across 3 resource types */
+-		wr(ipa_regs.base + IPA_V55_DST_RSRC_GRP(0, 0), RSRC(6, 6, 5, 5));
+-		wr(ipa_regs.base + IPA_V55_DST_RSRC_GRP(0, 1), 0);
+-		wr(ipa_regs.base + IPA_V55_DST_RSRC_GRP(0, 2), 0);
+-		wr(ipa_regs.base + IPA_V55_DST_RSRC_GRP(0, 3), RSRC(39, 39, 0, 0));
+-		wr(ipa_regs.base + IPA_V55_DST_RSRC_GRP(1, 0), RSRC(0, 3, 0, 3));
+-		wr(ipa_regs.base + IPA_V55_DST_RSRC_GRP(1, 1), 0);
+-		wr(ipa_regs.base + IPA_V55_DST_RSRC_GRP(1, 2), 0);
+-		wr(ipa_regs.base + IPA_V55_DST_RSRC_GRP(1, 3), 0);
+-		wr(ipa_regs.base + IPA_V55_DST_RSRC_GRP(2, 0), RSRC(0, 63, 0, 63));
+-		wr(ipa_regs.base + IPA_V55_DST_RSRC_GRP(2, 1), 0);
+-		wr(ipa_regs.base + IPA_V55_DST_RSRC_GRP(2, 2), 0);
+-		wr(ipa_regs.base + IPA_V55_DST_RSRC_GRP(2, 3), 0);
+-		/* ROUTE: DEF_PIPE=16 (AP_LAN_RX), FRAG_DEF_PIPE=16, DEF_HDR_TABLE(bit 26), DEF_RETAIN_HDR(bit 27) */
+-		wr(ipa_regs.base + IPA_V55_ROUTE, 16u | (16u << 8) | (1u << 26) | (1u << 27));
++		wr(ipa_regs.base + IPA_V55_TIMERS_XO_CLK_DIV_CFG, 0);
++		wr(ipa_regs.base + IPA_V55_QTIME_TIMESTAMP_CFG, 24u << 16);
++		wr(ipa_regs.base + IPA_V55_TIMERS_PULSE_GRAN_CFG, 3u | (4u << 3) | (5u << 6) | (5u << 9));
++		wr(ipa_regs.base + IPA_V55_TIMERS_XO_CLK_DIV_CFG, 191u);
++		wr(ipa_regs.base + IPA_V55_TIMERS_XO_CLK_DIV_CFG, 191u | (1u << 31));
+ 		settle();
+-		printf("mpss: ipa: v5.5 hardware initialized: QSB %#x %#x, COMP_CFG %#x, idle %#x, route %#x\n",
++		tell("mpss: ipa: v5.5 hardware initialized: QSB %#x %#x, COMP_CFG %#x, idle %#x, route %#x\n",
+ 		    rd(ipa_regs.base + IPA_V55_QSB_MAX_WRITES), rd(ipa_regs.base + IPA_V55_QSB_MAX_READS),
+ 		    rd(ipa_regs.base + IPA_V55_COMP_CFG), rd(ipa_regs.base + IPA_V55_IDLE_INDICATION_CFG),
+ 		    rd(ipa_regs.base + IPA_V55_ROUTE));
+@@ -2416,12 +2468,18 @@ ipa_space_on(void)
+ 	soc = (uint64_t *)(ipa_space.tables + 8192);
+ 	bzero(root, 3 * 4096);
+ 	for (unsigned i = 0; i < 512; i++) {
+-		ddr[i] = (ipa_space_ddr + (uint64_t)i * 0x200000) | IPA_BLOCK;
++		uint64_t at = ipa_space_ddr + (uint64_t)i * 0x200000ull;
++
++		/* SM8850: exclude modem-owned carveouts (DSM + MPSS + DTB/IPA FW) to avoid XPU faults */
++		if (ipa_hw_v55 && ((at >= 0x84a00000ull && at < 0x99600000ull))) {
++			continue;
++		}
++		ddr[i] = at | IPA_BLOCK;
+ 	}
+ 	soc[(ipa_imem >> 21) & 0x1ff] = ipa_imem | IPA_BLOCK_DEVICE;
+ 	root[ipa_space_ddr >> 30] = kvtophys((vm_offset_t)ddr) | IPA_TABLE;
+-	/* the rest of DDR (up to 16 GB from 0x80000000 for 6/8/12/16 GB phones), as 1 GB blocks of the root */
+-	for (unsigned g = (ipa_space_ddr >> 30) + 1; g < (ipa_space_ddr >> 30) + 16; g++) {
++	/* the rest of DDR: up to 64 GB on SM8850 (kernel RAM lives at 0x8c0000000+ on 16 GB phones) */
++	for (unsigned g = (ipa_space_ddr >> 30) + 1; g < (ipa_hw_v55 ? 64u : (unsigned)(ipa_space_ddr >> 30) + 16u); g++) {
+ 		root[g] = ((uint64_t)g << 30) | IPA_BLOCK;
+ 	}
+ 	root[ipa_imem >> 30] = kvtophys((vm_offset_t)soc) | IPA_TABLE;
+@@ -2702,51 +2760,58 @@ ipa_firmware_load(void)
+ 		goto out;
+ 	}
+ 	tell("mpss: %u: THE IPA'S FIRMWARE IS LOADED AND STARTED (image %u, %u segments)\n", step, pas_ipa, loaded);
+-	for (uint32_t i = 0; i < count; i++) {
+-		if (mdt_loaded(&segments[i]) && segment_file[i] != NULL && segments[i].file_size >= 16 &&
+-		    segments[i].vaddr >= iram_lo && segments[i].vaddr < iram_hi) {
+-			struct block iram = { "ipa iram", segments[i].vaddr & ~0xfffu, 0x8000 };
+-			uint32_t n = segments[i].file_size < 256 ? segments[i].file_size : 256, same = 0, first[4];
+-
+-			need_for_now(&iram);
+-			for (uint32_t at = 0; at < n; at += 4) {
+-				uint32_t ours = rd(iram.base + (segments[i].vaddr & 0xfff) + at), file;
+-
+-				memcpy(&file, segment_file[i] + at, 4);
+-				same += ours == file ? 4 : 0;
+-				if (at < 16) {
+-					first[at / 4] = ours;
++	if (!ipa_hw_v55) {
++		for (uint32_t i = 0; i < count; i++) {
++			if (mdt_loaded(&segments[i]) && segment_file[i] != NULL && segments[i].file_size >= 16 &&
++			    segments[i].vaddr >= iram_lo && segments[i].vaddr < iram_hi) {
++				struct block iram = { "ipa iram", segments[i].vaddr & ~0xfffu, 0x8000 };
++				uint32_t n = segments[i].file_size < 256 ? segments[i].file_size : 256, same = 0, first[4];
++
++				need_for_now(&iram);
++				for (uint32_t at = 0; at < n; at += 4) {
++					uint32_t ours = rd(iram.base + (segments[i].vaddr & 0xfff) + at), file;
++
++					memcpy(&file, segment_file[i] + at, 4);
++					same += ours == file ? 4 : 0;
++					if (at < 16) {
++						first[at / 4] = ours;
++					}
+ 				}
++				tell("mpss: %u: the IPA's segment %u at %#x: %u of the first %u bytes read back as the file has them (%s); it begins %#x %#x %#x %#x\n",
++				    step, i, segments[i].vaddr, same, n, same == n ? "TRUSTZONE HAS PUT IT THERE" : "NOT WHAT TRUSTZONE WAS GIVEN",
++				    first[0], first[1], first[2], first[3]);
++				give_back(&iram);
+ 			}
+-			tell("mpss: %u: the IPA's segment %u at %#x: %u of the first %u bytes read back as the file has them (%s); it begins %#x %#x %#x %#x\n",
+-			    step, i, segments[i].vaddr, same, n, same == n ? "TRUSTZONE HAS PUT IT THERE" : "NOT WHAT TRUSTZONE WAS GIVEN",
+-			    first[0], first[1], first[2], first[3]);
+-			give_back(&iram);
+ 		}
+-	}
+-	if (!ipa_hw_v55) {
+-		struct block gsi = { "gsi", 0x01e04000, 0xc000 };
+-
+-		need_for_now(&gsi);
+-		tell("mpss: %u: GSI_CFG %#x (bit 0 GSI enable, 1 MCS enable, 2 double MCS clock, 3 uC is MCS, 4 power collapse, 5 bypass matrix off, "
+-		    "[11:8] sleep clock divider), MCS_CFG %#x (bit 0: the sequencer runs)\n", step, rd(gsi.base + 0), rd(gsi.base + 0xb000));
+-		if (option("modem_ipa_gsi_enable")) {
+-			wr(gsi.base + 0xb000, 1);
+-			wr(gsi.base + 0, 1u | 1u << 2 | 2u << 8);
+-			settle();
+-			need(&gsi_ee0);
+-			tell("mpss: %u: GSI enabled by hand: GSI_CFG %#x, MCS_CFG %#x, status %#x\n", step, rd(gsi.base + 0), rd(gsi.base + 0xb000),
+-			    rd(gsi_ee0.base + 0));
++		{
++			struct block gsi = { "gsi", 0x01e04000, 0xc000 };
++
++			need_for_now(&gsi);
++			tell("mpss: %u: GSI_CFG %#x (bit 0 GSI enable, 1 MCS enable, 2 double MCS clock, 3 uC is MCS, 4 power collapse, 5 bypass matrix off, "
++			    "[11:8] sleep clock divider), MCS_CFG %#x (bit 0: the sequencer runs)\n", step, rd(gsi.base + 0), rd(gsi.base + 0xb000));
++			if (option("modem_ipa_gsi_enable")) {
++				wr(gsi.base + 0xb000, 1);
++				wr(gsi.base + 0, 1u | 1u << 2 | 2u << 8);
++				settle();
++				need(&gsi_ee0);
++				tell("mpss: %u: GSI enabled by hand: GSI_CFG %#x, MCS_CFG %#x, status %#x\n", step, rd(gsi.base + 0), rd(gsi.base + 0xb000),
++				    rd(gsi_ee0.base + 0));
++			}
++			give_back(&gsi);
+ 		}
+-		give_back(&gsi);
+ 	}
+-	sleep_ms(50);
++	/* SM8850 IPA v5.5: wait 2000 ms after ipa_fws start before touching IPA registers (50 ms resets on SM8850) */
++	sleep_ms(ipa_hw_v55 ? 2000 : 50);
+ 	if (!option("modem_ipa_quiet")) {
++		tell("mpss: ipa: reading status\n");
+ 		ipa_status("after its firmware's start");
+ 	}
+ 	if (!option("modem_ipa_raw")) {
++		tell("mpss: ipa: init local memory (offset %#x, sram %#x)\n", ipa_mem_offset, ipa_sram.size);
+ 		ipa_memory_init();
++		tell("mpss: ipa: init hardware regs\n");
+ 		ipa_hardware_init();
++		tell("mpss: ipa: setting up GSI data path\n");
+ 		if (hakios_ipa_data_setup()) {
+ 			hakios_cell_attach();
+ 		}
+@@ -2836,45 +2901,45 @@ step_start(void)
+ 	put(&ipcc, "listened for", IPCC_ENABLE, IPCC_MPSS << 16 | IPCC_GLINK);
+ 	bzero(&doorbell, sizeof(doorbell));
+ 	lck_mtx_lock(&dsp_lock);
+-	{
+-		uint32_t ipa_fw = 1;
+-
+-		PE_parse_boot_argn("modem_ipa_fw", &ipa_fw, sizeof(ipa_fw));
+-		ipa_loaded = ipa_fw != 0 && ipa_firmware_load();
+-	}
+ 	if (option("modem_share_off")) {
+ 		printf("mpss: %u: the buffer is not shared with the modem (modem_share_off)\n", step);
+ 	} else if (!rmtfs_buffer_make() || !rmtfs_share(true)) {
+ 		printf("mpss: %u: THE MODEM GETS NO BUFFER FOR ITS FILES: it is started all the same, and will offer little\n", step);
+ 	}
+-	if (ipa_hw_v55) {
+-		if (!mpss_dsm_assign(true)) {
++	if (!ipa_hw_v55) {
++		uint32_t ipa_fw = 1;
++
++		PE_parse_boot_argn("modem_ipa_fw", &ipa_fw, sizeof(ipa_fw));
++		ipa_loaded = ipa_fw != 0 && ipa_firmware_load();
++	}
++	if (!rails_asked) {
++		if (ipa_hw_v55 && !mpss_dsm_assign(true)) {
+ 			printf("mpss: %u: DSM memory assignment did not complete: continuing modem start\n", step);
+ 		}
+-	}
+-	if (!rails(384)) {
+-		(void)mpss_dsm_assign(false);
+-		pas_meta_release_all();
+-		lck_mtx_unlock(&dsp_lock);
+-		return false;
+-	}
+-	rails_asked = true;
+-	if (!mailbox_send("{class: image, res: load_state, name: modem, val: on}")) {
++		if (!rails(384)) {
++			(void)mpss_dsm_assign(false);
++			pas_meta_release_all();
++			lck_mtx_unlock(&dsp_lock);
++			return false;
++		}
++		rails_asked = true;
++		if (!mailbox_send("{class: image, res: load_state, name: modem, val: on}")) {
+ 		rails(0);
+ 		rails_asked = false;
+-		(void)mpss_dsm_assign(false);
+-		pas_meta_release_all();
+-		lck_mtx_unlock(&dsp_lock);
+-		return false;
++			(void)mpss_dsm_assign(false);
++			pas_meta_release_all();
++			lck_mtx_unlock(&dsp_lock);
++			return false;
++		}
+ 	}
+ 	if (pas_mpss_dtb != 0) {
+-		uint32_t main_setup_size = ipa_hw_v55 ? image.size : MPSS_MEMORY_SIZE;
++		uint32_t main_setup_size = MPSS_MEMORY_SIZE;
+ 
+ 		result = scm("to authenticate the modem's DTB image", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, pas_mpss_dtb, 0, 0, 0,
+ 		    &answer);
+ 		pas_meta_release(&pas_meta_dtb);
+ 		if (result != 0 || answer != 0) {
+-			printf("mpss: %u: TRUSTZONE DOES NOT AUTHENTICATE THE MODEM DTB (PAS %#x): returns %d, answer %#llx\n", step,
++			tell("mpss: %u: TRUSTZONE DOES NOT AUTHENTICATE THE MODEM DTB (PAS %#x): returns %d, answer %#llx\n", step,
+ 			    pas_mpss_dtb, result, answer);
+ 			image_written = false;
+ 			image_forget();
+@@ -2910,7 +2975,7 @@ step_start(void)
+ 	doorbell.since = started = now_us();
+ 	image_written = false;
+ 	if (result != 0 || answer != 0) {
+-		printf("mpss: %u: TRUSTZONE DOES NOT START THE MODEM: the call returns %d, its answer is %#llx\n", step, result,
++		tell("mpss: %u: TRUSTZONE DOES NOT START THE MODEM: the call returns %d, its answer is %#llx\n", step, result,
+ 		    answer);
+ 		if (pas_mpss_dtb != 0) {
+ 			uint64_t dtb_answer = ~0ull;
+@@ -2925,6 +2990,14 @@ step_start(void)
+ 		return false;
+ 	}
+ 	dsp_started = true;
++	if (ipa_hw_v55) {
++		uint32_t ipa_fw = 1;
++
++		PE_parse_boot_argn("modem_ipa_fw", &ipa_fw, sizeof(ipa_fw));
++		if (ipa_fw != 0) {
++			ipa_loaded = ipa_firmware_load();
++		}
++	}
+ 	lck_mtx_unlock(&dsp_lock);
+ 	printf("mpss: %u: TRUSTZONE HAS AUTHENTICATED THE IMAGE AND LET THE MODEM OUT OF RESET; watching for %u s\n", step,
+ 	    wait_seconds);
+@@ -4179,8 +4252,39 @@ rmtfs_load(void)
+ 	unsigned loaded = 0;
+ 
+ 	for (unsigned f = 0; f < 4; f++) {
+-		uint64_t size = 0;
+-		int error = hakios_ufs_read_partition(rmtfs_files[f].partition, 0, NULL, 0, &size);
++		char img_name[32];
++		uint64_t size = 0, ours = 0;
++		const uint8_t *file;
++		int error;
++
++		snprintf(img_name, sizeof(img_name), "%s.img", rmtfs_files[f].partition);
++		file = image_file(img_name, &size, &ours);
++		if (file != NULL && size > 0 && size <= (64u << 20)) {
++			if (rmtfs_files[f].data == NULL || rmtfs_files[f].size != size) {
++				if (rmtfs_files[f].data != NULL) {
++					kfree_data(rmtfs_files[f].data, rmtfs_files[f].size);
++				}
++				rmtfs_files[f].data = kalloc_data(size, Z_WAITOK | Z_ZERO);
++				rmtfs_files[f].size = rmtfs_files[f].data == NULL ? 0 : size;
++			}
++			if (rmtfs_files[f].data != NULL) {
++				memcpy(rmtfs_files[f].data, file, size);
++				if (ours != 0) {
++					{ void *copy = (void *)(uintptr_t)file; kfree_data(copy, ours); }
++				}
++				tell("mpss: %u: %s (%s): %llu bytes loaded from /fw/%s (RAM-only, zero UFS writes)\n",
++				    step, rmtfs_files[f].partition, rmtfs_files[f].path, size, img_name);
++				loaded++;
++				continue;
++			}
++			if (ours != 0) {
++				{ void *copy = (void *)(uintptr_t)file; kfree_data(copy, ours); }
++			}
++		} else if (ours != 0) {
++			{ void *copy = (void *)(uintptr_t)file; kfree_data(copy, ours); }
++		}
++		size = 0;
++		error = hakios_ufs_read_partition(rmtfs_files[f].partition, 0, NULL, 0, &size);
+ 
+ 		if (error != 0 || size == 0 || size > (64u << 20)) {
+ 			printf("mpss: %u: the partition %s: %s (%d)\n", step, rmtfs_files[f].partition, error == ENXIO ?
+@@ -5016,6 +5120,7 @@ static const char *
+ tftp_file_of(const char *path)
+ {
+ 	static const char *const prefixes[] = { "/readonly/firmware/image/", "/readonly/vendor/firmware_mnt/image/",
++		"/readonly/vendor/modem_firmware/image/", "/readonly/vendor/modem_firmware/",
+ 		"/readonly/vendor/firmware/", "/readonly/firmware/" };
+ 
+ 	for (unsigned i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+@@ -5675,7 +5780,7 @@ ipa_client_receive(__unused void *context, uint32_t node, uint32_t port, const v
+ static void
+ ipa_init_driver(void)
+ {
+-	uint8_t packet[220];
++	uint8_t packet[256];
+ 	unsigned at = 7;
+ 	uint32_t routes = ipa_hw_v55 ? 11u : 8u;
+ 	const uint32_t o = ipa_mem_offset;
+@@ -5690,13 +5795,14 @@ ipa_init_driver(void)
+ 	packet[4] = 0;
+ 	at += qmi_put_u32(packet + at, 0x10, 3);                                /* platform: 3 = MSM Android */
+ 	if (ipa_hw_v55) {
+-		at += qmi_put_pair(packet + at, 0x11, o + 0x1708, o + 0x1708 + 0x0240 - 1); /* modem headers */
+-		at += qmi_put_pair(packet + at, 0x12, o + 0x1528, routes - 1);              /* IPv4 routes */
+-		at += qmi_put_pair(packet + at, 0x13, o + 0x1668, routes - 1);              /* IPv6 routes */
+-		at += qmi_put_u32(packet + at, 0x14, o + 0x1308);                           /* IPv4 filters */
+-		at += qmi_put_u32(packet + at, 0x15, o + 0x1408);                           /* IPv6 filters */
+-		at += qmi_put_pair(packet + at, 0x16, o + 0x3898, 0x0d48);                  /* modem region */
+-		at += qmi_put_u32(packet + at, 0x17, 23);                                   /* AP_MODEM_RX (v5.5 = 23) */
++		/* Android SM8850 dataipa ipa_5_5_mem_part (NOT mainline SM8550) */
++		at += qmi_put_pair(packet + at, 0x11, o + 0x0888, o + 0x0888 + 0x0240 - 1); /* modem headers */
++		at += qmi_put_pair(packet + at, 0x12, o + 0x06a8, routes - 1);              /* IPv4 routes */
++		at += qmi_put_pair(packet + at, 0x13, o + 0x07e8, routes - 1);              /* IPv6 routes */
++		at += qmi_put_u32(packet + at, 0x14, o + 0x0488);                           /* IPv4 filters */
++		at += qmi_put_u32(packet + at, 0x15, o + 0x0588);                           /* IPv6 filters */
++		at += qmi_put_pair(packet + at, 0x16, o + 0x2e78, 0x0d48);                  /* modem region */
++		at += qmi_put_u32(packet + at, 0x17, 24);                                   /* Android APPS_WAN_CONS (v5.5 = 24) */
+ 	} else {
+ 		at += qmi_put_pair(packet + at, 0x11, o + 0x0688, o + 0x0688 + 0x0240 - 1); /* the modem's headers */
+ 		at += qmi_put_pair(packet + at, 0x12, o + 0x0508, routes - 1);              /* IPv4 routes */
+@@ -5718,15 +5824,26 @@ ipa_init_driver(void)
+ 		}
+ 	}
+ 	if (ipa_hw_v55) {
+-		at += qmi_put_pair(packet + at, 0x19, o + 0x1b40, o + 0x1b40 + 0x0b20 - 1); /* modem proc contexts */
+-		at += qmi_put_pair(packet + at, 0x1b, o + 0x1488, routes - 1);              /* hashed IPv4 routes */
+-		at += qmi_put_pair(packet + at, 0x1c, o + 0x15c8, routes - 1);              /* hashed IPv6 routes */
+-		at += qmi_put_u32(packet + at, 0x1d, o + 0x1288);                           /* hashed IPv4 filters */
+-		at += qmi_put_u32(packet + at, 0x1e, o + 0x1388);                           /* hashed IPv6 filters */
+-		at += qmi_put_u32(packet + at, 0x1f, o + 0x2868);                           /* modem quota stats */
++		at += qmi_put_pair(packet + at, 0x19, o + 0x0cc0, o + 0x0cc0 + 0x0b20 - 1); /* modem proc contexts */
++		at += qmi_put_pair(packet + at, 0x1b, o + 0x0608, routes - 1);              /* hashed IPv4 routes */
++		at += qmi_put_pair(packet + at, 0x1c, o + 0x0748, routes - 1);              /* hashed IPv6 routes */
++		at += qmi_put_u32(packet + at, 0x1d, o + 0x0408);                           /* hashed IPv4 filters */
++		at += qmi_put_u32(packet + at, 0x1e, o + 0x0508);                           /* hashed IPv6 filters */
++		at += qmi_put_u32(packet + at, 0x1f, o + 0x19e8);                           /* modem quota stats */
+ 		at += qmi_put_u32(packet + at, 0x20, 0x60);
+-		at += qmi_put_u32(packet + at, 0x21, o + 0x3870);                           /* drop stats */
++		at += qmi_put_u32(packet + at, 0x21, o + 0x2e50);                           /* drop stats */
+ 		at += qmi_put_u32(packet + at, 0x22, 0x20);
++		/* 0x23: FnR (filter) statistics: start 0x1e50, 191 * 16 bytes, modem indices 64..254 */
++		static const uint8_t fnr_tlv[13] = {
++			0x23, 10, 0,
++			0x50, 0x1e, 0x00, 0x00,
++			0xf0, 0x0b, 0x00, 0x00,
++			64, 254,
++		};
++		memcpy(packet + at, fnr_tlv, sizeof(fnr_tlv));
++		at += sizeof(fnr_tlv);
++		/* 0x24: smem_info: SMEM item 497 size 0x19000 (DT qcom,ipa-q6-smem-size) */
++		at += qmi_put_pair(packet + at, 0x24, 0, ipa_smem_item_size);
+ 	} else {
+ 		at += qmi_put_pair(packet + at, 0x19, o + 0x0ad0, o + 0x0ad0 + 0x0ac0 - 1); /* the modem's processing contexts */
+ 		at += qmi_put_pair(packet + at, 0x1b, o + 0x0488, routes - 1);              /* hashed IPv4 routes */
+@@ -5956,6 +6073,7 @@ static uint16_t dms_transaction;
+ static uint32_t dms_waited_message;      /* the message whose answer dms_set_mode() waits for */
+ static int cellular_up, cellular_registered, cellular_bars, cellular_dbm, cellular_radio;
+ static char cellular_operator[40];               /* "MCC MNC name" of the serving network; "" when none */
++static int cellular_mcc, cellular_mnc;           /* serving network MCC/MNC; 0 when none */
+ static char cellular_ip[20], cellular_gateway[20], cellular_dns[44];  /* the data session's addresses; "" until it is up */
+ static int cellular_data, cellular_mtu;         /* 1 once the data session is up */
+ static uint32_t nas_polls, nas_changes;
+@@ -5968,6 +6086,8 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_registered, CTLFLAG_RD | CTLFLAG_LOC
+ SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_bars, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_bars, 0, "signal, 0 to 4 bars");
+ SYSCTL_STRING(_kern_hakios, OID_AUTO, cellular_operator, CTLFLAG_RD | CTLFLAG_LOCKED, cellular_operator, 0,
+     "the serving network: its name as the modem gives it; empty when none");
++SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_mcc, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_mcc, 0, "the serving network's MCC");
++SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_mnc, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_mnc, 0, "the serving network's MNC");
+ SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_data, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_data, 0, "1: the data session is up");
+ SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_mtu, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_mtu, 0, "the data session's MTU");
+ SYSCTL_STRING(_kern_hakios, OID_AUTO, cellular_ip, CTLFLAG_RD | CTLFLAG_LOCKED, cellular_ip, 0, "the data session's IPv4 address");
+@@ -5993,7 +6113,19 @@ nas_changed(__unused void *context, const struct hakios_nas_state *state)
+ {
+ 	nas_changes++;
+ 	cellular_registered = state->registered;
+-	snprintf(cellular_operator, sizeof(cellular_operator), "%s", state->registered ? state->operator_name : "");
++	cellular_mcc = state->registered ? state->mcc : 0;
++	cellular_mnc = state->registered ? state->mnc : 0;
++	if (!state->registered) {
++		cellular_operator[0] = 0;
++	} else if (state->plmn_name[0] != 0 && state->plmn_mcc == state->mcc && state->plmn_mnc == state->mnc) {
++		snprintf(cellular_operator, sizeof(cellular_operator), "%s", state->plmn_name);
++	} else if (state->operator_name[0] != 0) {
++		snprintf(cellular_operator, sizeof(cellular_operator), "%s", state->operator_name);
++	} else if (state->mcc != 0) {
++		snprintf(cellular_operator, sizeof(cellular_operator), "%u %02u", state->mcc, state->mnc);
++	} else {
++		cellular_operator[0] = 0;
++	}
+ 	cellular_bars = state->bars;
+ 	cellular_dbm = state->has_signal ? state->dbm : 0;
+ 	cellular_radio = state->has_signal ? state->radio_interface : 0;
+@@ -6495,6 +6627,16 @@ wds_advance(void)
+ 		qrtr_send(wds_port, wds_node, wds_port_number, bind, sizeof(bind));
+ 		return;
+ 	}
++	/* SM8850 IPA v5.5: wait for modem IPA INIT_DRIVER before WDS start (avoids ipa_sio assert) */
++	if (ipa_hw_v55 && ipa_loaded && !ipa_driver_ready) {
++		static bool said;
++
++		if (wds_registered && !said) {
++			said = true;
++			tell("mpss: wds: registered; waiting for modem IPA INIT_DRIVER before starting data session\n");
++		}
++		return;
++	}
+ 	/* start the session only once registered, and retry while it is refused */
+ 	if (wds_registered && !wds_start_pending && now_us() - wds_last_try >= WDS_RETRY_US) {
+ 		if (__atomic_exchange_n(&wds_start_pending, true, __ATOMIC_SEQ_CST)) {
+@@ -7008,7 +7150,7 @@ nas_stop(void)
+ 		dms_port = NULL;
+ 	}
+ 	rmtfs_stop();
+-	cellular_up = cellular_registered = cellular_bars = cellular_dbm = cellular_radio = 0;
++	cellular_up = cellular_registered = cellular_bars = cellular_dbm = cellular_radio = cellular_mcc = cellular_mnc = 0;
+ }
+ 
+ /* ---- the steps, and their end ----------------------------------------------------------------------- */
+@@ -7079,7 +7221,7 @@ run_steps(void)
+ 
+ 	for (step = 1; step <= last_step; step++) {
+ 		if (!steps[step - 1]()) {
+-			printf("mpss: step %u: FAILED; the steps after it are not attempted\n", step);
++			tell("mpss: step %u: FAILED (%s); the steps after it are not attempted\n", step, last_write);
+ 			break;
+ 		}
+ 		printf("mpss: step %u: done\n", step);
+@@ -7148,6 +7290,15 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
+ 		sleep_ms(200);
+ 	}
+ 	wait_for_image();
++	{
++		uint32_t delay_s = (ipa_hw_v55 && option("adsp")) ? 7u : 0u;
++
++		PE_parse_boot_argn("modem_delay", &delay_s, sizeof(delay_s));
++		if (delay_s > 0) {
++			tell("mpss: waiting %u s before PAS bring-up (avoiding concurrent TZ call with adsp)\n", delay_s);
++			sleep_ms(delay_s * 1000u);
++		}
++	}
+ 	run_steps();
+ 	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
+ 		services += qrtr_servers[i].there;
+@@ -7209,7 +7360,7 @@ soc_override(void)
+ 		ipa_regs.phys = 0x03f40000u;            /* ipa-base 0x03e00000 + cfg-offset 0x140000 */
+ 		ipa_regs.size = 0x4000u;
+ 		ipa_sram.phys = 0x03f50000u;
+-		ipa_sram.size = 0x8000u;
++		ipa_sram.size = 0xb000u;
+ 		gsi_ee0.phys = 0x03e29000u;             /* gsi-base 0x03e04000 + 0x25000 */
+ 		ipa_stream = 0x4a0u;
+ 		ipa_stream_uc = 0x4a2u;
+@@ -7273,7 +7424,7 @@ hakios_mpss_init(void)
+ 		/* all of it, on a thread of its own, and left up */
+ 		last_step = STEPS;
+ 		keep = true;
+-		quiet = true;
++		quiet = !option("modem_verbose");
+ 		pause_ms = 0;
+ 		listen_seconds = 1;
+ 		new_from = STEPS + 1;
+diff --git a/drivers/board/nas.c b/drivers/board/nas.c
+index 623a829..2cfd521 100644
+--- a/drivers/board/nas.c
++++ b/drivers/board/nas.c
+@@ -13,6 +13,149 @@ le16(const uint8_t *p)
+ 	return (uint16_t)(p[0] | p[1] << 8);
+ }
+ 
++/*
++ * (2026-12-14) Names in UCS-2 / UTF-16 little-endian, as a modem gives them in Chinese, Korean, Russian ... (the tester's
++ * phone on China Mobile: "2d 4e fd 56 fb 79 a8 52" = 中国移动, which came out "-N?V?y?R"; his pull request #1 found it).
++ * Out as UTF-8 -- what kern.hakios.cellular_operator is read as (cellular.m, sb_cellular.c) -- cut at a whole character.
++ */
++
++/* a character fit to show: not a control (C0, DEL, C1), a surrogate, a noncharacter, private use or a direction mark */
++static bool
++name_shown(uint32_t cp)
++{
++	return cp >= 0x20 && !(cp >= 0x7f && cp <= 0x9f) && !(cp >= 0xd800 && cp <= 0xdfff) && !(cp >= 0xe000 && cp <= 0xf8ff) &&
++	    !(cp >= 0x200b && cp <= 0x200f) && !(cp >= 0x2028 && cp <= 0x202e) && !(cp >= 0x2060 && cp <= 0x206f) &&
++	    !(cp >= 0xfdd0 && cp <= 0xfdef) && (cp & 0xfffe) != 0xfffe && cp <= 0x10ffff;
++}
++
++/* a character a network's name is made of: the scripts networks name themselves in (to tell UTF-16 from bytes, below) */
++static bool
++name_script(uint32_t cp)
++{
++	return (cp >= 0x20 && cp <= 0x7e) || (cp >= 0xa0 && cp <= 0x24f) || (cp >= 0x370 && cp <= 0x52f) ||
++	    (cp >= 0x590 && cp <= 0x6ff) || (cp >= 0xe00 && cp <= 0xe7f) || (cp >= 0x1100 && cp <= 0x11ff) ||
++	    (cp >= 0x2010 && cp <= 0x2027) || (cp >= 0x3000 && cp <= 0x30ff) || (cp >= 0x3400 && cp <= 0x4dbf) ||
++	    (cp >= 0x4e00 && cp <= 0x9fff) || (cp >= 0xac00 && cp <= 0xd7a3) || (cp >= 0xff01 && cp <= 0xff5e) ||
++	    (cp >= 0xff61 && cp <= 0xff9f) || (cp >= 0x20000 && cp <= 0x2fa1f);
++}
++
++/* the next character of UTF-16LE `s` (n bytes) at *i, which it moves on; 0 at the end or at a zero; 0xfffd a bad surrogate */
++static uint32_t
++utf16_next(const uint8_t *s, unsigned n, unsigned *i)
++{
++	uint32_t c;
++
++	if (*i + 1 >= n) return 0;
++	c = (uint32_t)(s[*i] | s[*i + 1] << 8);
++	*i += 2;
++	if (c >= 0xd800 && c <= 0xdbff && *i + 1 < n) {
++		uint32_t d = (uint32_t)(s[*i] | s[*i + 1] << 8);
++
++		if (d >= 0xdc00 && d <= 0xdfff) {
++			*i += 2;
++			return 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00);
++		}
++	}
++	return c >= 0xd800 && c <= 0xdfff ? 0xfffd : c;
++}
++
++/* UTF-16LE to UTF-8 in `out`; a character not fit to show a '?'. Returns the length written. */
++static unsigned
++utf16_name(char *out, size_t room, const uint8_t *s, unsigned n)
++{
++	unsigned w = 0, i = 0;
++	uint32_t cp;
++
++	if (room == 0) return 0;
++	while ((cp = utf16_next(s, n, &i)) != 0) {
++		unsigned len;
++
++		if (cp == 0xfffd || !name_shown(cp)) cp = '?';
++		len = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
++		if (w + len >= room) break;
++		if (len == 1) {
++			out[w++] = (char)cp;
++		} else if (len == 2) {
++			out[w++] = (char)(0xc0 | cp >> 6);
++			out[w++] = (char)(0x80 | (cp & 0x3f));
++		} else if (len == 3) {
++			out[w++] = (char)(0xe0 | cp >> 12);
++			out[w++] = (char)(0x80 | (cp >> 6 & 0x3f));
++			out[w++] = (char)(0x80 | (cp & 0x3f));
++		} else {
++			out[w++] = (char)(0xf0 | cp >> 18);
++			out[w++] = (char)(0x80 | (cp >> 12 & 0x3f));
++			out[w++] = (char)(0x80 | (cp >> 6 & 0x3f));
++			out[w++] = (char)(0x80 | (cp & 0x3f));
++		}
++	}
++	out[w] = 0;
++	return w;
++}
++
++/*
++ * The Current PLMN's description says nothing of its encoding: bytes ("Telekom.de"), or UTF-16LE (中国移动). Taken for
++ * UTF-16 only when it cannot well be bytes: an even length, not all printable ASCII (that is taken as it is, as before),
++ * not nearly all of it either (ASCII with a stray byte: the '?' rule below), and every character one of a name's scripts
++ * -- bytes read in pairs rarely are: "Telef\xf3nica" gives a private-use character. A control among them is let by (it
++ * is a '?' in the name), but at least one character must be a script's.
++ */
++static bool
++looks_utf16(const uint8_t *s, unsigned n)
++{
++	unsigned printable = 0, i = 0, chars = 0;
++	uint32_t cp;
++
++	if (n < 2 || n % 2 != 0) return false;
++	for (unsigned k = 0; k < n; k++) printable += s[k] >= 0x20 && s[k] <= 0x7e;
++	if (printable == n || printable * 10 >= n * 9) return false;
++	while ((cp = utf16_next(s, n, &i)) != 0) {
++		if (cp < 0x20) continue;
++		if (!name_script(cp)) return false;
++		chars++;
++	}
++	return chars > 0;
++}
++
++/*
++ * (2026-11-24) a name from Get PLMN Name: encoding 1 = UCS-2 little-endian, 0 = the GSM 7-bit alphabet -- one character a
++ * byte (`packed` false: the SIM's service provider name) or packed septets (`packed`: the network's names, `spare` unused bits
++ * in the last byte). Characters outside printable ASCII become '?' -- in UCS-2 (2026-12-14) those not fit to show
++ * (name_shown): Chinese and the rest come out as UTF-8. Returns the length written.
++ */
++static unsigned
++plmn_text(char *out, size_t room, uint8_t encoding, const uint8_t *s, unsigned n, bool packed, uint8_t spare)
++{
++	unsigned w = 0;
++
++	if (room == 0) return 0;
++	if (encoding == 1) {
++		w = utf16_name(out, room, s, n);
++	} else if (!packed || ({ bool text = n > 0; for (unsigned i = 0; i < n; i++) text = text && s[i] >= 0x20 && s[i] <= 0x7e; text; })) {
++		/* (11-24: this modem gives the network's names one character a byte, "spare bits" or not -- read as packed septets
++		 * "Swisscom" came out "Sn%?7nX7m": all-printable bytes are taken as they are) */
++		for (unsigned i = 0; i < n && w + 1 < room && s[i] != 0xff; i++) {
++			uint8_t c = s[i] & 0x7f;
++
++			out[w++] = c >= 0x20 && c <= 0x7e && c != 0x24 && c != 0x40 ? (char)c : c == 0x00 ? '@' : c == 0x02 ? '$' : '?';
++		}
++	} else {
++		unsigned septets = (n * 8 - (spare & 7)) / 7;
++
++		for (unsigned k = 0; k < septets && w + 1 < room; k++) {
++			unsigned bit = k * 7, byte = bit / 8, shift = bit % 8;
++			unsigned v = s[byte] >> shift;
++
++			if (shift > 1 && byte + 1 < n) v |= (unsigned)s[byte + 1] << (8 - shift);
++			v &= 0x7f;
++			out[w++] = v >= 0x20 && v <= 0x7e && v != 0x24 && v != 0x40 ? (char)v : v == 0x00 ? '@' : v == 0x02 ? '$' : '?';
++		}
++	}
++	while (w > 0 && (out[w - 1] == ' ' || out[w - 1] == '@')) w--;     /* (padding) */
++	out[w] = 0;
++	return w;
++}
++
+ static uint8_t
+ bars_for(int16_t dbm)
+ {
+@@ -29,17 +172,37 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
+ 	struct hakios_nas_state next;
+ 	uint16_t message, payload_size;
+ 	size_t at;
+-	bool serving = false, signal = false, success = false, result_seen = false;
+-	int16_t level = 0;
++	bool serving = false, signal = false, success = false, result_seen = false, nr_seen = false, named = false;
++	static bool info_reads, legacy_reads, nr_up;
++	static unsigned nr_missing;
++	int16_t level = 0, nr_level = 0;
+ 	uint8_t radio = 0;
+ 
+ 	if (state == NULL || data == NULL || length < 7) return -1;
+ 	if (data[0] != 2 && data[0] != 4) return 0;
+ 	message = le16(data + 3);
+-	if (message != 0x24 && message != 0x4f && message != 0x51) return 0;
+-	if ((message == 0x4f && data[0] != 2) || (message == 0x51 && data[0] != 4)) return 0;
++	if (message != 0x24 && message != 0x4f && message != 0x51 && message != 0x20 && message != 0x44) return 0;
++	if (((message == 0x4f || message == 0x20 || message == 0x44) && data[0] != 2) || (message == 0x51 && data[0] != 4)) return 0;
+ 	payload_size = le16(data + 5);
+ 	if ((size_t)payload_size != length - 7) return -1;
++	if (message == 0x4f || message == 0x20) {
++		/* (11-23) the first answers' TLVs, for when no reading comes out of them (popsicle: 87 asked, none read) */
++		static unsigned dumped;
++
++		if (dumped++ < 4) {
++			char line[160];
++			unsigned n = 0;
++
++			for (size_t t = 7; t + 3 <= length && n < sizeof(line) - 16;) {
++				uint16_t s = le16(data + t + 1);
++
++				n += (unsigned)snprintf(line + n, sizeof(line) - n, " %02x/%u", data[t], s);
++				t += 3 + (size_t)s;
++			}
++			line[n] = 0;
++			printf("nas: signal answer 0x%02x: TLVs (type/size)%s\n", message, line);
++		}
++	}
+ 	next = *state;
+ 	for (at = 7; at < length;) {
+ 		uint8_t type;
+@@ -60,11 +223,17 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
+ 			static unsigned shown;
+ 
+ 			if (size < 5 || size < (size_t)5 + value[4]) return -1;
+-			if (shown++ < 4) {
++			/* (2026-11-24: to the loader's log too -- texts sent on 27 come back "delivery failure"; CS attach
++			 * (1 attached, 2 detached) is what SMS over LTE (SGs) needs). Shown again when CS/PS change. */
++			static uint8_t last_cs = 0xff, last_ps = 0xff;
++
++			if (shown++ < 4 || value[1] != last_cs || value[2] != last_ps) {
+ 				printf("nas: serving system: registration %u (0 none, 1 registered, 2 searching, 3 denied, 4 unknown), "
+-				    "CS %u, PS %u, network %u, %u radios%s%u\n", value[0], value[1], value[2], value[3], value[4],
+-				    value[4] ? ", the first " : "", value[4] ? value[5] : 0);
++				    "CS %u, PS %u (1 attached, 2 detached), network %u, %u radios%s%u\n", value[0], value[1], value[2],
++				    value[3], value[4], value[4] ? ", the first " : "", value[4] ? value[5] : 0);
+ 			}
++			last_cs = value[1];
++			last_ps = value[2];
+ 			/*
+ 			 * The modem answers the serving system and the signal strength in separate messages, and
+ 			 * on this phone the two alternate ("registered, no reading" / "not registered, -86 dBm",
+@@ -75,40 +244,105 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
+ 			next.registered = value[0] == 1;
+ 			next.bars = next.registered && next.has_signal ? bars_for(next.dbm) : 0;
+ 			serving = true;
+-		} else if (message == 0x24 && type == 0x10 && size >= 5 && size >= (size_t)5 + value[4]) {
++		} else if (message == 0x24 && type == 0x12 && size >= 5 && size >= (size_t)5 + value[4]) {
+ 			/*
++			 * (11-23: TLV 0x12, libqmi's "Current PLMN"; it read 0x10, the one-byte roaming indicator, so never matched)
+ 			 * the current PLMN: MCC, MNC (16 bits each), the description's length and bytes. The name is the
+ 			 * network's, and goes to the log and to a sysctl: up to a zero, and every byte that is not printable
+-			 * ASCII a '?' (an escape would act on the console that shows it)
++			 * ASCII a '?' (an escape would act on the console that shows it). (2026-12-14) A description in UTF-16
++			 * (looks_utf16: China Mobile's 中国移动 on the tester's phone) as UTF-8, its controls a '?' all the same.
+ 			 */
+ 			unsigned n = value[4] < sizeof(next.operator_name) - 1 ? value[4] : sizeof(next.operator_name) - 1, i;
+ 
+ 			next.mcc = le16(value);
+ 			next.mnc = le16(value + 2);
+-			for (i = 0; i < n && value[5 + i] != 0; i++) {
+-				next.operator_name[i] = value[5 + i] >= 0x20 && value[5 + i] <= 0x7e ? (char)value[5 + i] : '?';
++			if (looks_utf16(value + 5, value[4])) {
++				utf16_name(next.operator_name, sizeof(next.operator_name), value + 5, value[4]);
++			} else {
++				for (i = 0; i < n && value[5 + i] != 0; i++) {
++					next.operator_name[i] = value[5 + i] >= 0x20 && value[5 + i] <= 0x7e ? (char)value[5 + i] : '?';
++				}
++				next.operator_name[i] = 0;
+ 			}
+-			next.operator_name[i] = 0;
+ 		} else if ((message == 0x4f || message == 0x51) && type == 0x17 && size >= 4) {
+-			level = (int16_t)le16(value); radio = 12; signal = true;
+-		} else if ((message == 0x4f || message == 0x51) && type == 0x14 && size >= 6 && radio != 12) {
++			/* (11-23) 5G NSA: the LTE anchor's strength gives the bars, the NR leg the 5G type (as an iPhone shows it);
++			 * NR alone (SA) gives both */
++			nr_level = (int16_t)le16(value); nr_seen = true;
++		} else if ((message == 0x4f || message == 0x51) && type == 0x14 && size >= 6) {
+ 			level = (int16_t)le16(value + 2); radio = 8; signal = true;
+ 		} else if ((message == 0x4f || message == 0x51) && type == 0x13 && size >= 3 && !signal) {
+ 			level = (int8_t)value[0]; radio = 5; signal = true;
+ 		} else if ((message == 0x4f || message == 0x51) && type == 0x12 && size >= 1 && !signal) {
+ 			level = (int8_t)value[0]; radio = 4; signal = true;
++		} else if (message == 0x44 && type == 0x10 && size >= 2) {
++			/*
++			 * (2026-11-24) Get PLMN Name, "3GPP EONS PLMN Name" (libqmi): the service provider name (encoding, length,
++			 * bytes: the SIM's EF-SPN), then the network's short and long names (encoding, country initials, spare bits,
++			 * length, bytes). The SIM's name first, else the long, else the short.
++			 */
++			const uint8_t *p = value, *end = value + size;
++			char spn[32] = "", shortn[32] = "", longn[32] = "";
++
++			if (p + 2 <= end && p + 2 + p[1] <= end) {
++				plmn_text(spn, sizeof(spn), p[0], p + 2, p[1], false, 0);
++				p += 2 + p[1];
++				if (p + 4 <= end && p + 4 + p[3] <= end) {
++					plmn_text(shortn, sizeof(shortn), p[0], p + 4, p[3], p[0] != 1, p[2]);
++					p += 4 + p[3];
++					if (p + 4 <= end && p + 4 + p[3] <= end) {
++						plmn_text(longn, sizeof(longn), p[0], p + 4, p[3], p[0] != 1, p[2]);
++					}
++				}
++			}
++			printf("nas: the modem names network %u-%02u: SIM \"%s\", long \"%s\", short \"%s\"\n", state->mcc, state->mnc,
++			    spn, longn, shortn);
++			snprintf(next.plmn_name, sizeof(next.plmn_name), "%s", spn[0] ? spn : longn[0] ? longn : shortn);
++			next.plmn_mcc = state->mcc;
++			next.plmn_mnc = state->mnc;
++			named = true;
++		} else if (message == 0x20 && type == 0x01 && size >= 2 && !signal && !info_reads) {
++			/* (11-23) Get Signal Strength, the old question: dBm (signed byte) and the radio interface (4 GSM, 5 UMTS,
++			 * 8 LTE, 12 NR) -- asked as well, for a modem whose Get Signal Info answers nothing we read */
++			level = (int8_t)value[0]; radio = value[1]; signal = true;
+ 		}
+ 	}
+ 	if (data[0] == 2 && (!result_seen || !success)) return 0;
++	/*
++	 * (11-23) one reading, not two that alternate (popsicle on 5G NSA: Get Signal Info said NR -119, Get Signal Strength
++	 * LTE -66, every two seconds in turn): the strength from the anchor (LTE / UMTS / GSM) -- Get Signal Info's if it
++	 * gives one, else the old question's -- and the type 5G while Get Signal Info sees an NR leg. NR's own strength only
++	 * when there is no other reading at all (5G SA).
++	 */
++	if (message == 0x4f || message == 0x51) {
++		/* (the NR leg comes and goes in the answers: 5G kept until it has been missing from five in a row) */
++		if (nr_seen && nr_level >= -150 && nr_level <= -30) {
++			nr_up = true;
++			nr_missing = 0;
++		} else if (++nr_missing >= 5) {
++			nr_up = false;
++		}
++		if (signal) {
++			info_reads = true;      /* the anchor from here: the old question is not listened to from now on */
++		} else if (nr_up && !legacy_reads) {
++			level = nr_level;
++			signal = true;
++		}
++	} else if (message == 0x20 && signal) {
++		legacy_reads = true;
++	}
++	if (signal && nr_up) {
++		radio = 12;
++	}
+ 	if (signal && level >= -150 && level <= -30) {
+ 		next.has_signal = true;
+ 		next.dbm = level;
+ 		next.radio_interface = radio;
+ 		next.bars = next.registered ? bars_for(level) : 0;
+ 	}
+-	if (!serving && !signal) return 0;
++	if (!serving && !signal && !named) return 0;
+ 	if (next.registered == state->registered && next.has_signal == state->has_signal && next.mcc == state->mcc && next.mnc == state->mnc &&
+-	    strcmp(next.operator_name, state->operator_name) == 0 &&
++	    strcmp(next.operator_name, state->operator_name) == 0 && strcmp(next.plmn_name, state->plmn_name) == 0 &&
++	    next.plmn_mcc == state->plmn_mcc && next.plmn_mnc == state->plmn_mnc &&
+ 	    next.radio_interface == state->radio_interface && next.dbm == state->dbm && next.bars == state->bars) return 0;
+ 	*state = next;
+ 	return 1;
+@@ -170,10 +404,10 @@ int
+ hakios_nas_client_poll(struct hakios_nas_client *client)
+ {
+ 	uint8_t request[7] = {0};
+-	const uint16_t messages[2] = {0x24, 0x4f};
++	const uint16_t messages[3] = {0x24, 0x4f, 0x20};
+ 	int error;
+ 	if (client == NULL || client->port == NULL || !client->connected) return -1;
+-	for (unsigned i = 0; i < 2; i++) {
++	for (unsigned i = 0; i < 3; i++) {
+ 		client->transaction++;
+ 		if (client->transaction == 0) client->transaction++;
+ 		request[1] = (uint8_t)client->transaction;
+@@ -183,6 +417,30 @@ hakios_nas_client_poll(struct hakios_nas_client *client)
+ 		error = client->transport->send(client->port, client->peer_node, client->peer_port, request, sizeof(request));
+ 		if (error != 0) return error;
+ 	}
++	/*
++	 * (2026-11-24) Get PLMN Name 0x44 {01: MCC u16, MNC u16} for the network we are on, until the modem has named it
++	 * (5 tries a network): the operator's name for Settings, from the SIM / the modem's own tables, not ours
++	 */
++	const struct hakios_nas_state *s = &client->state;
++
++	if (s->registered && s->mcc != 0 && (s->plmn_mcc != s->mcc || s->plmn_mnc != s->mnc)) {
++		uint8_t name[7 + 7] = { 0, 0, 0, 0x44, 0, 7, 0, 0x01, 4, 0, (uint8_t)s->mcc, (uint8_t)(s->mcc >> 8), (uint8_t)s->mnc,
++			(uint8_t)(s->mnc >> 8) };
++
++		if (client->name_asked_mcc != s->mcc || client->name_asked_mnc != s->mnc) {
++			client->name_asked_mcc = s->mcc;
++			client->name_asked_mnc = s->mnc;
++			client->name_tries = 0;
++		}
++		if (client->name_tries < 5) {
++			client->name_tries++;
++			client->transaction++;
++			if (client->transaction == 0) client->transaction++;
++			name[1] = (uint8_t)client->transaction;
++			name[2] = (uint8_t)(client->transaction >> 8);
++			(void)client->transport->send(client->port, client->peer_node, client->peer_port, name, sizeof(name));
++		}
++	}
+ 	return 0;
+ }
+ 
+diff --git a/include/board/nas.h b/include/board/nas.h
+index f846003..5848e96 100644
+--- a/include/board/nas.h
++++ b/include/board/nas.h
+@@ -14,6 +14,10 @@ struct hakios_nas_state {
+ 	uint8_t bars;           /* 0 until registration and a valid signal reading */
+ 	uint16_t mcc, mnc;      /* the current PLMN (serving system TLV 0x10); 0: none told */
+ 	char operator_name[32]; /* its description, as the network gives it; "" when none */
++	/* (2026-11-24) the operator's name as the MODEM knows it for plmn_mcc/plmn_mnc (NAS Get PLMN Name 0x44: the SIM's
++	 * service provider name, else the network's long / short name); "" until it has answered */
++	char plmn_name[32];
++	uint16_t plmn_mcc, plmn_mnc;
+ };
+ 
+ /* Apply one complete QMI NAS frame. 1: state changed; 0: ignored; -1: malformed. */
+@@ -34,6 +38,8 @@ struct hakios_nas_client {
+ 	uint16_t transaction;
+ 	uint32_t answers;       /* NAS frames received, changed or not */
+ 	bool connected;
++	uint16_t name_asked_mcc, name_asked_mnc;        /* (Get PLMN Name: for which network, and how often) */
++	uint8_t name_tries;
+ };
+ 
+ int hakios_nas_client_open(struct hakios_nas_client *client, const struct hakios_qrtr_ops *transport,
+diff --git a/userland/userland/src/net_test.m b/userland/userland/src/net_test.m
+index e632069..8c86b48 100644
+--- a/userland/userland/src/net_test.m
++++ b/userland/userland/src/net_test.m
+@@ -18,8 +18,17 @@
+  *   reach NAME            what SCNetworkReachability says: the question applications ask first
+  *   nwpath SECONDS        what Network.framework says about the path, and again on every change
+  *   wait SECONDS
++ *   name                  (11-26) the phone's name, if it has none: "iPhone" as configd's ComputerName, HostName and
++ *                         LocalHostName. bluetoothd announces SCDynamicStoreCopyComputerName (without one: "localhost", what
++ *                         the other phone showed) and Settings showed "(null)". A name already set (Settings > General >
++ *                         About > Name, kept by configd in /private/var/preferences/SystemConfiguration/preferences.plist)
++ *                         is never touched: the name is read from that file (not from configd's dynamic store, whose
++ *                         ComputerName iOS 27's configd gives only to holders of an entitlement we do not have), and
++ *                         "iPhone" is written only when the file has none -- under configd's preferences lock, checked
++ *                         again there. Anything that cannot be read: nothing is written. The name is never printed.
++ *                         A name without a HostName gets one made of it (host_name): no "localhost" fallback left.
+  *   wifi                  what the job com.hakios.wifi runs in every image: if the kernel was
+- *                         started with wifi=1, wait for the radio's interface (en0) to appear,
++ *                         started with wifi=1 (or nw=1, popsicle's radio), wait for the radio's interface (en0) to appear,
+  *                         and ask for it to be configured by DHCP ("dhcp en0") only if configd
+  *                         has no network service of its own for it; else nothing
+  *   watch SECONDS         for so long, say when configd's store changes what tells an interface's
+@@ -61,6 +70,7 @@
+ #include <errno.h>
+ #include <ifaddrs.h>
+ #include <mach/mach.h>
++#include <mach/notify.h>
+ #include <sys/sysctl.h>
+ #include <mach/mach_time.h>
+ #include <net/if.h>
+@@ -73,8 +83,8 @@
+ #include <fcntl.h>
+ #include <sys/ioctl.h>
+ #include <sys/socket.h>
+-#include <unistd.h>
+ #include <sys/stat.h>
++#include <unistd.h>
+ 
+ /* not in the Darwin SDK's headers (net/bpf.h): two requests of the packet filter's */
+ #define BIOCSETIF       _IOW('B', 108, struct ifreq)
+@@ -87,9 +97,10 @@ typedef const struct __SCDynamicStore *SCDynamicStoreRef;
+ extern SCDynamicStoreRef SCDynamicStoreCreate(CFAllocatorRef allocator, CFStringRef name, void *callout, void *context);
+ extern CFArrayRef SCDynamicStoreCopyKeyList(SCDynamicStoreRef store, CFStringRef pattern);
+ extern CFPropertyListRef SCDynamicStoreCopyValue(SCDynamicStoreRef store, CFStringRef key);
++extern Boolean SCDynamicStoreSetValue(SCDynamicStoreRef store, CFStringRef key, CFPropertyListRef value);   /* (12-08 rank1) */
++extern const char *SCErrorString(int status);
+ extern Boolean SCDynamicStoreSetNotificationKeys(SCDynamicStoreRef store, CFArrayRef keys, CFArrayRef patterns);
+ extern CFRunLoopSourceRef SCDynamicStoreCreateRunLoopSource(CFAllocatorRef allocator, SCDynamicStoreRef store, CFIndex order);
+-
+ extern CFStringRef SCDynamicStoreCopyComputerName(SCDynamicStoreRef store, CFStringEncoding *encoding);
+ typedef const struct __SCPreferences *SCPreferencesRef;
+ extern SCPreferencesRef SCPreferencesCreate(CFAllocatorRef allocator, CFStringRef name, CFStringRef prefsID);
+@@ -103,7 +114,6 @@ extern Boolean SCPreferencesSetHostName(SCPreferencesRef prefs, CFStringRef name
+ extern CFPropertyListRef SCPreferencesPathGetValue(SCPreferencesRef prefs, CFStringRef path);
+ extern int SCError(void);
+ 
+-
+ static double
+ seconds(void)
+ {
+@@ -219,6 +229,43 @@ struct set_reply {
+ };
+ #pragma pack(pop)
+ 
++/* (11-26) the send right to configd's IPConfiguration of the last dhcp() (kept, not given back: net_test cell watches it die) */
++static mach_port_t dhcp_server = MACH_PORT_NULL;
++
++/*
++ * (12-08 rank1) mobile data's service ranked "Last": Wi-Fi first whenever it is joined. en1 has no IOKit object and no
++ * preferences entry, so configd's IPMonitor had no reason to put Wi-Fi before it -- Wi-Fi never became the primary
++ * interface: a grey Wi-Fi icon, and 60 s after every join wifid's __WiFiDeviceManagerPrimaryTimeoutCallback ("failed to
++ * become primary interface") left the network and joined it again, for ever (kernel leave1 backtrace, 12-08 15:40).
++ * "Last" still makes mobile data the primary one when nothing else is there. The rank goes into the service's dynamic
++ * State: entity, where IPMonitor reads a service's PrimaryRank as well as from its Setup: one.
++ */
++static void
++rank_last(const char *service_id)
++{
++	SCDynamicStoreRef store = SCDynamicStoreCreate(NULL, CFSTR("net_test"), NULL, NULL);
++	NSString *key = [NSString stringWithFormat:@"State:/Network/Service/%s/Service", service_id];
++	NSMutableDictionary *value;
++	CFPropertyListRef old;
++	Boolean ok;
++
++	if (store == NULL) {
++		printf("net_test: rank: no dynamic store: %s\n", SCErrorString(SCError()));
++		return;
++	}
++	old = SCDynamicStoreCopyValue(store, (__bridge CFStringRef)key);
++	value = old != NULL && CFGetTypeID(old) == CFDictionaryGetTypeID() ?
++	    [(__bridge NSDictionary *)old mutableCopy] : [NSMutableDictionary dictionary];
++	if (old != NULL) {
++		CFRelease(old);
++	}
++	value[@"PrimaryRank"] = @"Last";        /* (kSCPropNetServicePrimaryRank = kSCValNetServicePrimaryRankLast) */
++	ok = SCDynamicStoreSetValue(store, (__bridge CFStringRef)key, (__bridge CFDictionaryRef)value);
++	printf("net_test: rank: mobile data's service %s ranked Last (Wi-Fi first): %s\n", service_id,
++	    ok ? "done" : SCErrorString(SCError()));
++	CFRelease(store);
++}
++
+ static void
+ dhcp(const char *interface)
+ {
+@@ -238,6 +285,7 @@ dhcp(const char *interface)
+ 		printf("net_test: dhcp: configd's IPConfiguration is not there: %#x\n", result);
+ 		return;
+ 	}
++	dhcp_server = server;
+ 	memset(&message, 0, sizeof(message));
+ 	message.request.head.msgh_bits = MACH_MSGH_BITS_COMPLEX | MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE);
+ 	message.request.head.msgh_size = sizeof(message.request);
+@@ -265,6 +313,9 @@ dhcp(const char *interface)
+ 		message.reply.service[sizeof(message.reply.service) - 1] = 0;
+ 		printf("net_test: dhcp: IPConfiguration says of \"setservice %s DHCP\": %d (%s), service %s\n", interface, status,
+ 		    status >= 0 && status < 8 ? statuses[status] : "?", message.reply.service);
++		if (status == 0 && strcmp(interface, "en1") == 0 && message.reply.service[0] != 0) {
++			rank_last(message.reply.service);
++		}
+ 	}
+ }
+ 
+@@ -421,7 +472,7 @@ wifi(void)
+ 		return;
+ 	}
+ 	for (const char *word = strtok(arguments, " "); word != NULL; word = strtok(NULL, " ")) {
+-		wanted |= strcmp(word, "wifi=1") == 0;
++		wanted |= strcmp(word, "wifi=1") == 0 || strcmp(word, "nw=1") == 0;     /* (nw=1: popsicle's radio) */
+ 	}
+ 	if (!wanted) {
+ 		return;
+@@ -460,224 +511,85 @@ wifi(void)
+ 	dhcp("en0");
+ }
+ 
+-/* ---- watch ------------------------------------------------------------------------------------------ */
+-
+-static double watch_start;
+-
++/*
++ * (2026-11-14) mobile data: en1 is the modem's packets through the IPA (bsd/dev/hakios.cell.c), an interface with no IOKit
++ * object, so configd makes no service of it. With mpss=1 among the kernel's arguments: wait for en1 (it appears once the
++ * IPA's data path is up, ~20-60 s in), then ask IPConfiguration for DHCP on it -- the kernel answers with the data
++ * session's address, router and DNS as soon as the session is up, and configd then routes and resolves through it.
++ */
+ static void
+-watch_changed(SCDynamicStoreRef session, CFArrayRef keys, void *info)
++cell(void)
+ {
+-	for (CFIndex i = 0; i < CFArrayGetCount(keys); i++) {
+-		NSString *key = (__bridge NSString *)CFArrayGetValueAtIndex(keys, i);
+-		id value = CFBridgingRelease(SCDynamicStoreCopyValue(session, (__bridge CFStringRef)key));
+-		NSString *names = [value isKindOfClass:NSDictionary.class] ?
+-		    [[[(NSDictionary *)value allKeys] sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@" "] : @"";
++	char arguments[1024] = "";
++	size_t size = sizeof(arguments) - 1;
++	double start = seconds();
++	bool wanted = false, there = false;
+ 
+-		printf("net_test: watch +%.2f s: %s %s%s%s\n", seconds() - watch_start, key.UTF8String, value ? "set" : "REMOVED",
+-		    value ? ": " : "", names.UTF8String);
++	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0) {
++		return;
+ 	}
+-}
+-
+-static void
+-watch(double limit)
+-{
+-	SCDynamicStoreRef session = SCDynamicStoreCreate(NULL, CFSTR("net_test watch"), (void *)watch_changed, NULL);
+-	NSArray *patterns = @[ @"State:/Network/Service/[^/]+/IPv4", @"State:/Network/Interface/en0/.*", @"State:/Network/Global/IPv4" ];
+-	CFRunLoopSourceRef source;
+-
+-	if (session == NULL || !SCDynamicStoreSetNotificationKeys(session, NULL, (__bridge CFArrayRef)patterns) ||
+-	    (source = SCDynamicStoreCreateRunLoopSource(NULL, session, 0)) == NULL) {
+-		printf("net_test: watch: no session with configd\n");
++	for (const char *word = strtok(arguments, " "); word != NULL; word = strtok(NULL, " ")) {
++		wanted |= strcmp(word, "modem=1") == 0 || strcmp(word, "mpss=1") == 0 || strcmp(word, "cell=1") == 0;
++	}
++	if (!wanted) {
+ 		return;
+ 	}
+-	watch_start = seconds();
+-	printf("net_test: watch: for %.0f s\n", limit);
+-	CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopDefaultMode);
+-	CFRunLoopRunInMode(kCFRunLoopDefaultMode, limit, false);
+-	CFRunLoopRemoveSource(CFRunLoopGetCurrent(), source, kCFRunLoopDefaultMode);
+-	CFRelease(source);
+-	CFRelease(session);
+-}
+-
+-/* ---- wrongjoin --------------------------------------------------------------------------------------- */
+-
+-struct apple80211req {
+-	char name[16];
+-	int32_t type, value;
+-	uint32_t length;
+-	void *data __attribute__((aligned(8)));
+-};
+-
+-#define SIOCSA80211     0x802869c8u
+-#define SIOCGA80211     0xc02869c9u
+-
+-static void
+-wrongjoin(void)
+-{
+-	static const char wrong[] = "not-the-passphrase-0";     /* (a passphrase nobody has: the test is that it fails) */
+-	uint8_t ssid[32], assoc[592];
+-	struct apple80211req request = { .name = "en0" };
+-	int s = socket(AF_INET, SOCK_DGRAM, 0);
+-	double start;
+-	uint32_t length;
+-
+-	request.type = 1;
+-	request.length = sizeof(ssid);
+-	request.data = ssid;
+-	if (s < 0 || ioctl(s, SIOCGA80211, &request) != 0 || request.length == 0 || request.length > sizeof(ssid)) {
+-		printf("net_test: wrongjoin: no network is joined (or no radio): nothing to try\n");
+-		if (s >= 0) {
+-			close(s);
+-		}
++	while (!(there = if_nametoindex("en1") != 0) && seconds() - start < 300) {
++		usleep(500000);
++	}
++	if (!there) {
++		printf("net_test: cell: no en1 after %.0f s: the IPA's data path has not come up\n", seconds() - start);
+ 		return;
+ 	}
+-	length = request.length;
+-	/* the layout of Darwin 16.5 (bsd/dev/board/apple80211.c of the kernel): version, mode, authentication lower and
+-	 * upper, the name's length and the name, the access point (none: any), the key's version, length and kind (10:
+-	 * a passphrase as typed), the key */
+-	memset(assoc, 0, sizeof(assoc));
+-	*(uint32_t *)(assoc + 0x00) = 1;
+-	*(uint16_t *)(assoc + 0x04) = 1;
+-	*(uint16_t *)(assoc + 0x06) = 1;
+-	*(uint16_t *)(assoc + 0x08) = 8;
+-	*(uint32_t *)(assoc + 0x0c) = length;
+-	memcpy(assoc + 0x10, ssid, length);
+-	*(uint32_t *)(assoc + 0x38) = 1;
+-	*(uint32_t *)(assoc + 0x3c) = sizeof(wrong) - 1;
+-	*(uint32_t *)(assoc + 0x40) = 10;
+-	memcpy(assoc + 0x48, wrong, sizeof(wrong) - 1);
+-	memset(&request, 0, sizeof(request));
+-	strlcpy(request.name, "en0", sizeof(request.name));
+-	request.type = 20;
+-	request.length = sizeof(assoc);
+-	request.data = assoc;
+-	start = seconds();
+-	if (ioctl(s, SIOCSA80211, &request) != 0) {
+-		printf("net_test: wrongjoin: the kernel refuses the request: %s\n", strerror(errno));
+-		close(s);
++	printf("net_test: cell: en1 is there after %.1f s: DHCP asked for (the kernel answers once the data session is up)\n",
++	    seconds() - start);
++	dhcp("en1");
++	/*
++	 * (11-26) configd ended (jetsam's idle exit, 03:55:52) and with it en1's service: mobile data stopped for the rest of the run.
++	 * So: told when the port of configd's IPConfiguration dies (a dead-name notification), wait for the next configd (launchd
++	 * starts it again: KeepAlive, root26-darwin.sh), and ask it for en1 again. For the whole run; at most once every 5 s.
++	 */
++	mach_port_t notify = MACH_PORT_NULL;
++	if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &notify) != KERN_SUCCESS) {
+ 		return;
+ 	}
+-	printf("net_test: wrongjoin: a join with a wrong passphrase is asked for (a name of %u bytes)\n", length);
+-	for (;;) {
+-		memset(&request, 0, sizeof(request));
+-		strlcpy(request.name, "en0", sizeof(request.name));
+-		request.type = 21;
+-		if (ioctl(s, SIOCGA80211, &request) != 0) {
+-			printf("net_test: wrongjoin: the result cannot be asked for: %s\n", strerror(errno));
+-			break;
++	for (unsigned again = 1;; again++) {
++		mach_port_t previous = MACH_PORT_NULL;
++		struct {
++			mach_msg_header_t head;
++			char body[256];
++		} note;
++
++		if (dhcp_server == MACH_PORT_NULL || mach_port_request_notification(mach_task_self(), dhcp_server, MACH_NOTIFY_DEAD_NAME, 0,
++		    notify, MACH_MSG_TYPE_MAKE_SEND_ONCE, &previous) != KERN_SUCCESS) {
++			printf("net_test: cell: configd's end cannot be watched: en1 is not set up again if it ends\n");
++			return;
+ 		}
+-		if (request.value != 0 || seconds() - start > 60) {
+-			printf("net_test: wrongjoin: the result is %d after %.1f s%s\n", request.value, seconds() - start, request.value == 21 ?
+-			    " (Apple80211's \"invalid PMK\": a wrong passphrase)" : request.value == 0 ? " (NOT OVER)" : "");
+-			break;
++		if (previous != MACH_PORT_NULL) {
++			mach_port_deallocate(mach_task_self(), previous);
+ 		}
+-		usleep(200000);
+-	}
+-	close(s);
+-}
+-
+-/* IF's link address and IPv4 address; false if it has not both */
+-static bool
+-link_and_address(const char *interface, uint8_t mac[6], struct in_addr *address)
+-{
+-	struct ifaddrs *list, *a;
+-	bool have_mac = false, have_address = false;
+-
+-	if (getifaddrs(&list) != 0) {
+-		return false;
+-	}
+-	for (a = list; a != NULL; a = a->ifa_next) {
+-		if (a->ifa_addr == NULL || strcmp(a->ifa_name, interface) != 0) {
+-			continue;
+-		}
+-		if (a->ifa_addr->sa_family == AF_LINK && ((struct sockaddr_dl *)a->ifa_addr)->sdl_alen == 6) {
+-			memcpy(mac, LLADDR((struct sockaddr_dl *)a->ifa_addr), 6);
+-			have_mac = true;
+-		} else if (a->ifa_addr->sa_family == AF_INET && !have_address) {
+-			*address = ((struct sockaddr_in *)a->ifa_addr)->sin_addr;
+-			have_address = true;
++		if (mach_msg(&note.head, MACH_RCV_MSG | MACH_RCV_LARGE, 0, sizeof(note), notify, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL) !=
++		    KERN_SUCCESS) {
++			printf("net_test: cell: the watch on configd failed\n");
++			return;
+ 		}
+-	}
+-	freeifaddrs(list);
+-	return have_mac && have_address;
+-}
+-
+-static void
+-announce(const char *interface, double period)
+-{
+-	struct ifreq request;
+-	unsigned int complete = 1;
+-	unsigned sent = 0;
+-	int bpf = -1;
+-
+-	for (int n = 0; n < 16 && bpf < 0; n++) {
+-		char path[16];
+-
+-		snprintf(path, sizeof(path), "/dev/bpf%d", n);
+-		bpf = open(path, O_WRONLY);
+-	}
+-	memset(&request, 0, sizeof(request));
+-	strlcpy(request.ifr_name, interface, sizeof(request.ifr_name));
+-	if (bpf < 0 || ioctl(bpf, BIOCSETIF, &request) != 0 || ioctl(bpf, BIOCSHDRCMPLT, &complete) != 0) {
+-		printf("net_test: announce %s: no packet filter to send through (%s)\n", interface, strerror(errno));
+-		return;
+-	}
+-	printf("net_test: announce %s: its address to everybody every %.0f s, from now on\n", interface, period);
+-	for (;;) {
+-		uint8_t frame[42], mac[6];
+-		struct in_addr address;
+-
+-		if (link_and_address(interface, mac, &address)) {
+-			memset(frame, 0xff, 6);                         /* to everybody ... */
+-			memcpy(frame + 6, mac, 6);                      /* ... from us: an ARP */
+-			frame[12] = 0x08, frame[13] = 0x06;
+-			frame[14] = 0, frame[15] = 1;                   /* Ethernet's addresses ... */
+-			frame[16] = 0x08, frame[17] = 0;                /* ... for IPv4's */
+-			frame[18] = 6, frame[19] = 4;
+-			frame[20] = 0, frame[21] = 1;                   /* a request, */
+-			memcpy(frame + 22, mac, 6);                     /* from us, */
+-			memcpy(frame + 28, &address, 4);
+-			memset(frame + 32, 0, 6);
+-			memcpy(frame + 38, &address, 4);                /* for our own address: an announcement */
+-			if (write(bpf, frame, sizeof(frame)) == (ssize_t)sizeof(frame) && sent++ == 0) {
+-				printf("net_test: announce %s: the first went out (%s)\n", interface, inet_ntoa(address));
++		mach_port_deallocate(mach_task_self(), dhcp_server);     /* the dead name */
++		dhcp_server = MACH_PORT_NULL;
++		printf("net_test: cell: configd ENDED (%u): en1 asked for again once it is back\n", again);
++		for (double since = seconds(); dhcp_server == MACH_PORT_NULL && seconds() - since < 600;) {
++			sleep(5);
++			if (if_nametoindex("en1") != 0) {
++				dhcp("en1");                                     /* (looks configd up again: launchd starts it if need be) */
+ 			}
+ 		}
+-		usleep((useconds_t)(period * 1e6));
++		if (dhcp_server == MACH_PORT_NULL) {
++			printf("net_test: cell: no configd for 10 min: en1 left as it is\n");
++			return;
++		}
+ 	}
+ }
+ 
+-/*
+- * nwpath SECONDS: what Network.framework says about the path, which is a different question from
+- * SCNetworkReachability's and is the one some frameworks ask before they fetch anything. The App Store's
+- * page engine watches it (JetEngine.NWPathNetworkInquiry.didChangeNotification is posted in the App Store
+- * on this port), and an engine that believes there is no path asks for nothing and leaves "Loading..." on
+- * the screen -- which is the screen this port shows. Said once at the start and again on every change.
+- */
+-static void
+-nwpath(double seconds_to_watch)
+-{
+-	nw_path_monitor_t monitor = nw_path_monitor_create();
+-	static const char *const status_names[] = { "invalid", "satisfied", "unsatisfied", "satisfiable" };
+-
+-	nw_path_monitor_set_queue(monitor, dispatch_get_main_queue());
+-	nw_path_monitor_set_update_handler(monitor, ^(nw_path_t path) {
+-		nw_path_status_t status = nw_path_get_status(path);
+-		const char *name = (unsigned)status < 4 ? status_names[(unsigned)status] : "?";
+-
+-		printf("net_test: nwpath %s (%d): wifi %d, wired %d, cellular %d, loopback %d; "
+-		    "IPv4 %d, IPv6 %d, DNS %d; expensive %d, constrained %d\n", name, (int)status,
+-		    nw_path_uses_interface_type(path, nw_interface_type_wifi),
+-		    nw_path_uses_interface_type(path, nw_interface_type_wired),
+-		    nw_path_uses_interface_type(path, nw_interface_type_cellular),
+-		    nw_path_uses_interface_type(path, nw_interface_type_loopback),
+-		    nw_path_has_ipv4(path), nw_path_has_ipv6(path), nw_path_has_dns(path),
+-		    nw_path_is_expensive(path), nw_path_is_constrained(path));
+-	});
+-	nw_path_monitor_start(monitor);
+-	[[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:seconds_to_watch]];
+-	nw_path_monitor_cancel(monitor);
+-}
++/* ---- name ------------------------------------------------------------------------------------------- */
+ 
+ #define DEFAULT_NAME CFSTR("iPhone")
+ #define PREFS_FILE "/private/var/preferences/SystemConfiguration/preferences.plist"
+@@ -934,6 +846,323 @@ name(void)
+ 	}
+ }
+ 
++/*
++ * (r9, 11-26) namewatch: Settings' renames when lockdownd does not answer. On iOS 27 here lockdownd starts and then stops
++ * answering (its log ends after "data_ark_set ... UseRaptorCerts"), so Settings' SetDeviceName gets no answer.
++ * libhakios-name-settings.dylib (components/name/inject_name_settings.c) then writes the new name into NAME_REQUEST (a file
++ * of the mobile user, 0600, put there by rename) and posts NAME_REQUEST_NOTE; this step (root, rc.jobs) does what lockdownd's
++ * set_device_name does -- configd's ComputerName, and HostName + LocalHostName made of it (dns_label, else "iPhone") --
++ * under configd's preferences lock, removes the file and posts NAME_DONE_NOTE. Only lengths are printed, never the name.
++ * A request left from an earlier boot is removed unread.
++ */
++#include <notify.h>
++#define NAME_REQUEST      "/private/var/mobile/Library/Caches/com.hakios.name-request"
++#define NAME_REQUEST_NOTE "com.hakios.name.request"
++#define NAME_DONE_NOTE    "com.hakios.name.done"
++
++static void
++name_apply(void)
++{
++	char text[1024];
++	struct stat st;
++	ssize_t n;
++	int fd = open(NAME_REQUEST, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
++
++	if (fd < 0) {
++		printf("net_test: namewatch: asked, but no request there (errno %d)\n", errno);
++		return;
++	}
++	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (st.st_uid != 501 && st.st_uid != 0) || st.st_size < 1 ||
++	    st.st_size > 1000) {
++		close(fd);
++		unlink(NAME_REQUEST);
++		printf("net_test: namewatch: request refused (not a small file of the mobile user)\n");
++		return;
++	}
++	n = read(fd, text, sizeof(text) - 1);
++	close(fd);
++	unlink(NAME_REQUEST);
++	CFStringRef raw = n > 0 ? CFStringCreateWithBytes(NULL, (const UInt8 *)text, n, kCFStringEncodingUTF8, false) : NULL;
++	if (raw == NULL) {
++		printf("net_test: namewatch: request refused (not UTF-8)\n");
++		return;
++	}
++	CFMutableStringRef name = CFStringCreateMutableCopy(NULL, 0, raw);
++	CFRelease(raw);
++	CFStringTrimWhitespace(name);
++	CFIndex length = CFStringGetLength(name);
++	if (length < 1 || length > 255) {
++		CFRelease(name);
++		printf("net_test: namewatch: request refused (%ld characters)\n", (long)length);
++		return;
++	}
++	CFStringRef label = dns_label(name);
++	if (label == NULL) {
++		label = CFRetain(DEFAULT_NAME);     /* (as lockdownd: MarketingDeviceFamilyName) */
++	}
++	SCPreferencesRef prefs = SCPreferencesCreate(NULL, CFSTR("net_test namewatch"), NULL);
++	bool ok = false;
++	int error = 0;
++	if (prefs != NULL && SCPreferencesLock(prefs, TRUE)) {
++		ok = SCPreferencesSetComputerName(prefs, name, kCFStringEncodingUTF8) && SCPreferencesSetHostName(prefs, label) &&
++		    SCPreferencesSetLocalHostName(prefs, label) && SCPreferencesCommitChanges(prefs) && SCPreferencesApplyChanges(prefs);
++		error = ok ? 0 : SCError();
++		SCPreferencesUnlock(prefs);
++	} else {
++		error = SCError();
++	}
++	if (prefs != NULL) {
++		CFRelease(prefs);
++	}
++	CFIndex label_length = CFStringGetLength(label);
++	CFRelease(label);
++	CFRelease(name);
++	if (ok) {
++		printf("net_test: namewatch: the name (%ld characters) set: configd's ComputerName, HostName and LocalHostName "
++		    "(%ld characters)\n", (long)length, (long)label_length);
++		notify_post(NAME_DONE_NOTE);
++	} else {
++		printf("net_test: namewatch: the name could not be set (SCError %d)\n", error);
++	}
++}
++
++static void
++namewatch(void)
++{
++	int token;
++
++	if (unlink(NAME_REQUEST) == 0) {
++		printf("net_test: namewatch: a request from before this boot removed unread\n");
++	}
++	if (notify_register_dispatch(NAME_REQUEST_NOTE, &token, dispatch_get_main_queue(), ^(int t) {
++		(void)t;
++		name_apply();
++	}) != NOTIFY_STATUS_OK) {
++		printf("net_test: namewatch: cannot listen for %s\n", NAME_REQUEST_NOTE);
++		return;
++	}
++	printf("net_test: namewatch: waiting for Settings' renames (%s)\n", NAME_REQUEST_NOTE);
++	dispatch_main();
++}
++
++/* ---- watch ------------------------------------------------------------------------------------------ */
++
++static double watch_start;
++
++static void
++watch_changed(SCDynamicStoreRef session, CFArrayRef keys, void *info)
++{
++	for (CFIndex i = 0; i < CFArrayGetCount(keys); i++) {
++		NSString *key = (__bridge NSString *)CFArrayGetValueAtIndex(keys, i);
++		id value = CFBridgingRelease(SCDynamicStoreCopyValue(session, (__bridge CFStringRef)key));
++		NSString *names = [value isKindOfClass:NSDictionary.class] ?
++		    [[[(NSDictionary *)value allKeys] sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@" "] : @"";
++
++		printf("net_test: watch +%.2f s: %s %s%s%s\n", seconds() - watch_start, key.UTF8String, value ? "set" : "REMOVED",
++		    value ? ": " : "", names.UTF8String);
++	}
++}
++
++static void
++watch(double limit)
++{
++	SCDynamicStoreRef session = SCDynamicStoreCreate(NULL, CFSTR("net_test watch"), (void *)watch_changed, NULL);
++	NSArray *patterns = @[ @"State:/Network/Service/[^/]+/IPv4", @"State:/Network/Interface/en0/.*", @"State:/Network/Global/IPv4" ];
++	CFRunLoopSourceRef source;
++
++	if (session == NULL || !SCDynamicStoreSetNotificationKeys(session, NULL, (__bridge CFArrayRef)patterns) ||
++	    (source = SCDynamicStoreCreateRunLoopSource(NULL, session, 0)) == NULL) {
++		printf("net_test: watch: no session with configd\n");
++		return;
++	}
++	watch_start = seconds();
++	printf("net_test: watch: for %.0f s\n", limit);
++	CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopDefaultMode);
++	CFRunLoopRunInMode(kCFRunLoopDefaultMode, limit, false);
++	CFRunLoopRemoveSource(CFRunLoopGetCurrent(), source, kCFRunLoopDefaultMode);
++	CFRelease(source);
++	CFRelease(session);
++}
++
++/* ---- wrongjoin --------------------------------------------------------------------------------------- */
++
++struct apple80211req {
++	char name[16];
++	int32_t type, value;
++	uint32_t length;
++	void *data __attribute__((aligned(8)));
++};
++
++#define SIOCSA80211     0x802869c8u
++#define SIOCGA80211     0xc02869c9u
++
++static void
++wrongjoin(void)
++{
++	static const char wrong[] = "not-the-passphrase-0";     /* (a passphrase nobody has: the test is that it fails) */
++	uint8_t ssid[32], assoc[592];
++	struct apple80211req request = { .name = "en0" };
++	int s = socket(AF_INET, SOCK_DGRAM, 0);
++	double start;
++	uint32_t length;
++
++	request.type = 1;
++	request.length = sizeof(ssid);
++	request.data = ssid;
++	if (s < 0 || ioctl(s, SIOCGA80211, &request) != 0 || request.length == 0 || request.length > sizeof(ssid)) {
++		printf("net_test: wrongjoin: no network is joined (or no radio): nothing to try\n");
++		if (s >= 0) {
++			close(s);
++		}
++		return;
++	}
++	length = request.length;
++	/* the layout of Darwin 16.5 (bsd/dev/board/apple80211.c of the kernel): version, mode, authentication lower and
++	 * upper, the name's length and the name, the access point (none: any), the key's version, length and kind (10:
++	 * a passphrase as typed), the key */
++	memset(assoc, 0, sizeof(assoc));
++	*(uint32_t *)(assoc + 0x00) = 1;
++	*(uint16_t *)(assoc + 0x04) = 1;
++	*(uint16_t *)(assoc + 0x06) = 1;
++	*(uint16_t *)(assoc + 0x08) = 8;
++	*(uint32_t *)(assoc + 0x0c) = length;
++	memcpy(assoc + 0x10, ssid, length);
++	*(uint32_t *)(assoc + 0x38) = 1;
++	*(uint32_t *)(assoc + 0x3c) = sizeof(wrong) - 1;
++	*(uint32_t *)(assoc + 0x40) = 10;
++	memcpy(assoc + 0x48, wrong, sizeof(wrong) - 1);
++	memset(&request, 0, sizeof(request));
++	strlcpy(request.name, "en0", sizeof(request.name));
++	request.type = 20;
++	request.length = sizeof(assoc);
++	request.data = assoc;
++	start = seconds();
++	if (ioctl(s, SIOCSA80211, &request) != 0) {
++		printf("net_test: wrongjoin: the kernel refuses the request: %s\n", strerror(errno));
++		close(s);
++		return;
++	}
++	printf("net_test: wrongjoin: a join with a wrong passphrase is asked for (a name of %u bytes)\n", length);
++	for (;;) {
++		memset(&request, 0, sizeof(request));
++		strlcpy(request.name, "en0", sizeof(request.name));
++		request.type = 21;
++		if (ioctl(s, SIOCGA80211, &request) != 0) {
++			printf("net_test: wrongjoin: the result cannot be asked for: %s\n", strerror(errno));
++			break;
++		}
++		if (request.value != 0 || seconds() - start > 60) {
++			printf("net_test: wrongjoin: the result is %d after %.1f s%s\n", request.value, seconds() - start, request.value == 21 ?
++			    " (Apple80211's \"invalid PMK\": a wrong passphrase)" : request.value == 0 ? " (NOT OVER)" : "");
++			break;
++		}
++		usleep(200000);
++	}
++	close(s);
++}
++
++/* IF's link address and IPv4 address; false if it has not both */
++static bool
++link_and_address(const char *interface, uint8_t mac[6], struct in_addr *address)
++{
++	struct ifaddrs *list, *a;
++	bool have_mac = false, have_address = false;
++
++	if (getifaddrs(&list) != 0) {
++		return false;
++	}
++	for (a = list; a != NULL; a = a->ifa_next) {
++		if (a->ifa_addr == NULL || strcmp(a->ifa_name, interface) != 0) {
++			continue;
++		}
++		if (a->ifa_addr->sa_family == AF_LINK && ((struct sockaddr_dl *)a->ifa_addr)->sdl_alen == 6) {
++			memcpy(mac, LLADDR((struct sockaddr_dl *)a->ifa_addr), 6);
++			have_mac = true;
++		} else if (a->ifa_addr->sa_family == AF_INET && !have_address) {
++			*address = ((struct sockaddr_in *)a->ifa_addr)->sin_addr;
++			have_address = true;
++		}
++	}
++	freeifaddrs(list);
++	return have_mac && have_address;
++}
++
++static void
++announce(const char *interface, double period)
++{
++	struct ifreq request;
++	unsigned int complete = 1;
++	unsigned sent = 0;
++	int bpf = -1;
++
++	for (int n = 0; n < 16 && bpf < 0; n++) {
++		char path[16];
++
++		snprintf(path, sizeof(path), "/dev/bpf%d", n);
++		bpf = open(path, O_WRONLY);
++	}
++	memset(&request, 0, sizeof(request));
++	strlcpy(request.ifr_name, interface, sizeof(request.ifr_name));
++	if (bpf < 0 || ioctl(bpf, BIOCSETIF, &request) != 0 || ioctl(bpf, BIOCSHDRCMPLT, &complete) != 0) {
++		printf("net_test: announce %s: no packet filter to send through (%s)\n", interface, strerror(errno));
++		return;
++	}
++	printf("net_test: announce %s: its address to everybody every %.0f s, from now on\n", interface, period);
++	for (;;) {
++		uint8_t frame[42], mac[6];
++		struct in_addr address;
++
++		if (link_and_address(interface, mac, &address)) {
++			memset(frame, 0xff, 6);                         /* to everybody ... */
++			memcpy(frame + 6, mac, 6);                      /* ... from us: an ARP */
++			frame[12] = 0x08, frame[13] = 0x06;
++			frame[14] = 0, frame[15] = 1;                   /* Ethernet's addresses ... */
++			frame[16] = 0x08, frame[17] = 0;                /* ... for IPv4's */
++			frame[18] = 6, frame[19] = 4;
++			frame[20] = 0, frame[21] = 1;                   /* a request, */
++			memcpy(frame + 22, mac, 6);                     /* from us, */
++			memcpy(frame + 28, &address, 4);
++			memset(frame + 32, 0, 6);
++			memcpy(frame + 38, &address, 4);                /* for our own address: an announcement */
++			if (write(bpf, frame, sizeof(frame)) == (ssize_t)sizeof(frame) && sent++ == 0) {
++				printf("net_test: announce %s: the first went out (%s)\n", interface, inet_ntoa(address));
++			}
++		}
++		usleep((useconds_t)(period * 1e6));
++	}
++}
++
++/*
++ * nwpath SECONDS: what Network.framework says about the path, which is a different question from
++ * SCNetworkReachability's and is the one some frameworks ask before they fetch anything. The App Store's
++ * page engine watches it (JetEngine.NWPathNetworkInquiry.didChangeNotification is posted in the App Store
++ * on this port), and an engine that believes there is no path asks for nothing and leaves "Loading..." on
++ * the screen -- which is the screen this port shows. Said once at the start and again on every change.
++ */
++static void
++nwpath(double seconds_to_watch)
++{
++	nw_path_monitor_t monitor = nw_path_monitor_create();
++	static const char *const status_names[] = { "invalid", "satisfied", "unsatisfied", "satisfiable" };
++
++	nw_path_monitor_set_queue(monitor, dispatch_get_main_queue());
++	nw_path_monitor_set_update_handler(monitor, ^(nw_path_t path) {
++		nw_path_status_t status = nw_path_get_status(path);
++		const char *name = (unsigned)status < 4 ? status_names[(unsigned)status] : "?";
++
++		printf("net_test: nwpath %s (%d): wifi %d, wired %d, cellular %d, loopback %d; "
++		    "IPv4 %d, IPv6 %d, DNS %d; expensive %d, constrained %d\n", name, (int)status,
++		    nw_path_uses_interface_type(path, nw_interface_type_wifi),
++		    nw_path_uses_interface_type(path, nw_interface_type_wired),
++		    nw_path_uses_interface_type(path, nw_interface_type_cellular),
++		    nw_path_uses_interface_type(path, nw_interface_type_loopback),
++		    nw_path_has_ipv4(path), nw_path_has_ipv6(path), nw_path_has_dns(path),
++		    nw_path_is_expensive(path), nw_path_is_constrained(path));
++	});
++	nw_path_monitor_start(monitor);
++	[[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:seconds_to_watch]];
++	nw_path_monitor_cancel(monitor);
++}
+ 
+ int
+ main(int argc, char **argv)
+@@ -974,8 +1203,12 @@ main(int argc, char **argv)
+ 				usleep((useconds_t)(atof(argv[++i]) * 1e6));
+ 			} else if (strcmp(step, "wifi") == 0) {
+ 				wifi();
++			} else if (strcmp(step, "cell") == 0) {
++				cell();
+ 			} else if (strcmp(step, "name") == 0) {
+ 				name();
++			} else if (strcmp(step, "namewatch") == 0) {
++				namewatch();
+ 			} else if (strcmp(step, "watch") == 0 && i + 1 < argc) {
+ 				watch(atof(argv[++i]));
+ 			} else if (strcmp(step, "announce") == 0 && i + 2 < argc) {
