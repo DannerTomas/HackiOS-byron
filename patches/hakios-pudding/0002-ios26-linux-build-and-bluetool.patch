@@ -30,10 +30,76 @@ index a0bd9e4..ebf70b9 100644
  +      prim_mode = hakios_prim;
  +   else if (hakios_blend_prim >= 0 && ctx->blend && fd6_blend_stateobj(ctx->blend)->reads_dest)
 diff --git a/darwin/tools/mkimage26.py b/darwin/tools/mkimage26.py
-index 0872aee..cc84c26 100644
+index 0872aee..ed6e649 100644
 --- a/darwin/tools/mkimage26.py
 +++ b/darwin/tools/mkimage26.py
-@@ -481,6 +481,12 @@ def main():
+@@ -136,8 +136,20 @@ def trim_emoji():
+     os.replace(tmp, path)       # the file in WORK is a hard link to the rootfs: replaced, not written through
+ 
+ 
++_sel_mod = []
++
++
++def sel_mod():
++    if not _sel_mod:
++        spec = importlib.util.spec_from_file_location('sel', HERE + '/select-system.py')
++        m = importlib.util.module_from_spec(spec)
++        spec.loader.exec_module(m)
++        _sel_mod.append(m)
++    return _sel_mod[0]
++
++
+ def trim_loctable(src, dst):
+-    """a .loctable with only the English and Base localizations (and its Loc* keys); False if it is not one"""
++    """a .loctable with only kept localizations (en + zh, plus ~iphone/-iphoneos and Loc* keys); False if not one"""
+     import plistlib
+     try:
+         with open(src, 'rb') as f:
+@@ -146,7 +158,7 @@ def trim_loctable(src, dst):
+         return False
+     if not isinstance(table, dict):
+         return False
+-    kept = {k: v for k, v in table.items() if k in LOCTABLE_KEEP or k.startswith('Loc')}
++    kept = {k: v for k, v in table.items() if k.startswith('Loc') or sel_mod().language_kept(k)}
+     with open(dst, 'wb') as f:
+         plistlib.dump(kept, f, fmt=plistlib.FMT_BINARY)
+     shutil.copystat(src, dst)
+@@ -244,11 +256,10 @@ def english_lprojs():
+     SpringBoard's low battery alert said LOW_BATT_TITLE, ENABLE_LOW_POWER and CLOSE (select-system.py made
+     them for 16.5's image: KEEP_LANG).
+     """
+-    keep = ('en', 'Base', 'English', 'en_US', 'en_GB')
+     made = 0
+     for dp, dn, fns in os.walk(ROOT):
+         for name in dn:
+-            if not name.endswith('.lproj') or name[:-len('.lproj')] not in keep:
++            if not name.endswith('.lproj') or not sel_mod().language_kept(name[:-len('.lproj')]):
+                 continue
+             full = os.path.join(dp, name)
+             if os.path.islink(full):
+@@ -269,6 +280,7 @@ def english_lprojs():
+ def links(minimal):
+     """the symbolic links of the root filesystem (all of them: they cost nothing)"""
+     out = []
++    hosts = tuple(sorted({ROOT.rstrip('/') + '/', os.path.realpath(ROOT) + '/'}))
+     for dp, dn, fns in os.walk(ROOT):
+         for name in dn + fns:
+             full = os.path.join(dp, name)
+@@ -276,7 +288,12 @@ def links(minimal):
+                 rel = full[len(ROOT) + 1:]
+                 if minimal and '/' in rel and not rel.startswith(('usr/lib/', 'System/Library/Frameworks/')):
+                     continue
+-                out.append((rel, os.readlink(full)))
++                target = os.readlink(full)
++                for host in hosts:
++                    if target.startswith(host):
++                        target = target[len(host) - 1:]
++                        break
++                out.append((rel, target))
+     return out
+ 
+ 
+@@ -481,6 +498,12 @@ def main():
      if not os.path.lexists(hal):
          os.makedirs(os.path.dirname(hal), exist_ok=True)
          os.symlink('/hakios/lib/HakiosAudio.driver', hal)

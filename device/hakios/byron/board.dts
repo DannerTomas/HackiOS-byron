@@ -140,7 +140,6 @@
 		cpus = <8>;
 		bootargs = "launchd_unsecure_cache=1", "small_cores_after=0", "fb_hz=120", "fbwidth=0", "fbheight=0", "fbscale=3",
 		    "scmi_perf=3", "ddr=0", "gpu=1", "gpu_perf_max=11", "metal=1", "metal_profile=1", "metal_procs=backboardd",
-		    "vm_compression_limit=65536",
 		    "wifi=0", "pcie_wifi=0", "bt=0", "cpufreq=0", "adsp=0", "modem=0", "sound=0", "mic=0",
 		    "speaker_probe=0", "cam=0", "cam8850=0", "haptic=0", "sensors=0",
 		    "backlight=0", "battery=0", "buttons=1", "touchscreen=1";

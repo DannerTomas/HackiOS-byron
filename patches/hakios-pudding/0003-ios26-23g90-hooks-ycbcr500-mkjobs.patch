@@ -201,7 +201,7 @@ index 2b2e628..0b58396 100644
  		for (unsigned i = 0; i < sizeof(places) / sizeof(places[0]); i++) {
  			IORegistryEntry * node = IORegistryEntry::fromPath(places[i][0], gIODTPlane);
 diff --git a/userland/userland/mkjobs.py b/userland/userland/mkjobs.py
-index db5c02a..39d2e62 100755
+index db5c02a..5c6ffe9 100755
 --- a/userland/userland/mkjobs.py
 +++ b/userland/userland/mkjobs.py
 @@ -229,7 +229,12 @@ DENY = ('watchdog', 'CommCenter', 'wifi', 'WiFi', 'bluetooth', 'BTServer', 'loca
@@ -218,6 +218,15 @@ index db5c02a..39d2e62 100755
      # (bluetoothd is allowed: with it denied, audiomxd looked up com.apple.bluetooth.xpc and
      # com.apple.BTAudioHALPlugin.xpc some 16000 times a second, all session long, and the home screen crawled;
      # syncdefaultsd and osanalyticshelper out again: 32 and 39 crashes in four minutes)
+@@ -241,7 +246,7 @@ if os.path.basename(os.environ.get('DARWIN_FW', '').rstrip('/')).startswith('dar
+             # (com.apple.PerfPowerServices -- the power log -- spun one core at 100 % from boot to the end of
+             # every run, saying nothing (cputop: 4.9 s of CPU in every 5 s), with the cores at 102-105 C; only Settings >
+             # Battery's charts miss it. ALLOW=PerfPowerServices to have it back.)
+-            'PerfPowerServices')
++            'PerfPowerServices', 'suggestd')
+ 
+ # ALLOW="word ..." in the environment lets jobs through that DENY would stop: for trying one out
+ DENY = tuple(word for word in DENY if word not in os.environ.get('ALLOW', '').split())
 diff --git a/userland/userland/src/inject_sb.c b/userland/userland/src/inject_sb.c
 index c8d01ff..d3a3735 100644
 --- a/userland/userland/src/inject_sb.c

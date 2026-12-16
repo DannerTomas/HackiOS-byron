@@ -1,0 +1,1040 @@
+diff --git a/darwin/tools/select-system.py b/darwin/tools/select-system.py
+index 9d1262f..41d0d53 100755
+--- a/darwin/tools/select-system.py
++++ b/darwin/tools/select-system.py
+@@ -33,6 +33,7 @@ The whole root is 7.9 GB and the kernel on the phone has about 4 GB of RAM for e
+     for all languages: they are how CoreFoundation knows which languages a bundle has, and
+     without them every string comes out as its key.
+ """
++import os
+ import re
+ import stat
+ import sys
+@@ -65,7 +66,7 @@ DATA_FRAMEWORKS = tuple(f'System/Library/{name}.framework/' for name in (
+ SKIP_APP_EXT = ('.mov', '.mp4', '.m4a', '.caf', '.wav', '.heic', '.aiff', '.metallib', '.scnz', '.usdz')
+ # pictures the user interface is drawn with: small images, and asset catalogs up to this size
+ # (the one with all the SF Symbols alone is 170 MB and is left out)
+-MAX_ASSET_CATALOG = 4 << 20
++MAX_ASSET_CATALOG = 32 << 20
+ # fonts: all but the very big ones; those two -- the colour emoji, 130 MB, and PingFang, the Chinese faces, 74 MB --
+ # are taken and made smaller after extraction (unpack.sh, ../tools/font_trim.py): the emoji without their biggest
+ # bitmaps (59 MB), PingFang with the regular and semibold faces for simplified, traditional and Hong Kong Chinese,
+@@ -74,6 +75,8 @@ MAX_ASSET_CATALOG = 4 << 20
+ MAX_FONT = 25 << 20
+ TRIMMED_FONTS = ('System/Library/Fonts/CoreAddition/AppleColorEmoji-160px.ttc',
+                  'System/Library/Fonts/LanguageSupport/PingFang.ttc')
++CJK_FONTS = ('System/Library/PrivateFrameworks/FontServices.framework/CorePrivate/PingFangUI.ttc',)
++WHOLE_MODELS = ('System/Library/PrivateFrameworks/MCCKitCategorization.framework/BlackPearlAssets/',)
+ # string tables hold every language; the biggest (Shortcuts' actions, Home) are 5-12 MB
+ MAX_STRING_TABLE = 16 << 20
+ # applications waiting here to be installed by the first boot go to /Applications instead
+@@ -101,7 +104,51 @@ BIG_PROGRAM = 10 << 20           # daemons bigger than this (locationd, lskdd, .
+ AUDIO = ('Library/Audio/Plug-Ins/', 'Library/Audio/Tunings/',
+          'System/Library/Audio/UISounds/')
+ SKIP_AUDIO = ('System/Library/Audio/UISounds/nano/',)
+-KEEP_LANG = ('en', 'Base', 'English', 'en_US', 'en_GB')
++DEFAULT_LANGUAGES = 'en zh'
++LANGUAGE_FAMILY = {'zh': ('zh', 'yue')}
++PLATFORMS = ('iphoneos', 'macos', 'osx', 'visionos', 'xros', 'watchos', 'tvos', 'appletvos')
++LINGUISTIC = 'System/Library/LinguisticData/'
++TOKENIZER = 'usr/share/tokenizer/'
++_kept = []
++
++
++def kept_languages():
++    if not _kept:
++        words = [w for w in re.split(r'[\s,]+', os.environ.get('LANGUAGES', DEFAULT_LANGUAGES)) if w]
++        if 'all' in words:
++            _kept.append(None)
++        else:
++            _kept.append(frozenset({'en'}.union(*(LANGUAGE_FAMILY.get(w, (w,)) for w in words))))
++    return _kept[0]
++
++
++def language_kept(name):
++    kept = kept_languages()
++    lang = name.split('~')[0]
++    parts = lang.split('-')
++    if len(parts) > 1 and parts[-1] in PLATFORMS:
++        if parts[-1] != 'iphoneos':
++            return False
++        lang = '-'.join(parts[:-1])
++    if kept is None or lang in ('Base', 'English'):
++        return True
++    return re.split(r'[-_]', lang)[0] in kept
++
++
++def linguistic_wanted(path):
++    if path.startswith(LINGUISTIC):
++        rest = path[len(LINGUISTIC):]
++        top = rest.split('/')[0]
++        bundle = re.fullmatch(r'RequiredAssets_(.+)\.bundle', top)
++        if bundle:
++            # Keep root, en, zh, zh-Hans (skip 65 MB zh-Hant to keep RAM image compact)
++            tag = bundle.group(1)
++            return tag in ('root', 'en', 'zh', 'zh-Hans')
++        if '/' in rest and re.fullmatch(r'[a-z]{2,3}', top):
++            return language_kept(top)
++        return True
++    rest = path[len(TOKENIZER):]
++    return '/' not in rest or language_kept(rest.split('/')[0])
+ 
+ 
+ def entries(listing):
+@@ -142,12 +189,16 @@ def mode_bits(text):
+ 
+ def wanted_file(path, size):
+     lproj = re.search(r'/([^/]+)\.lproj/', path)
+-    if lproj and lproj.group(1) not in KEEP_LANG:
++    if lproj and not language_kept(lproj.group(1)):
+         return False
++    if path.startswith((LINGUISTIC, TOKENIZER)):
++        return linguistic_wanted(path)
+     if path.startswith(AUDIO):
+         return not path.startswith(SKIP_AUDIO) and '.espresso.' not in path
+     if path.startswith(SKIP_PREFIX):
+         return False
++    if path in CJK_FONTS:
++        return True
+     if path.startswith('System/Library/Fonts/'):
+         return size <= MAX_FONT or path in TRIMMED_FONTS
+     if path.startswith(ALL_PICTURES) and path.lower().endswith('.png'):
+@@ -157,6 +208,8 @@ def wanted_file(path, size):
+     if path.startswith(('Applications/', HEALTH)):
+         return not path.lower().endswith(SKIP_APP_EXT) and '.mlmodelc/' not in path
+     if path.startswith(FRAMEWORKS):
++        if path.startswith(WHOLE_MODELS):
++            return True
+         if re.search(r'/(XPCServices|Support|Helpers)/', path):
+             return size <= 32 << 20 and not path.lower().endswith(('.png', '.car', '.loctable', '.caml'))
+         if path.endswith('.car'):
+@@ -199,7 +252,7 @@ def main():
+             lproj = re.search(r'/([^/]+)\.lproj$', path)
+             keep = '/' not in path or path in ('private/var', 'private/tmp', 'private/etc', 'private/preboot',
+                                                'private/xarts', 'private') or \
+-                bool(lproj) and lproj.group(1) in KEEP_LANG and \
++                bool(lproj) and language_kept(lproj.group(1)) and \
+                 (path.startswith(WHOLE) and not path.startswith(SKIP_PREFIX) or
+                  path.startswith(AUDIO) and not path.startswith(SKIP_AUDIO))
+         if keep:
+diff --git a/drivers/board/audio.c b/drivers/board/audio.c
+index c07ab98..d578230 100644
+--- a/drivers/board/audio.c
++++ b/drivers/board/audio.c
+@@ -346,6 +346,109 @@ audio_recording_init(void)
+ 	    rec_fed && fed != 0 ? " (not the microphone's: rec_sound_fed=1 comes first)" : "", size >> 20, loader_sound[0]);
+ }
+ 
++
++/* ---- RAM-only binary outbox (/dev/hakios-outbox -> xnuloader "oem sound") ------------------- */
++extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
++
++static vm_offset_t outbox_mem;
++static uint64_t outbox_size, outbox_end;
++
++static int outbox_open(__unused dev_t d, __unused int f, __unused int t, __unused struct proc *p) { return 0; }
++
++static int
++outbox_close(__unused dev_t d, __unused int f, __unused int t, __unused struct proc *p)
++{
++	if (outbox_mem != 0 && outbox_end > 0) {
++		FlushPoC_DcacheRegion(outbox_mem, (size_t)outbox_end);
++		loader_sound[1] = outbox_end;
++		printf("hakios-outbox: closed with %llu bytes ready for xnuloader oem sound (pa=%#llx)\n",
++		    (unsigned long long)outbox_end, (unsigned long long)loader_sound[0]);
++	}
++	return 0;
++}
++
++static int
++outbox_read(__unused dev_t d, struct uio *uio, __unused int f)
++{
++	int64_t off = uio_offset(uio);
++	user_ssize_t resid = uio_resid(uio);
++
++	if (outbox_mem == 0 || off < 0 || (uint64_t)off >= outbox_size) {
++		return 0;
++	}
++	if (resid <= 0) {
++		return 0;
++	}
++	uint64_t avail = outbox_size - (uint64_t)off;
++	uint64_t n = (uint64_t)resid < avail ? (uint64_t)resid : avail;
++	return uiomove((caddr_t)(outbox_mem + (vm_offset_t)off), (int)n, uio);
++}
++
++static int
++outbox_write(__unused dev_t d, struct uio *uio, __unused int f)
++{
++	int64_t off = uio_offset(uio);
++	user_ssize_t resid = uio_resid(uio);
++
++	if (outbox_mem == 0 || off < 0) {
++		return EINVAL;
++	}
++	if (resid <= 0) {
++		return 0;
++	}
++	if ((uint64_t)off >= outbox_size || (uint64_t)resid > outbox_size - (uint64_t)off) {
++		return ENOSPC;
++	}
++	int err = uiomove((caddr_t)(outbox_mem + (vm_offset_t)off), (int)resid, uio);
++	if (err == 0) {
++		uint64_t end = (uint64_t)off + (uint64_t)resid;
++		if (end > outbox_end) {
++			outbox_end = end;
++			loader_sound[1] = outbox_end;
++		}
++		FlushPoC_DcacheRegion(outbox_mem + (vm_offset_t)off, (size_t)resid);
++	}
++	return err;
++}
++
++static const struct cdevsw outbox_cdevsw = {
++	.d_open = outbox_open, .d_close = outbox_close, .d_read = outbox_read, .d_write = outbox_write,
++	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
++	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
++};
++
++static void
++outbox_init(void)
++{
++	uint32_t mb = 0;
++
++	if (!PE_parse_boot_argn("var_outbox_mb", &mb, sizeof(mb)) || mb == 0) {
++		return;
++	}
++	if (mb > 384u) {
++		mb = 384u;
++	}
++	uint64_t size = (uint64_t)mb << 20;
++	if (kmem_alloc_contig(kernel_map, &outbox_mem, size, PAGE_MASK, 0, 0,
++	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("hakios-outbox: failed to allocate %u MB contiguous RAM\n", mb);
++		outbox_mem = 0;
++		return;
++	}
++	outbox_size = size;
++	outbox_end = 0;
++	loader_sound[0] = kvtophys(outbox_mem);
++	loader_sound[1] = 0;
++	loader_sound[2] = (uint64_t)outbox_mem;
++	int major = cdevsw_add(-1, &outbox_cdevsw);
++	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "hakios-outbox") == NULL) {
++		printf("hakios-outbox: cannot create /dev/hakios-outbox\n");
++		return;
++	}
++	printf("hakios-outbox: %u MB ready at pa=%#llx (retrieve via xnuloader oem sound)\n",
++	    mb, (unsigned long long)loader_sound[0]);
++}
++
+ void
+ hakios_audio_init(void)
+ {
+@@ -357,4 +460,5 @@ hakios_audio_init(void)
+ 	}
+ 	report_call = thread_call_allocate(audio_report, NULL);
+ 	audio_recording_init();
++	outbox_init();
+ }
+diff --git a/fs/ramfs/ramfs.c b/fs/ramfs/ramfs.c
+index 85d8586..562138b 100644
+--- a/fs/ramfs/ramfs.c
++++ b/fs/ramfs/ramfs.c
+@@ -1943,40 +1943,61 @@ ramfs_getxattr(struct vnop_getxattr_args *ap)
+ 	struct ramfs_mount *rm = node->rn_mount;
+ 	struct ramfs_xattr *xa;
+ 	void *copy = NULL;
++	size_t alloc_size = 0;
+ 	size_t size = 0;
+ 	int error = 0;
+ 
+-	lck_mtx_lock(&rm->rm_lock);
+-	xa = ramfs_xattr_find(node, ap->a_name);
+-	if (xa == NULL) {
+-		error = ENOATTR;
+-	} else {
++	for (;;) {
++		lck_mtx_lock(&rm->rm_lock);
++		xa = ramfs_xattr_find(node, ap->a_name);
++		if (xa == NULL) {
++			error = ENOATTR;
++			lck_mtx_unlock(&rm->rm_lock);
++			break;
++		}
+ 		size = xa->rx_size;
+-		if (ap->a_uio != NULL) {
+-			if ((size_t)uio_resid(ap->a_uio) < size) {
+-				error = ERANGE;
+-			} else if (size != 0) {
+-				/* copied out after the lock is dropped: the attribute may be replaced meanwhile */
+-				copy = kalloc_data(size, Z_NOWAIT);
+-				if (copy == NULL) {
+-					error = ENOMEM;
+-				} else {
+-					memcpy(copy, xa->rx_data, size);
+-				}
+-			}
++		if (ap->a_uio == NULL) {
++			lck_mtx_unlock(&rm->rm_lock);
++			break;
++		}
++		if ((size_t)uio_resid(ap->a_uio) < size) {
++			error = ERANGE;
++			lck_mtx_unlock(&rm->rm_lock);
++			break;
++		}
++		if (size == 0) {
++			lck_mtx_unlock(&rm->rm_lock);
++			break;
+ 		}
++		if (size <= alloc_size && copy != NULL) {
++			memcpy(copy, xa->rx_data, size);
++			lck_mtx_unlock(&rm->rm_lock);
++			break;
++		}
++		lck_mtx_unlock(&rm->rm_lock);
++		if (copy != NULL) {
++			kfree_data(copy, alloc_size);
++			copy = NULL;
++			alloc_size = 0;
++		}
++		/* Allocate outside rm_lock with Z_WAITOK to avoid sporadic ENOMEM during var_store restore. */
++		copy = kalloc_data(size, Z_WAITOK);
++		if (copy == NULL) {
++			error = ENOMEM;
++			break;
++		}
++		alloc_size = size;
+ 	}
+-	lck_mtx_unlock(&rm->rm_lock);
+ 
+ 	if (!error) {
+ 		if (ap->a_uio == NULL) {
+ 			*ap->a_size = size;
+-		} else if (copy != NULL) {
++		} else if (size != 0 && copy != NULL) {
+ 			error = uiomove(copy, (int)size, ap->a_uio);
+ 		}
+ 	}
+ 	if (copy != NULL) {
+-		kfree_data(copy, size);
++		kfree_data(copy, alloc_size);
+ 	}
+ 	return error;
+ }
+diff --git a/init/var_store.c b/init/var_store.c
+index 8f4973b..4434e59 100644
+--- a/init/var_store.c
++++ b/init/var_store.c
+@@ -100,6 +100,27 @@ static const char *const SKIP[] = {
+ 	NULL,
+ };
+ 
++/*
++ * Additional bulky runtime bloat skipped ONLY in file_mode (Plan A pre-warmed /private/var seed capture):
++ * keeps LaunchServices, iconscache, SpringBoard legibility cache, container metadata, and ControlCenter
++ * while dropping ~100+ MiB of streams/biome/geoservices/poster/health caches that are regenerated on demand.
++ */
++static const char *const SEED_SKIP[] = {
++	"mobile/Library/DuetExpertCenter",
++	"mobile/Library/Biome",
++	"db/biome",
++	"mobile/Library/Caches/GeoServices",
++	"mobile/Library/Finance",
++	"mobile/Library/Health",
++	"mobile/Library/Application Support/PRBPosterExtensionDataStore",
++	"mobile/Library/Trial",
++	"mobile/Library/Caches/com.apple.CacheDeleteAppContainerCaches",
++	"MobileAsset",
++	"MobileSoftwareUpdate",
++	"dirs_cleaner",
++	NULL,
++};
++
+ /*
+  * And by name, wherever it is: LaunchServices' database (com.apple.LaunchServices-*.csstore, in a data container
+  * whose name is a UUID). 16.5 made it at every boot by walking /Applications, which is how an application put into
+@@ -388,10 +409,13 @@ static off_t stream_limit;              /* the end of the slot: nothing is read
+ static uint32_t stream_crc;
+ static uint64_t entries;
+ 
++static int file_mode;
++static off_t file_limit = 384LL << 20;
++
+ static off_t
+ slot_at(int slot)
+ {
+-	return STORE_AT + (off_t)slot * SLOT_BYTES;
++	return file_mode ? 0 : STORE_AT + (off_t)slot * SLOT_BYTES;
+ }
+ 
+ static int
+@@ -582,7 +606,7 @@ static void
+ stream_start(int slot, uint64_t bytes)
+ {
+ 	at = slot_at(slot) + BLOCK;
+-	stream_limit = slot_at(slot) + SLOT_BYTES;
++	stream_limit = slot_at(slot) + (file_mode ? file_limit : SLOT_BYTES);
+ 	buffered = taken = 0;
+ 	stream_bytes = 0;
+ 	stream_left = bytes;
+@@ -652,6 +676,13 @@ is_skipped(const char *relative)
+ 			return 1;
+ 		}
+ 	}
++	if (file_mode) {
++		for (int i = 0; SEED_SKIP[i] != NULL; i++) {
++			if (strcmp(relative, SEED_SKIP[i]) == 0) {
++				return 1;
++			}
++		}
++	}
+ 	return strcmp(relative, KEYCHAIN) == 0 && !keychain_kept();
+ }
+ 
+@@ -1030,7 +1061,7 @@ pack_tree(const char *relative)
+ 			} else {
+ 				strcpy(child, name);
+ 			}
+-			if (!is_launchservices_store(child)) {
++			if (file_mode || !is_launchservices_store(child)) {
+ 				ok = pack_tree(child);
+ 			}
+ 			path[base] = 0;
+@@ -1169,6 +1200,36 @@ save(void)
+ 
+ /* ---- unpacking ---- */
+ 
++static void
++apply_acl(const char *p)
++{
++	if (acl_size != 0) {
++		chmod_extended(p, KAUTH_UID_NONE, KAUTH_GID_NONE, -1, acl);
++		return;
++	}
++	/* Strip any inherited ACL that the parent directory gave a newly created entry (e.g. com.apple.IconsCache). */
++	struct stat st;
++	static uint8_t probe[256];
++	size_t sz = sizeof(probe);
++	if (lstat_extended(p, &st, probe, &sz) == 0 && sz > 0) {
++		static const struct {
++			uint32_t magic;
++			uint8_t owner[16];
++			uint8_t group[16];
++			uint32_t entrycount;
++			uint32_t flags;
++		} noacl = {
++			0x012cc16du,
++			{ 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0x00, 0x00, 0x00, 0x00 },
++			{ 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0x00, 0x00, 0x00, 0x00 },
++			0xffffffffu,
++			0u
++		};
++		chmod_extended(p, KAUTH_UID_NONE, KAUTH_GID_NONE, -1, &noacl);
++	}
++}
++
++
+ static uint64_t made_dirs, made_files, made_links, made_bytes, short_files, lost_bytes;
+ /*
+  * A belt, after the braces: the memory filesystem no longer answers ENOSPC for want of a page
+@@ -1266,7 +1327,7 @@ unpack_one(int make)
+ 		make = 0;
+ 		skipped_load++;
+ 	}
+-	if (make && is_launchservices_store(relative)) {
++	if (make && !file_mode && is_launchservices_store(relative)) {
+ 		make = 0;
+ 		skipped_load++;
+ 	}
+@@ -1436,7 +1497,7 @@ unpack_one(int make)
+ 		/* its flags wait for ENT_DIRTIME: one of them may be what stops anything being made in it */
+ 		chown(path, (int)e.uid, (int)e.gid);
+ 		chmod(path, (int)e.mode);
+-		if (acl_size != 0) chmod_extended(path, KAUTH_UID_NONE, KAUTH_GID_NONE, -1, acl);
++		apply_acl(path);
+ 		break;
+ 	case ENT_DIRTIME:
+ 		set_times(&e);
+@@ -1455,7 +1516,7 @@ unpack_one(int make)
+ 		}
+ 		chown(path, (int)e.uid, (int)e.gid);
+ 		chmod(path, (int)e.mode);
+-		if (acl_size != 0) chmod_extended(path, KAUTH_UID_NONE, KAUTH_GID_NONE, -1, acl);
++		apply_acl(path);
+ 		set_times(&e);
+ 		if (e.flags != 0) {
+ 			chflags(path, (int)e.flags);
+@@ -1550,6 +1611,108 @@ load(void)
+ 	return 1;
+ }
+ 
++
++static int
++save_file(const char *target)
++{
++	struct head h;
++	static uint8_t block[BLOCK];
++
++	file_mode = 1;
++	already = NULL;
++	fd = open(target, strncmp(target, "/dev/", 5) == 0 ? O_RDWR : (O_RDWR | O_CREAT | O_TRUNC), 0644);
++	if (fd < 0) {
++		printf("var_store: save-file %s: %s\n", target, strerror(errno));
++		return 0;
++	}
++	memset(block, 0, sizeof(block));
++	if (!device_write(0, block, BLOCK)) {
++		close(fd);
++		fd = -1;
++		return 0;
++	}
++	stream_start(0, 0);
++	entries = 0;
++	last_saved_at = 0;
++	changed_entries = changed_bytes = 0;
++	skipped_blocks = written_blocks = 0;
++	arena_used = names_used = unsorted_dirs = 0;
++	memset(links, 0, LINKS * sizeof(*links));
++	skipped_kinds = skipped_big = 0;
++	changed_under = 0;
++	strcpy(path, ROOT);
++	if (!pack_tree("") || !out_flush(1)) {
++		close(fd);
++		fd = -1;
++		return 0;
++	}
++	memset(&h, 0, sizeof(h));
++	memcpy(h.magic, HEAD_MAGIC, sizeof(h.magic));
++	h.version = HEAD_VERSION;
++	h.slot = 0;
++	h.generation = 1;
++	h.bytes = stream_bytes;
++	h.entries = entries;
++	{
++		struct timeval tv = { 0, 0 };
++		gettimeofday(&tv, NULL);
++		h.seconds = (uint64_t)tv.tv_sec;
++	}
++	h.crc = stream_crc ^ 0xffffffffu;
++	h.head_crc = head_checksum(&h);
++	memset(block, 0, sizeof(block));
++	memcpy(block, &h, sizeof(h));
++	int ok = device_write(0, block, BLOCK);
++	close(fd);
++	fd = -1;
++	if (ok) {
++		printf("var_store: save-file %s: %llu entries, %llu bytes (total %llu), crc %08x\n",
++		    target, (unsigned long long)h.entries, (unsigned long long)h.bytes,
++		    (unsigned long long)(BLOCK + ((h.bytes + BLOCK - 1) / BLOCK) * BLOCK), h.crc);
++	}
++	return ok;
++}
++
++static int
++load_file(const char *source)
++{
++	struct head h;
++	struct stat st;
++
++	file_mode = 1;
++	if (stat(source, &st) != 0 || st.st_size < BLOCK) {
++		printf("var_store: load-file %s: unavailable\n", source);
++		return 0;
++	}
++	file_limit = (off_t)((st.st_size + BLOCK - 1) / BLOCK * BLOCK);
++	fd = open(source, O_RDONLY, 0);
++	if (fd < 0) {
++		printf("var_store: load-file %s: %s\n", source, strerror(errno));
++		return 0;
++	}
++	if (!read_head(0, &h)) {
++		printf("var_store: load-file %s: invalid header\n", source);
++		close(fd);
++		fd = -1;
++		return 0;
++	}
++	printf("var_store: seed %s: %llu entries, %llu bytes\n", source,
++	    (unsigned long long)h.entries, (unsigned long long)h.bytes);
++	int ok = pass(&h, 0) && pass(&h, 1);
++	close(fd);
++	fd = -1;
++	if (ok) {
++		if (h.seconds != 0) {
++			struct timeval saved[2] = { { (long)h.seconds, 0 }, { (long)h.seconds, 0 } };
++			utimes(ROOT, saved);
++		}
++		printf("var_store: seed loaded: %llu dirs, %llu files (%llu bytes), %llu links\n",
++		    (unsigned long long)made_dirs, (unsigned long long)made_files,
++		    (unsigned long long)made_bytes, (unsigned long long)made_links);
++	}
++	return ok;
++}
++
+ static void
+ show(void)
+ {
+@@ -1899,6 +2062,26 @@ main(int argc, char **argv, char **envp)
+ 	if (already == MAP_FAILED) {
+ 		already = NULL;
+ 	}
++	if (strcmp(what, "save-file") == 0 && argc > 2) {
++		return save_file(argv[2]) ? 0 : 1;
++	}
++	if (strcmp(what, "load-file") == 0 && argc > 2) {
++		return load_file(argv[2]) ? 0 : 1;
++	}
++	if (strcmp(what, "save-if-outbox") == 0) {
++		struct stat ost;
++		if (stat("/dev/hakios-outbox", &ost) != 0) {
++			return 0;
++		}
++		int wait_s = argc > 2 ? (int)parse_number(argv[2]) : 55;
++		if (wait_s > 0) {
++			printf("var_store: outbox active, waiting %d s for warm /private/var...\n", wait_s);
++			for (int i = 0; i < wait_s; i++) {
++				usleep(1000000u);
++			}
++		}
++		return save_file("/dev/hakios-outbox") ? 0 : 1;
++	}
+ 	if (strcmp(what, "watch") == 0) {
+ 		/* (var_store=new as well: a data volume begun anew this boot, kept from now on -- init did not unpack the store) */
+ 		if (!boot_arg_is("var_store", "1") && !boot_arg_is("var_store", "new")) {
+diff --git a/kernel/patches/0002-platform-arm64.patch b/kernel/patches/0002-platform-arm64.patch
+index 9bceb66..85076fa 100644
+--- a/kernel/patches/0002-platform-arm64.patch
++++ b/kernel/patches/0002-platform-arm64.patch
+@@ -419,7 +419,7 @@ diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+ + * 2 GB device (8 pages); 20 pages cover 8 GB, enough for a boot image of
+ + * several GB next to the kernel.
+ + */
+-+#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 20)
+++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 48)
+  #endif /* defined(ARM_LARGE_MEMORY) */
+  
+  typedef uint64_t tt_entry_t; /* translation table entry type */
+@@ -2064,3 +2064,22 @@ diff --git a/pexpert/pexpert/arm64/boot.h b/pexpert/pexpert/arm64/boot.h
+  
+  /*
+   * Video information..
++diff --git a/osfmk/arm/cpuid.c b/osfmk/arm/cpuid.c
++--- a/osfmk/arm/cpuid.c
+++++ b/osfmk/arm/cpuid.c
++@@ -89,11 +89,12 @@ do_cpuid(void)
++ 	cpuid_cpu_info.value = machine_read_midr();
++ #if (__ARM_ARCH__ == 8)
++ 
++-#if defined(HAS_APPLE_PAC)
+++#if defined(HAS_APPLE_PAC) || defined(__arm64__)
+++	/* hakios: report CPU_SUBTYPE_ARM64E for arm64e iOS 26 userland (MobileGestalt arm64e -> ControlCenter bundles). */
++ 	cpuid_cpu_info.arm_info.arm_arch = CPU_ARCH_ARMv8E;
++-#else /* defined(HAS_APPLE_PAC) */
+++#else /* defined(HAS_APPLE_PAC) || defined(__arm64__) */
++ 	cpuid_cpu_info.arm_info.arm_arch = CPU_ARCH_ARMv8;
++-#endif /* defined(HAS_APPLE_PAC) */
+++#endif /* defined(HAS_APPLE_PAC) || defined(__arm64__) */
++ 
++ #else /* (__ARM_ARCH__ != 8) */
++ #error Unsupported arch
+diff --git a/kernel/patches/0004-mach.patch b/kernel/patches/0004-mach.patch
+index c16ad27..7e806ac 100644
+--- a/kernel/patches/0004-mach.patch
++++ b/kernel/patches/0004-mach.patch
+@@ -588,3 +588,33 @@ diff --git a/osfmk/kern/work_interval.h b/osfmk/kern/work_interval.h
+  extern kern_return_t
+  kern_work_interval_set_workload_id(mach_port_name_t port_name,
+      struct kern_work_interval_workload_id_args *workload_id_args);
++diff --git a/osfmk/kern/ipc_tt.c b/osfmk/kern/ipc_tt.c
++--- a/osfmk/kern/ipc_tt.c
+++++ b/osfmk/kern/ipc_tt.c
++@@ -125,7 +125,8 @@ extern struct proc* current_proc(void);
++ 
++ /* bootarg to create lightweight corpse for thread identity lockdown */
++-TUNABLE(bool, thid_should_crash, "thid_should_crash", true);
+++/* hakios: default false so 3rd-party crash reporters do not hit OS_REASON_GUARD 23; boot-arg thid_should_crash=1 restores. */
+++TUNABLE(bool, thid_should_crash, "thid_should_crash", false);
++ 
++ /*
++  * Entitlement to disallow setting the exception port of task/thread unless you
++  * are being debugged or are setting up the hardened task exception handler
++diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
++--- a/osfmk/kern/zalloc.c
+++++ b/osfmk/kern/zalloc.c
++@@ -172,7 +172,12 @@ ZONE_DEFINE_TYPE(percpu_u64_zone, "percpu.64", uint64_t,
++ #define ZONE_MAP_VA_SIZE        (128ULL << 30)
++ #else
++ #define ZONE_MAP_MAX            (8ULL << 30)
++-#define ZONE_MAP_VA_SIZE        (24ULL << 30)
+++/*
+++ * hakios (byron): 12 GB, not 24. The rest of the kernel's address space is shared by the DATA
+++ * ranges, where every ramfs page of /private/var and every GPU buffer lives; keeping 24 GB of zones
+++ * alongside an 8 GB compressor leaves DATA ranges tight enough to fail kmem_alloc (SIGBUS / panic).
+++ */
+++#define ZONE_MAP_VA_SIZE        (12ULL << 30)
++ #endif
++ 
++ __enum_closed_decl(zm_len_t, uint16_t, {
+diff --git a/kernel/patches/0005-vm.patch b/kernel/patches/0005-vm.patch
+index f397b1f..6a86d56 100644
+--- a/kernel/patches/0005-vm.patch
++++ b/kernel/patches/0005-vm.patch
+@@ -40,6 +40,25 @@ diff --git a/osfmk/mach/shared_region.h b/osfmk/mach/shared_region.h
+  #define SHARED_REGION_NESTING_BASE_ARM64        SHARED_REGION_BASE_ARM64
+  #define SHARED_REGION_NESTING_SIZE_ARM64        SHARED_REGION_SIZE_ARM64
+  #define SHARED_REGION_NESTING_MIN_ARM64         ?
++diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
++--- a/osfmk/vm/vm_compressor.c
+++++ b/osfmk/vm/vm_compressor.c
++@@ -865,6 +865,15 @@ vm_compressor_set_size(void)
++ 	if (vm_compression_limit == 0) {
++ 		compressor_pool_size = max_mem;
++ 	}
+++	/*
+++	 * hakios (byron): at most 8 GB of the kernel's address space for the compressor.
+++	 * Its claim comes out of the same 64 GB as the kmem DATA ranges (every ramfs page of /private/var
+++	 * and every GPU buffer: full = SIGBUS everywhere); capping at 8 GB avoids kmem exhaustion without
+++	 * choking compression with vm_compression_limit=65536 (which caused Jetsam code 0xc storms).
+++	 */
+++	if (compressor_pool_size > (8ULL << 30)) {
+++		compressor_pool_size = 8ULL << 30;
+++	}
++ 
++ #if XNU_TARGET_OS_WATCH
++ 	compressor_pool_multiplier = 2;
+ diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
+ --- a/osfmk/vm/vm_dyld_pager.c
+ +++ b/osfmk/vm/vm_dyld_pager.c
+@@ -140,6 +159,26 @@ diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
+  	case DYLD_CHAINED_PTR_64:
+  		fixupPage64(userVA, contents, link_info, segInfo, pageIndex, false);
+  		break;
++diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
++--- a/osfmk/vm/vm_kern.c
+++++ b/osfmk/vm/vm_kern.c
++@@ -3134,6 +3134,16 @@ kmem_add_extra_claims(struct mach_vm_range km_range)
++ 		.kc_size  = shared_data_range_size,
++ 		.kc_flags = KC_NO_ENTRY,
++ 	};
+++
+++	/* hakios (byron): log the kmem VA layout once at boot (a full DATA range = SIGBUS everywhere) */
+++	printf("hakios: kmem: %llu MB of address space, %llu MB claimed before ptr/data, ptr %llu MB, data %llu + %llu MB\n",
+++	    (unsigned long long)(mach_vm_range_size(&km_range) >> 20), (unsigned long long)(total_claims >> 20),
+++	    (unsigned long long)(ptr_range_size >> 20), (unsigned long long)(data_range_size >> 20),
+++	    (unsigned long long)(shared_data_range_size >> 20));
+++	for (uint32_t i = 0; i < kmem_claim_count; i++) {
+++		printf("hakios: kmem: claim %s %llu MB\n", kmem_claims[i].kc_name,
+++		    (unsigned long long)(kmem_claims[i].kc_size >> 20));
+++	}
++ }
++ 
++ __startup_func
+ diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+ --- a/osfmk/vm/vm_shared_region.c
+ +++ b/osfmk/vm/vm_shared_region.c
+diff --git a/userland/userland/src/net_test.m b/userland/userland/src/net_test.m
+index a9d019e..e632069 100644
+--- a/userland/userland/src/net_test.m
++++ b/userland/userland/src/net_test.m
+@@ -74,6 +74,7 @@
+ #include <sys/ioctl.h>
+ #include <sys/socket.h>
+ #include <unistd.h>
++#include <sys/stat.h>
+ 
+ /* not in the Darwin SDK's headers (net/bpf.h): two requests of the packet filter's */
+ #define BIOCSETIF       _IOW('B', 108, struct ifreq)
+@@ -89,6 +90,20 @@ extern CFPropertyListRef SCDynamicStoreCopyValue(SCDynamicStoreRef store, CFStri
+ extern Boolean SCDynamicStoreSetNotificationKeys(SCDynamicStoreRef store, CFArrayRef keys, CFArrayRef patterns);
+ extern CFRunLoopSourceRef SCDynamicStoreCreateRunLoopSource(CFAllocatorRef allocator, SCDynamicStoreRef store, CFIndex order);
+ 
++extern CFStringRef SCDynamicStoreCopyComputerName(SCDynamicStoreRef store, CFStringEncoding *encoding);
++typedef const struct __SCPreferences *SCPreferencesRef;
++extern SCPreferencesRef SCPreferencesCreate(CFAllocatorRef allocator, CFStringRef name, CFStringRef prefsID);
++extern Boolean SCPreferencesLock(SCPreferencesRef prefs, Boolean wait);
++extern Boolean SCPreferencesUnlock(SCPreferencesRef prefs);
++extern Boolean SCPreferencesCommitChanges(SCPreferencesRef prefs);
++extern Boolean SCPreferencesApplyChanges(SCPreferencesRef prefs);
++extern Boolean SCPreferencesSetComputerName(SCPreferencesRef prefs, CFStringRef name, CFStringEncoding encoding);
++extern Boolean SCPreferencesSetLocalHostName(SCPreferencesRef prefs, CFStringRef name);
++extern Boolean SCPreferencesSetHostName(SCPreferencesRef prefs, CFStringRef name);
++extern CFPropertyListRef SCPreferencesPathGetValue(SCPreferencesRef prefs, CFStringRef path);
++extern int SCError(void);
++
++
+ static double
+ seconds(void)
+ {
+@@ -664,6 +679,262 @@ nwpath(double seconds_to_watch)
+ 	nw_path_monitor_cancel(monitor);
+ }
+ 
++#define DEFAULT_NAME CFSTR("iPhone")
++#define PREFS_FILE "/private/var/preferences/SystemConfiguration/preferences.plist"
++
++/*
++ * The name configd keeps on the flash (System/System/ComputerName of its preferences file), read as a file: 1 (and its
++ * length) if there is one, 0 if there is none (no file, or no ComputerName in it), -1 if that cannot be told (the file is
++ * there but cannot be read, or is not a property list). SCPreferences alone cannot tell the last case from the second: it
++ * takes a file it cannot read for an empty one.
++ */
++static int
++stored_name(CFIndex *length, const char **why)
++{
++	int fd = open(PREFS_FILE, O_RDONLY | O_CLOEXEC);
++	struct stat sb;
++
++	*length = 0;
++	if (fd < 0) {
++		*why = errno == ENOENT ? "no preferences file" : strerror(errno);
++		return errno == ENOENT ? 0 : -1;
++	}
++	if (fstat(fd, &sb) != 0 || sb.st_size <= 0 || sb.st_size > 16 * 1024 * 1024) {
++		close(fd);
++		*why = "the preferences file has no size that can be read";
++		return -1;
++	}
++	NSMutableData *data = [NSMutableData dataWithLength:(NSUInteger)sb.st_size];
++	ssize_t got = 0;
++	while (got < sb.st_size) {
++		ssize_t n = read(fd, (char *)data.mutableBytes + got, (size_t)(sb.st_size - got));
++		if (n <= 0) {
++			break;
++		}
++		got += n;
++	}
++	close(fd);
++	if (got != sb.st_size) {
++		*why = "the preferences file could not be read whole";
++		return -1;
++	}
++	id plist = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:NULL error:NULL];
++	if (![plist isKindOfClass:NSDictionary.class]) {
++		*why = "the preferences file is not a property list";
++		return -1;
++	}
++	id system = plist[@"System"];
++	if (system == nil) {
++		*why = "no System in the preferences";
++		return 0;
++	}
++	id inner = [system isKindOfClass:NSDictionary.class] ? system[@"System"] : @1;
++	if (inner == nil) {
++		*why = "no System/System in the preferences";
++		return 0;
++	}
++	id value = [inner isKindOfClass:NSDictionary.class] ? inner[@"ComputerName"] : @1;
++	if (value == nil || ([value isKindOfClass:NSString.class] && [value length] == 0)) {
++		*why = "no ComputerName in the preferences";
++		return 0;
++	}
++	if (![value isKindOfClass:NSString.class]) {
++		*why = "the preferences' System/System is not what configd writes";
++		return -1;
++	}
++	*length = (CFIndex)[value length];
++	return 1;
++}
++
++/*
++ * A DNS label from a name, as lockdownd makes LocalHostName and HostName of the name Settings gives it (sanitize_device_name,
++ * 24A437 0x100006f84): 1 to 63 characters; " ", "_" and "--" made "-"; "-" trimmed off both ends; each word's Latin
++ * transcription (CFStringTokenizer, word boundaries); then "Latin; NFD; [^-_a-zA-Z0-9] Remove"; 1 to 63 characters left,
++ * else none (lockdownd then takes "iPhone"). A name with an apostrophe and a space: the space a "-", the apostrophe gone.
++ */
++static CFStringRef
++dns_label(CFStringRef name)
++{
++	CFIndex length = CFStringGetLength(name);
++
++	if (length < 1 || length > 63) {
++		return NULL;
++	}
++	CFMutableStringRef text = CFStringCreateMutableCopy(NULL, 0, name);
++	if (text == NULL) {
++		return NULL;
++	}
++	CFStringFindAndReplace(text, CFSTR(" "), CFSTR("-"), CFRangeMake(0, CFStringGetLength(text)), 0);
++	CFStringFindAndReplace(text, CFSTR("_"), CFSTR("-"), CFRangeMake(0, CFStringGetLength(text)), 0);
++	CFStringFindAndReplace(text, CFSTR("--"), CFSTR("-"), CFRangeMake(0, CFStringGetLength(text)), 0);
++	CFStringTrim(text, CFSTR("-"));
++	if (CFStringGetLength(text) < 1) {
++		CFRelease(text);
++		return NULL;
++	}
++	CFMutableStringRef latin = NULL;
++	CFStringTokenizerRef words = CFStringTokenizerCreate(NULL, text, CFRangeMake(0, CFStringGetLength(text)),
++	    kCFStringTokenizerUnitWordBoundary | kCFStringTokenizerAttributeLatinTranscription, NULL);
++	if (words != NULL) {
++		latin = CFStringCreateMutable(NULL, 0);
++		while (CFStringTokenizerAdvanceToNextToken(words) != kCFStringTokenizerTokenNone) {
++			CFTypeRef word = CFStringTokenizerCopyCurrentTokenAttribute(words, kCFStringTokenizerAttributeLatinTranscription);
++			if (word != NULL) {
++				CFStringAppend(latin, word);
++				CFRelease(word);
++			}
++		}
++		CFRelease(words);
++	} else {
++		latin = CFStringCreateMutableCopy(NULL, 0, text);
++	}
++	CFRelease(text);
++	if (latin == NULL) {
++		return NULL;
++	}
++	CFRange all = CFRangeMake(0, CFStringGetLength(latin));
++	CFStringTransform(latin, &all, CFSTR("Latin; NFD; [^-_a-zA-Z0-9] Remove"), false);
++	length = CFStringGetLength(latin);
++	CFStringRef label = CFStringCreateWithSubstring(NULL, latin, CFRangeMake(0, length < 255 ? length : 255));
++	CFRelease(latin);
++	if (label != NULL && (CFStringGetLength(label) < 1 || CFStringGetLength(label) > 63)) {
++		CFRelease(label);
++		label = NULL;
++	}
++	return label;
++}
++
++/*
++ * (11-26) A name without a HostName (an earlier boot's net_test set only ComputerName and LocalHostName): configd's kern.hostname
++ * comes from HostName first (else DHCP's, LocalHostName.local, "localhost"), and bluetoothd, when configd gives it no ComputerName,
++ * takes SCPreferencesGetHostName and then gethostname() -- "localhost" before configd has set one. So: a HostName made of the
++ * ComputerName there is, as lockdownd makes it (dns_label; "iPhone" if none comes out), under configd's preferences lock; a
++ * HostName already there and the ComputerName are never changed. Nothing is written when anything cannot be read. Only
++ * lengths are printed.
++ */
++static void
++host_name(void)
++{
++	SCPreferencesRef prefs = SCPreferencesCreate(NULL, CFSTR("net_test name"), NULL);
++
++	if (prefs == NULL || !SCPreferencesLock(prefs, TRUE)) {
++		printf("net_test: name: host name: configd's preferences cannot be locked (SCError %d): nothing done\n", SCError());
++		if (prefs != NULL) {
++			CFRelease(prefs);
++		}
++		return;
++	}
++	CFPropertyListRef system = SCPreferencesPathGetValue(prefs, CFSTR("/System/System"));
++	CFTypeRef computer = system != NULL && CFGetTypeID(system) == CFDictionaryGetTypeID() ?
++	    CFDictionaryGetValue(system, CFSTR("ComputerName")) : NULL;
++	CFTypeRef host = system != NULL && CFGetTypeID(system) == CFDictionaryGetTypeID() ?
++	    CFDictionaryGetValue(system, CFSTR("HostName")) : NULL;
++	if (host != NULL) {
++		SCPreferencesUnlock(prefs);
++		CFRelease(prefs);
++		if (CFGetTypeID(host) == CFStringGetTypeID()) {
++			printf("net_test: name: host name there (%ld characters): left as it is\n", (long)CFStringGetLength(host));
++		} else {
++			printf("net_test: name: host name there, not a string: left as it is\n");
++		}
++		return;
++	}
++	if (computer == NULL || CFGetTypeID(computer) != CFStringGetTypeID() || CFStringGetLength(computer) == 0) {
++		SCPreferencesUnlock(prefs);
++		CFRelease(prefs);
++		printf("net_test: name: no host name, and configd's preferences show no name under the lock: nothing done\n");
++		return;
++	}
++	CFStringRef label = dns_label(computer);
++	if (label == NULL) {
++		label = CFRetain(DEFAULT_NAME);     /* (as lockdownd: MarketingDeviceFamilyName) */
++	}
++	CFIndex length = CFStringGetLength(label);
++	bool ok = SCPreferencesSetHostName(prefs, label) && SCPreferencesCommitChanges(prefs) && SCPreferencesApplyChanges(prefs);
++	int error = ok ? 0 : SCError();
++	CFRelease(label);
++	SCPreferencesUnlock(prefs);
++	CFRelease(prefs);
++	if (ok) {
++		printf("net_test: name: no host name: now one made of the name (%ld characters)\n", (long)length);
++	} else {
++		printf("net_test: name: the host name could not be set (SCError %d)\n", error);
++	}
++}
++
++static void
++name(void)
++{
++	double start = seconds();
++	SCDynamicStoreRef session = NULL;
++	CFIndex length;
++	const char *why = "";
++	int kept;
++
++	/* configd answers once it is up (a minute at most); it has read its preferences file by then */
++	while ((session = SCDynamicStoreCreate(NULL, CFSTR("net_test name"), NULL, NULL)) == NULL && seconds() - start < 120) {
++		sleep(2);
++	}
++	if (session == NULL) {
++		printf("net_test: name: no session with configd after %.0f s: nothing done\n", seconds() - start);
++		return;
++	}
++	CFRelease(session);
++	/* first without the lock: the usual answer, a name, costs nothing */
++	if ((kept = stored_name(&length, &why)) != 0) {
++		if (kept > 0) {
++			printf("net_test: name: the phone has a name (%ld characters): left as it is\n", (long)length);
++			host_name();
++		} else {
++			printf("net_test: name: the stored name cannot be read (%s): nothing done\n", why);
++		}
++		return;
++	}
++	/* none: configd's preferences locked (lockdownd, which Settings renames through, waits on the same lock), and looked
++	   at again under the lock, through SCPreferences and as the file; only then written */
++	SCPreferencesRef prefs = SCPreferencesCreate(NULL, CFSTR("net_test name"), NULL);
++	if (prefs == NULL || !SCPreferencesLock(prefs, TRUE)) {
++		printf("net_test: name: configd's preferences cannot be locked (SCError %d): nothing done\n", SCError());
++		if (prefs != NULL) {
++			CFRelease(prefs);
++		}
++		return;
++	}
++	CFPropertyListRef system = SCPreferencesPathGetValue(prefs, CFSTR("/System/System"));
++	CFTypeRef now = system != NULL && CFGetTypeID(system) == CFDictionaryGetTypeID() ?
++	    CFDictionaryGetValue(system, CFSTR("ComputerName")) : NULL;
++	bool none = (system == NULL || CFGetTypeID(system) == CFDictionaryGetTypeID()) &&
++	    (now == NULL || (CFGetTypeID(now) == CFStringGetTypeID() && CFStringGetLength(now) == 0));
++	if (!none || (kept = stored_name(&length, &why)) != 0) {
++		SCPreferencesUnlock(prefs);
++		CFRelease(prefs);
++		if (!none || kept > 0) {
++			printf("net_test: name: the phone has a name (seen under the lock): left as it is\n");
++			host_name();
++		} else {
++			printf("net_test: name: the stored name cannot be read (%s): nothing done\n", why);
++		}
++		return;
++	}
++	CFStringRef label = dns_label(DEFAULT_NAME);
++	if (label == NULL) {
++		label = CFRetain(DEFAULT_NAME);     /* (as lockdownd: MarketingDeviceFamilyName) */
++	}
++	bool ok = SCPreferencesSetComputerName(prefs, DEFAULT_NAME, kCFStringEncodingUTF8) &&
++	    SCPreferencesSetHostName(prefs, label) && SCPreferencesSetLocalHostName(prefs, label) &&
++	    SCPreferencesCommitChanges(prefs) && SCPreferencesApplyChanges(prefs);
++	int error = ok ? 0 : SCError();
++	CFRelease(label);
++	SCPreferencesUnlock(prefs);
++	CFRelease(prefs);
++	if (ok) {
++		printf("net_test: name: no name (%s): now \"iPhone\" (configd's ComputerName, HostName and LocalHostName)\n", why);
++	} else {
++		printf("net_test: name: the name could not be set (SCError %d)\n", error);
++	}
++}
++
++
+ int
+ main(int argc, char **argv)
+ {
+@@ -703,6 +974,8 @@ main(int argc, char **argv)
+ 				usleep((useconds_t)(atof(argv[++i]) * 1e6));
+ 			} else if (strcmp(step, "wifi") == 0) {
+ 				wifi();
++			} else if (strcmp(step, "name") == 0) {
++				name();
+ 			} else if (strcmp(step, "watch") == 0 && i + 1 < argc) {
+ 				watch(atof(argv[++i]));
+ 			} else if (strcmp(step, "announce") == 0 && i + 2 < argc) {
