@@ -4,7 +4,7 @@
 
 Porting workspace for bringing **HakiOS / HackiOS** (Apple's XNU `12377.121.6` kernel + iOS `26.6.2` / `23G90` user space) to the **Xiaomi 17 Max** (`byron`, model `2605EPN8EC`, Qualcomm SM8850 "Canoe", Adreno 840v2, 1200×2608 120 Hz DSC OLED).
 
-All stages run **100% RAM-only** via `fastboot boot` + `xnuloader` with **zero writes to phone storage**. For full stage logs, register notes, and the `0001–0011` patch index, see **[`docs/progress.md`](docs/progress.md)**.
+All stages run **100% RAM-only** via `fastboot boot` + `xnuloader` with **zero writes to phone storage**. For full stage logs, register notes, and the `0001–0012` patch index, see **[`docs/progress.md`](docs/progress.md)**.
 
 ## Bringup Roadmap
 
@@ -13,7 +13,7 @@ All stages run **100% RAM-only** via `fastboot boot` + `xnuloader` with **zero w
 - [x] **Stage 2** — XNU `12377.121.6` kernel, 7/7 SMP cores, Synaptics touch, buttons & RTC
 - [x] **Stage 3 & 4** — Adreno 840v2 GPU, iOS `26.6.2` (`23G90`) SpringBoard & Hardware Metal / Liquid Glass
 - [x] **Stage 5a–5h** — Backlight, Haptics, ADSP, Wi-Fi 7, BT A2DP, Control Center, VM, 5G Data, 120 Hz Direct Display, Battery, DMIC Mic & Dual Speakers
-- [ ] **Stage 6** — SM8850 Titan Cameras (in progress) & ADSP/SSC Sensors
+- [ ] **Stage 6** — SM8850 Titan 1080 Cameras (rear `OV50M40` + front `OV32D40` live RAW10 & `/dev/hakios-camera` verified; Camera.app & C-PHY wide/tele next) & ADSP/SSC Sensors
 
 ## Hardware Status
 
@@ -38,7 +38,7 @@ Legend: 🟢 Working · 🟡 Partial / In Progress · 🔴 Not Enabled
 | **Cellular (5G/LTE)** | SM8850 MPSS + IPA v5.5 | 🟡 Partial | 5G/LTE data, status bar & Settings UI OK; VoLTE voice & hotspot pending |
 | **Bluetooth** | WCN7861 "Brahma" (UART) | 🟡 Partial | Scan, AirPods Pro pairing & A2DP OK; range drop (`0x8`) deferred |
 | **UFS Storage** | 512 GB UFS 4.1 | 🟡 Read-only | Patched in UEFI; iOS runs 100% in RAM (zero storage writes) |
-| **Cameras** | SM8850 Titan (`S5KHP9` / `OV50M` / `IMX882` / `OV32D40`) | 🔴 Not enabled | Bringup starting next (`docs/progress.md`) |
+| **Cameras** | SM8850 Titan 1080 (`OV50M40` / `OV32D40` D-PHY4; `S5KHP9` / `IMX882` C-PHY) | 🟡 Partial | Rear `OV50M40` (4096×3072) & Front `OV32D40` (3264×2448) live RAW10 @ 30 fps, 3-slot ring, AE & rear↔front switch verified (`cam8850=6/7`); iOS Camera.app UI check & C-PHY wide/tele pending |
 | **Sensors** | ADSP / SSC sensors | 🔴 Not enabled | `sensors=0` |
 
 > Full technical breakdown & patch notes: **[`docs/progress.md`](docs/progress.md)** · Hardware map: **[`docs/hardware-byron.md`](docs/hardware-byron.md)**
@@ -55,7 +55,7 @@ Legend: 🟢 Working · 🟡 Partial / In Progress · 🔴 Not Enabled
 │   ├── hardware-byron.md      Sanitized hardware & memory-map notes
 │   └── porting-plan.md        WSL build instructions & roadmap
 ├── patches/
-│   └── hakios-pudding/        Clean staged patches (0001–0011; no vendor blobs)
+│   └── hakios-pudding/        Clean staged patches (0001–0012; no vendor blobs)
 ├── scripts/
 │   ├── check-privacy.py       Pre-commit privacy check (blocks device fingerprints)
 │   └── install-hooks.sh       Installs local pre-commit hook
@@ -78,6 +78,6 @@ python3 scripts/check-privacy.py
 
 1. Set up WSL2 Ubuntu 24.04 with `clang-20`, `lld`, `nasm`, `dtc`, and `theos` (`iPhoneOS16.5.sdk`).
 2. Patch local vendor DXEs (`tools/patch_byron_dxe.py`), build `RELEASE` UEFI (`device/uefi/byron`), and pack `byron-usb-hakios-release.img` (`tools/pack_byron_boot.py`).
-3. Apply `patches/hakios-pudding/0001..0011` onto `hakios-pudding`, build XNU `12377.121.6` (`TOOLCHAIN=llvm`), and stage `system26-prune.apfs` + payload purely in RAM via `xnuloader` (`fastboot boot` → `oem ramdisk` → `stage` → `oem run`).
+3. Apply `patches/hakios-pudding/0001..0012` onto `hakios-pudding`, build XNU `12377.121.6` (`TOOLCHAIN=llvm`), and stage `system26-prune.apfs` + payload purely in RAM via `xnuloader` (`fastboot boot` → `oem ramdisk` → `stage` → `oem run`).
 
 Full commands are documented in [`docs/porting-plan.md`](docs/porting-plan.md).

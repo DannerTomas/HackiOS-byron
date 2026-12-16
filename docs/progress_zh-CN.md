@@ -44,6 +44,25 @@
 | **5g：DMIC 麦克风、双 TFA9866 扬声器与 24 MHz 时间基准** | `0010` | 直连 LPASS DMIC（`TX2_DEC2`，2.4 MHz VA 时钟，清零 `TX2/VA0 ADPT` 使静音底噪降至 -72 dBFS，+12 dB 增益，`48,000 fps`，`err=0`，`0 reads short`，`ring_overflows=0`）；双 NXP TFA9866 立体声功放（`i2c13` `0x34`/`0x35`，`MANSTATE=9`，热待机 `< 1 ms`，`guard.c` 高通 + `-8.0 dB` 软件限幅）；**19.2 MHz → 24 MHz Mach 时间基准缩放**（`hakios_mach_timebase.h` + `locore.s` EL0 `-3/-4` 快速路径）修复 iOS 26 `CoreAudio` 被钳位在 `42,273 fps` 的根因，恢复精确 `~48,000 fps`（欠载 `60 → 1`） |
 | **5h：Mesa/AIR 同步、`'LA08'` 零拷贝与有界扫出保护** | `0011` | 合入 Mesa 26.2.5 `0010`（`cbuf_written`）、`0011`（`is_shared` 禁止 shadow）、`0019`（`fd_context_all_dirty` + 尾部空纹理槽位清零）、`0021`（`zero_ubo_mem`）；`air_metal.c` FB 切换 `pipe->flush()` 与 `u_blitter`/compute 状态失效；`drawable.m` 零拷贝支持 `'LA08'`；`metal_driver.m` 小表面全哈希与 16 ms 轮询；9 ms 有界 `shownUntil` 扫出保护（`0` 次 GPU 死等超时，实测持续直显达 `118 fps`） |
 
+### Stage 6 — SM8850 Titan 1080 摄像头适配（`0012`）
+- **Phase 1（实机通过）**：
+  - 打通 `byron` 摄像头供电（RPMh VRM `BOB2` + `PM8010@c` LDO + SPMI-1 只读回读）、`cambistmclkcc` 19.2 MHz XO MCLK 及 QUPv3 软件 I2C，实机读出两颗 D-PHY4 传感器 Chip ID：前置 `OV32D40`（`slot 1`，`0x5632 @ 0x300a`）与后置超广角 `OV50M40`（`slot 2`，`0x504d @ 0x300b`）。
+  - 打通 Titan 1080 `TPG15 -> CSID0 -> VFE0 (WM 0x17 @ 0x2c00) -> apps_smmu (SID 0x1c00, ctx 79) -> DDR` RAW10 真实 DMA 采集（`frames=3`，0 SMMU 故障）。
+- **Phase 2 — 真实 MIPI CSI-2 采图突破（实机通过）**：
+  - 扩展 `components/camera/tools/camsensor.py` 解析 `byron` 原厂 V6.1.4 sensormodule `.bin`，在本地生成 `RWCTAB02` 寄存器表（`camera-ov32d40.tab`、`camera-ov50m40.tab`，GBRG 拜耳阵列，黑电平 64）。
+  - 结合 `camera.ko` 与 `camcc-canoe.ko` 逆向及实机扫描定位 4 个 SM8850 Titan 1080 硬件关键点：
+    1. `CSI2_RX_CFG0` 的 `phy_sel` 为 **1-based（`csiphy_idx + 1`）** 而非 0-based（`CSIPHY2 -> 3`、`CSIPHY4 -> 5`）。
+    2. `CSIPHY v2.4.0` D-PHY4 时钟通道必须写 `0x0e28 = 0x04`（`CSIPHY_V240_CLK_EN_SEL`），状态由 `0xd3` 变为 `0xd4`。
+    3. `CSID_BUF_DONE_CLEAR` 与 `CSID_RDI0_IRQ_CLEAR` 均需触发 `CSID_IRQ_CMD (0x110) = 1`；每帧 `SOF` 切换写入槽位必须同时下发 **`CSID_AUP_CMD (0x118)` + `CSID_RUP_CMD (0x114)` + `CSID_RUP_AUP_CMD (0x11c) = 1`**。
+    4. 遵循 `camcc-canoe.ko` 关键时钟策略，在传感器切换间保持 `camcc` GDSC/PLL 温热（消除第二次启动时 `TFE0`/`CAMNOC` 总线挂死）；`camcc_pll0` 与 `camcc_pll3` 按 Lucid Evo `RESET_N=1 -> OPMODE=1` 时序并保留硬件 `PROCESS_CAL_L_VAL`，均在 `< 1 ms` 内锁定（`mode=0xe0000005`）。
+- **Phase 3 — `/dev/hakios-camera` Darwin 驱动与无头端到端自检（`cam8850=6/7`，实机全通）**：
+  - 实现兼容 iOS `libhakios-capture.dylib`（`cameracaptured`）与 `libhakios-camapp.dylib`（`Camera.app`）的 `/dev/hakios-camera` 字符设备（`cam8850=6`，120 B 帧头 + 24 B 命令 ABI、3 槽 `kmem_alloc` 环形缓冲、OmniVision `REGS_OV16` group-hold 原子曝光/增益/VTS 更新、前后摄热切换、1.5 s 空闲自动断电）。
+  - 静音黑屏端到端内核自检（`cam8850=7`，`bl_level=0 adsp=0 haptic=0`）实机达成 **`rear1=PASS front=PASS rear2=PASS => ALL_PASS`**：
+    - 后置 `OV50M40` mode 1（`4096×3072` RAW10 @ 30 fps，`CSIPHY2`）：`bd=6/6`、`sof=6`、`279 ms`、`rx_err=0`、`0` SMMU 故障，3 槽全写满真实像素（`sent=0`，`3,932,160` words/槽），AE 更新与 2 帧生效校验 `ae=1/1`。
+    - 前置 `OV32D40` mode 1（`3264×2448` RAW10 @ 30 fps，`CSIPHY4`）：`bd=6/6`、`sof=6`、`283 ms`、`rx_err=0`、`0` SMMU 故障，3 槽全写满真实像素（`sent=0`，`2,496,960` words/槽），AE 校验 `ae=1/1`。
+    - 后置 `OV50M40` 二次切回（`rear2`）：`bd=4/4`、`sof=4`、`212 ms`、`rx_err=0`，3 槽全满（`sent=0`）。
+  - **下一步**：实机进入 iOS `Camera.app` 核验取景画面/方向/色彩（已预打包 `byron-ios26-cam-ready.payload`），随后推进 C-PHY 3-trio 后置主摄 `S5KHP9`（`slot 0`）与长焦 `IMX882`（`slot 3`）。
+
 ## 补丁索引（`patches/hakios-pudding/`）
 
 | 补丁文件 | 说明 |
@@ -59,3 +78,4 @@
 | `0009-stage5f-gpu-120hz-thermal-battery.patch` | 120 Hz 零拷贝直显、GPU/CPU 温控调频与 BQ27Z561 电量计 |
 | `0010-stage5g-dmic-mic-tfa9866-speakers-24mhz-timebase.patch` | 直连 LPASS DMIC、双 TFA9866 立体声扬声器与 24 MHz 时间基准 |
 | `0011-stage5h-display-mesa-metal-sync.patch` | Mesa `0010/0011/0019/0021`、AIR 同步、`'LA08'` 零拷贝与 `shownUntil` 保护 |
+| `0012-stage6-camera-sm8850.patch` | SM8850 Titan 1080 摄像头（`OV50M40` + `OV32D40` 实拍 RAW10、`/dev/hakios-camera`、`camsensor.py`） |

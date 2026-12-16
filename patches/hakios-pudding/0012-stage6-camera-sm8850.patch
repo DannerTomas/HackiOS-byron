@@ -1,0 +1,3134 @@
+diff --git a/components/camera/tools/camsensor.py b/components/camera/tools/camsensor.py
+index f7f8901..429e48c 100755
+--- a/components/camera/tools/camsensor.py
++++ b/components/camera/tools/camsensor.py
+@@ -51,63 +51,146 @@ def symbols(data):
+     return syms, order, pool
+ 
+ 
++
++def parse_v6(data):
++    """Parse QTI Chromatix Parameter Parser V6.x sensor module (.bin) used on SM8850."""
++    count = struct.unpack_from('<I', data, 0xa4)[0]
++    secs = {k: (off, sz) for k, off, sz in [struct.unpack_from('<3I', data, 0xa8 + 12 * i) for i in range(count)]}
++    pool = secs[1][0]
++    off0, sz0 = secs[0]
++    off3, sz3 = secs[3]
++    num = [struct.unpack_from('<3I', data, off3 + 12 * i) for i in range(sz3 // 12)]
++
++    def sym(sid):
++        r, l, _ = num[sid]
++        return data[pool + r:pool + r + l]
++
++    drv_ref = None
++    for at in range(off0, off0 + sz0, 32):
++        w = struct.unpack_from('<8I', data, at)
++        if w[6] == 888:
++            drv_ref = w[5]
++            break
++    if drv_ref is None:
++        sys.exit('camsensor.py: V6 module missing SensorDriverData (size 888)')
++    drv = data[pool + drv_ref:pool + drv_ref + 888]
++    slave, address_bytes, data_bytes, id_address, chip_id, id_mask = struct.unpack_from('<6I', drv, 76)
++    lane_assign = 0x3210
++
++    def parse_regs(sid):
++        buf = sym(sid)
++        writes = []
++        for i in range(0, len(buf), 60):
++            w = struct.unpack_from('<15I', buf, i)
++            addr, cnt, dsid, ab, db, op = w[7], w[8], w[9], w[10], w[11], w[12]
++            vals = struct.unpack_from('<%dI' % cnt, sym(dsid), 0) if cnt else ()
++            delay = struct.unpack_from('<I', sym(w[14]), 0)[0] if w[13] else 0
++            for v in vals[:max(cnt, 1)]:
++                writes.append((addr, v, ab, db, op, delay))
++        return writes
++
++    power = {}
++    for name, off in (('pwrup', 148), ('pwrdn', 160)):
++        cnt, sid = struct.unpack_from('<2I', drv, off)
++        b = sym(sid)
++        power[name] = [struct.unpack_from('<3I', b, 16 * i + 4) for i in range(cnt)]
++
++    _, rsid = struct.unpack_from('<2I', drv, 376)
++    mcnt, msid = struct.unpack_from('<2I', sym(rsid), 12)
++    mbuf = sym(msid)
++    mstride = len(mbuf) // mcnt
++    modes, mode_tables, cfa = [], [], []
++    for k in range(mcnt):
++        m = mbuf[k * mstride:(k + 1) * mstride]
++        mw = struct.unpack_from('<45I', m, 0)
++        _, ssid = struct.unpack_from('<2I', m, 36)
++        sbuf = sym(ssid)
++        dt = struct.unpack_from('<I', sbuf, 12)[0] & 0xff
++        _, x, y, width, height, _ = struct.unpack_from('<6I', sbuf, 13)
++        fps = struct.unpack_from('<d', m, 80)[0]
++        lanes, settle, cphy = mw[26], mw[33], 0
++        opclk, llp, fll = mw[17], mw[13], mw[14]
++        res_sid = mw[39]
++        modes.append((width, height, x, y, lanes, cphy, settle, opclk, llp, fll, int(round(fps * 1000)), dt))
++        mode_tables.append((f'res{k}', parse_regs(res_sid)))
++        cfa.append(CFA.get(mw[7], str(mw[7])))
++
++    _, isid = struct.unpack_from('<2I', drv, 632)
++    iw = struct.unpack_from('<6I', sym(isid), 0)
++    _, _, init_sid = struct.unpack_from('<3I', sym(iw[5]), 0)
++    tables = mode_tables + [
++        ('init', parse_regs(init_sid)),
++        ('on', parse_regs(struct.unpack_from('<2I', drv, 556)[1])),
++        ('off', parse_regs(struct.unpack_from('<2I', drv, 568)[1])),
++        ('holdon', parse_regs(struct.unpack_from('<2I', drv, 580)[1])),
++        ('holdoff', parse_regs(struct.unpack_from('<2I', drv, 592)[1])),
++    ]
++    return slave, address_bytes, data_bytes, id_address, chip_id, id_mask, lane_assign, power, modes, cfa, tables
++
++
+ def main():
+     if len(sys.argv) < 3:
+         sys.exit(__doc__)
+     data = open(sys.argv[1], 'rb').read()
+-    if not data.startswith(b'QTI Chromatix Header') or b'Parameter Parser V3.0.1' not in data[:0x60]:
+-        sys.exit('camsensor.py: not a module file of the kind known here')
+-    syms, order, pool = symbols(data)
+-
+-    def value(sid):
+-        _, ref, size = syms[sid]
+-        return data[pool + ref:pool + ref + size]
+-
+-    def words(sid):
+-        v = value(sid)
+-        return struct.unpack('<%dI' % (len(v) // 4), v)
+-
+-    # the sensor driver's structure: slave address, address/data bytes of the id read, id address, id, mask, power sequences
+-    driver = struct.unpack_from('<20I', data, pool)
+-    slave, address_bytes, data_bytes, id_address, chip_id, id_mask = driver[7], driver[8], driver[9], driver[10], driver[11], \
+-        driver[12]
+-    power = {}
+-    for name, (count, sid) in (('pwrup', driver[14:16]), ('pwrdn', driver[16:18])):
+-        w = words(sid)
+-        power[name] = [w[i:i + 3] for i in range(0, min(len(w), 3 * count), 3)]
+-    # the resolutions: a 196-byte element each
+-    res_sid = next(s for s in order if syms[s][0] == 'resolutionData')
+-    raw = value(res_sid)
+-    modes, mode_tables, cfa = [], [], []
+-    for k in range(len(raw) // 196):
+-        w = struct.unpack_from('<49I', raw, 196 * k)
+-        fps = struct.unpack_from('<d', raw, 196 * k + 40)[0]
+-        stream = struct.unpack_from('<8I', value(w[2]))
+-        data_type, x, y, width, height = stream[1:6]
+-        lanes, settle, cphy, writes_sid = w[14], w[17], w[18], w[24]
+-        modes.append((width, height, x, y, lanes, cphy, settle, w[7], w[3], w[4], int(fps * 1000), data_type))
+-        cfa.append(CFA.get(w[0], str(w[0])))
+-        mode_tables.append(('res%d' % k, regsetting(data, pool, syms, value, writes_sid)))
+-    lane_sid = next((s for s in order if syms[s][0] == 'laneAssign'), None)
+-    lane_assign = struct.unpack('<H', value(lane_sid))[0] if lane_sid is not None and syms[lane_sid][2] == 2 else 0
+-
+-    roles = {'regToRealGain': ['on', 'off', 'holdon', 'holdoff'], 'initSettings': ['init'], 'testPatternData': ['tpgoff', 'tpgon']}
+-    tables, after, used = [], '', {}
+-    mode_sids = {struct.unpack_from('<49I', raw, 196 * k)[24] for k in range(len(raw) // 196)}
+-    for sid in order:
+-        name = syms[sid][0]
+-        if name != 'regSetting':
+-            if name not in ('slaveAddr', 'registerData', 'delayUs'):
+-                after = name
+-            continue
+-        if sid in mode_sids:
+-            continue
+-        names = roles.get(after, [])
+-        n = used.get(after, 0)
+-        used[after] = n + 1
+-        if n < len(names):
+-            tables.append((names[n], regsetting(data, pool, syms, value, sid)))
+-    tables = mode_tables + tables
++    if not data.startswith(b'QTI Chromatix Header'):
++        sys.exit('camsensor.py: not a QTI Chromatix module file')
++    if b'Parameter Parser V6.' in data[:0x60]:
++        slave, address_bytes, data_bytes, id_address, chip_id, id_mask, lane_assign, power, modes, cfa, tables = parse_v6(data)
++    elif b'Parameter Parser V3.0.1' in data[:0x60]:
++        syms, order, pool = symbols(data)
++
++        def value(sid):
++            _, ref, size = syms[sid]
++            return data[pool + ref:pool + ref + size]
++
++        def words(sid):
++            v = value(sid)
++            return struct.unpack('<%dI' % (len(v) // 4), v)
++
++        # the sensor driver's structure: slave address, address/data bytes of the id read, id address, id, mask, power sequences
++        driver = struct.unpack_from('<20I', data, pool)
++        slave, address_bytes, data_bytes, id_address, chip_id, id_mask = driver[7], driver[8], driver[9], driver[10], driver[11], \
++            driver[12]
++        power = {}
++        for name, (count, sid) in (('pwrup', driver[14:16]), ('pwrdn', driver[16:18])):
++            w = words(sid)
++            power[name] = [w[i:i + 3] for i in range(0, min(len(w), 3 * count), 3)]
++        # the resolutions: a 196-byte element each
++        res_sid = next(s for s in order if syms[s][0] == 'resolutionData')
++        raw = value(res_sid)
++        modes, mode_tables, cfa = [], [], []
++        for k in range(len(raw) // 196):
++            w = struct.unpack_from('<49I', raw, 196 * k)
++            fps = struct.unpack_from('<d', raw, 196 * k + 40)[0]
++            stream = struct.unpack_from('<8I', value(w[2]))
++            data_type, x, y, width, height = stream[1:6]
++            lanes, settle, cphy, writes_sid = w[14], w[17], w[18], w[24]
++            modes.append((width, height, x, y, lanes, cphy, settle, w[7], w[3], w[4], int(fps * 1000), data_type))
++            cfa.append(CFA.get(w[0], str(w[0])))
++            mode_tables.append(('res%d' % k, regsetting(data, pool, syms, value, writes_sid)))
++        lane_sid = next((s for s in order if syms[s][0] == 'laneAssign'), None)
++        lane_assign = struct.unpack('<H', value(lane_sid))[0] if lane_sid is not None and syms[lane_sid][2] == 2 else 0
++
++        roles = {'regToRealGain': ['on', 'off', 'holdon', 'holdoff'], 'initSettings': ['init'], 'testPatternData': ['tpgoff', 'tpgon']}
++        tables, after, used = [], '', {}
++        mode_sids = {struct.unpack_from('<49I', raw, 196 * k)[24] for k in range(len(raw) // 196)}
++        for sid in order:
++            name = syms[sid][0]
++            if name != 'regSetting':
++                if name not in ('slaveAddr', 'registerData', 'delayUs'):
++                    after = name
++                continue
++            if sid in mode_sids:
++                continue
++            names = roles.get(after, [])
++            n = used.get(after, 0)
++            used[after] = n + 1
++            if n < len(names):
++                tables.append((names[n], regsetting(data, pool, syms, value, sid)))
++        tables = mode_tables + tables
++
++    else:
++        sys.exit('camsensor.py: unsupported Parameter Parser version')
+ 
+     print(f'camsensor.py: slave {slave:#x}, id {chip_id:#x} at {id_address:#x} ({address_bytes}/{data_bytes} bytes, mask {id_mask:#x}), '
+           f'lane assignment {lane_assign:#x}')
+diff --git a/drivers/board/camera_sm8850.c b/drivers/board/camera_sm8850.c
+index 19da6cc..5bb8812 100644
+--- a/drivers/board/camera_sm8850.c
++++ b/drivers/board/camera_sm8850.c
+@@ -41,6 +41,11 @@
+ #include <vm/memory_types.h>
+ #include <vm/vm_kern.h>
+ #include <vm/vm_kern_xnu.h>
++#include <sys/systm.h>
++#include <sys/conf.h>
++#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
++#include <sys/board/camera.h>
+ 
+ #if defined(__has_include)
+ #  if __has_include(<sys/board/camera_sm8850.h>)
+@@ -56,13 +61,18 @@
+ #include "cache.h"
+ #include "kernel.h"
+ #include "log.h"
++#include <sys/board/input.h>
+ #include "smmu.h"
+ 
+ static uint32_t cam8850_level;
+ static uint32_t cam8850_slot = 2u;              /* default: cam-sensor2 (Ultra-Wide OV50M40) */
+ static uint32_t cam8850_return;
++static uint32_t cam8850_step;
++static uint32_t cam8850_mode_arg = ~0u;
++static uint32_t cam8850_flip_mask;
+ static bool cam8850_broken;
+ static bool cam8850_leaving;
++static uint8_t active_csiphy_idx = 0xffu;
+ 
+ HAKIOS_DEFINE_SAY(!cam8850_leaving && ml_get_interrupts_enabled())
+ 
+@@ -156,6 +166,92 @@ static const struct cam8850_sensor_desc cam8850_sensors[4] = {
+ 	},
+ };
+ 
++/* ---- Decoded Xiaomi 17 Max (byron) Sensor Table (verified from byron_live.dts + odm-camera.txt) ---- */
++
++static const struct cam8850_sensor_desc cam8850_byron_sensors[4] = {
++	/* Slot 0: Rear Wide — Samsung S5KHP9 (CCI0 m1, CSIPHY 3, MCLK5 GPIO 94, RST GPIO 106) */
++	{
++		.slot = 0, .name = "wide", .chip = "S5KHP9", .module_name = "byron_ofilm_s5khp9_wide_i",
++		.i2c_addr_7b = 0x10u, .sda_gpio = 111u, .scl_gpio = 112u, .reset_gpio = 106u,
++		.mclk_idx = 5u, .mclk_gpio = 94u, .mclk_hz = 19200000u,
++		.id_reg = 0x0000u, .id_expected = 0x1b73u, .id_mask = 0xffffu,
++		.csiphy_idx = 3u, .lanes = 3u, .is_cphy = true, .lane_assign = 0x0210u, .settle = 31u,
++		.pwr_count = 8u,
++		.pwr = {
++			{ CAM8850_PWR_RPMH_VRM,   "BOB2",    "B2B_E0", 0, 0, 0,    3296, 2704, 3296, 2, 2 },
++			{ CAM8850_PWR_GPIO_REG,   "VANA",    NULL,     0, 0, 181,  2200, 2200, 2200, 1, 0 },
++			{ CAM8850_PWR_RPMH_VRM,   "VDIG",    "L1F_E0", 0, 0, 0,     904,  904,  904, 1, 0 },
++			{ CAM8850_PWR_RPMH_VRM,   "VIO",     "L2F_E0", 0, 0, 0,    1200, 1200, 1200, 1, 0 },
++			{ CAM8850_PWR_PM8010_LDO, "CUSTOM1", "L6M_E1", CAM8850_PM8010_M_SID, 6, 0, 1800, 1800, 1800, 1, 0 },
++			{ CAM8850_PWR_RPMH_VRM,   "VAF",     "L2B_E0", 0, 0, 0,    3008, 3008, 3008, 1, 0 },
++			{ CAM8850_PWR_MCLK,       "MCLK5",   NULL,     0, 0, 94,   0,    0,    0,    2, 1 },
++			{ CAM8850_PWR_RESET,      "RESET",   NULL,     0, 0, 106,  0,    0,    0,   10, 1 },
++		},
++	},
++	/* Slot 1: Front — OmniVision OV32D40 (4-lane D-PHY, QUPv3 SE9 i2c@884000 GPIO 4/5 @ 0x10) */
++	{
++		.slot = 1, .name = "front", .chip = "OV32D40", .module_name = "byron_ofilm_ov32d40_front_i",
++		.i2c_addr_7b = 0x10u, .sda_gpio = 4u, .scl_gpio = 5u, .reset_gpio = 7u,
++		.mclk_idx = 4u, .mclk_gpio = 93u, .mclk_hz = 19200000u,
++		.id_reg = 0x300au, .id_expected = 0x5632u, .id_mask = 0xffffu,
++		.csiphy_idx = 4u, .lanes = 4u, .is_cphy = false, .lane_assign = 0x3210u, .settle = 28u,
++		.pwr_count = 6u,
++		.pwr = {
++			{ CAM8850_PWR_RPMH_VRM,   "BOB2",    "B2B_E0", 0, 0, 0,    3296, 2704, 3296, 2, 2 },
++			{ CAM8850_PWR_PM8010_LDO, "VANA",    "L3M_E1", CAM8850_PM8010_M_SID, 3, 0, 2800, 2800, 2800, 1, 0 },
++			{ CAM8850_PWR_PM8010_LDO, "VIO",     "L5M_E1", CAM8850_PM8010_M_SID, 5, 0, 1800, 1200, 1800, 1, 0 },
++			{ CAM8850_PWR_PM8010_LDO, "VDIG",    "L1M_E1", CAM8850_PM8010_M_SID, 1, 0, 1200, 1200, 1200, 1, 0 },
++			{ CAM8850_PWR_MCLK,       "MCLK4",   NULL,     0, 0, 93,   0,    0,    0,    1, 1 },
++			{ CAM8850_PWR_RESET,      "RESET",   NULL,     0, 0, 7,    0,    0,    0,   10, 1 },
++		},
++	},
++	/* Slot 2: Rear Ultra-Wide — OmniVision OV50M40 (4-lane D-PHY, QUPv3 SE8 i2c@880000 GPIO 0/1 @ 0x36) */
++	{
++		.slot = 2, .name = "ultra", .chip = "OV50M40", .module_name = "byron_aac_ov50m_ultra_i",
++		.i2c_addr_7b = 0x36u, .sda_gpio = 0u, .scl_gpio = 1u, .reset_gpio = 3u,
++		.mclk_idx = 2u, .mclk_gpio = 91u, .mclk_hz = 19200000u,
++		.id_reg = 0x300bu, .id_expected = 0x504du, .id_mask = 0xffffu,
++		.csiphy_idx = 2u, .lanes = 4u, .is_cphy = false, .lane_assign = 0x3210u, .settle = 26u,
++		.pwr_count = 6u,
++		.pwr = {
++			{ CAM8850_PWR_RPMH_VRM,   "BOB2",    "B2B_E0", 0, 0, 0,    3296, 2704, 3296, 2, 2 },
++			{ CAM8850_PWR_PM8010_LDO, "VANA",    "L4M_E1", CAM8850_PM8010_M_SID, 4, 0, 2800, 2800, 2800, 1, 0 },
++			{ CAM8850_PWR_PM8010_LDO, "VIO",     "L5M_E1", CAM8850_PM8010_M_SID, 5, 0, 1800, 1200, 1800, 1, 0 },
++			{ CAM8850_PWR_PM8010_LDO, "VDIG",    "L2M_E1", CAM8850_PM8010_M_SID, 2, 0, 1104, 1104, 1104, 1, 0 },
++			{ CAM8850_PWR_MCLK,       "MCLK2",   NULL,     0, 0, 91,   0,    0,    0,    1, 1 },
++			{ CAM8850_PWR_RESET,      "RESET",   NULL,     0, 0, 3,    0,    0,    0,   10, 1 },
++		},
++	},
++	/* Slot 3: Rear Telephoto — Sony IMX882 (CCI0 m0 GPIO 109/110, CSIPHY 1, MCLK3 GPIO 92, RST GPIO 105) */
++	{
++		.slot = 3, .name = "tele", .chip = "IMX882", .module_name = "byron_semco_imx882_tele_i",
++		.i2c_addr_7b = 0x1au, .sda_gpio = 109u, .scl_gpio = 110u, .reset_gpio = 105u,
++		.mclk_idx = 3u, .mclk_gpio = 92u, .mclk_hz = 19200000u,
++		.id_reg = 0x0016u, .id_expected = 0x0882u, .id_mask = 0xffffu,
++		.csiphy_idx = 1u, .lanes = 3u, .is_cphy = true, .lane_assign = 0x0210u, .settle = 46u,
++		.pwr_count = 7u,
++		.pwr = {
++			{ CAM8850_PWR_RPMH_VRM,   "BOB2",    "B2B_E0",  0, 0, 0,   3296, 2704, 3296, 2, 2 },
++			{ CAM8850_PWR_RPMH_VRM,   "VAF",     "L14B_E0", 0, 0, 0,   2800, 2800, 2800, 1, 0 },
++			{ CAM8850_PWR_RPMH_VRM,   "VIO",     "L2F_E0",  0, 0, 0,   1200, 1200, 1200, 1, 0 },
++			{ CAM8850_PWR_GPIO_REG,   "VANA",    NULL,      0, 0, 113, 2800, 2800, 2800, 1, 0 },
++			{ CAM8850_PWR_RPMH_VRM,   "VDIG",    "L18B_E0", 0, 0, 0,   1104, 1104, 1104, 1, 0 },
++			{ CAM8850_PWR_MCLK,       "MCLK3",   NULL,      0, 0, 92,  0,    0,    0,    2, 1 },
++			{ CAM8850_PWR_RESET,      "RESET",   NULL,      0, 0, 105, 0,    0,    0,   10, 1 },
++		},
++	},
++};
++
++static const struct cam8850_sensor_desc *
++cam8850_sensor_table(void)
++{
++	const struct hakios_board *b = hakios_board();
++	if (b != NULL && b->name != NULL && strcmp(b->name, "byron") == 0) {
++		return cam8850_byron_sensors;
++	}
++	return cam8850_sensors;
++}
++
+ /* ---- Hardware Handles & Runtime State -------------------------------------------------------------- */
+ 
+ static vm_offset_t gcc_base, bist_base, camcc_base;
+@@ -186,7 +282,8 @@ static uint32_t saved_gpio_cfg[CAM8850_MAX_PWR_STEPS];
+ static uint32_t saved_gpio_io[CAM8850_MAX_PWR_STEPS];
+ static uint8_t active_steps_reached;
+ 
+-static bool rpmh_mmcx_voted, rpmh_xo_voted;
++static uint32_t rpmh_mmcx_level;
++static bool rpmh_xo_voted;
+ static bool gcc_ahb_on, gcc_xo_on, gcc_hf_axi_on, gcc_sf_axi_on, gcc_bist_ahb_on;
+ static bool camcc_crit_on, camcc_gdsc_clk_on, camcc_sleep_clk_on, camcc_drv_xo_on, camcc_drv_ahb_on, camcc_core_ahb_on;
+ static bool bist_sleep_on, bist_mclk_on, bist_mclk_root_forced;
+@@ -224,8 +321,8 @@ extern void hakios_rpmh_lock(void);
+ extern void hakios_rpmh_unlock(void);
+ 
+ static vm_offset_t frame_buf, smmu_pt_buf;
+-static uint64_t frame_buf_bytes;
+-static uint32_t smmu_match = ~0u, smmu_ctx_n, smmu_old_smr, smmu_old_s2cr;
++static uint64_t frame_buf_bytes, smmu_pt_bytes;
++static uint32_t smmu_match = ~0u, smmu_ctx_n, smmu_ctx_mapped_n = ~0u, smmu_old_smr, smmu_old_s2cr;
+ static bool smmu_active, smmu_match_taken;
+ 
+ static void
+@@ -340,13 +437,13 @@ static bool
+ map_tpg_blocks(void)
+ {
+ 	if (tpg_base == 0) {
+-		tpg_base = ml_io_map(CAM8850_TPG13_PHYS, CAM8850_TPG13_SIZE);
++		tpg_base = ml_io_map(CAM8850_TPG15_PHYS, CAM8850_TPG15_SIZE);
+ 	}
+ 	if (csid_base == 0) {
+-		csid_base = ml_io_map(CAM8850_CSID_LITE0_PHYS, CAM8850_CSID_LITE0_SIZE);
++		csid_base = ml_io_map(CAM8850_CSID0_PHYS, CAM8850_CSID0_SIZE);
+ 	}
+ 	if (vfe_base == 0) {
+-		vfe_base = ml_io_map(CAM8850_VFE_LITE0_PHYS, CAM8850_VFE_LITE0_SIZE);
++		vfe_base = ml_io_map(CAM8850_VFE0_PHYS, CAM8850_VFE0_SIZE);
+ 	}
+ 	return tpg_base != 0 && csid_base != 0 && vfe_base != 0;
+ }
+@@ -765,9 +862,10 @@ bist_mclk_prereq_up(void)
+ static bool
+ subsystem_prereq_up(bool need_axi)
+ {
+-	if (!rpmh_mmcx_voted && cmd_db_base != NULL && rsc_base != 0) {
+-		if (rpmh_vote_arc("mmcx.lvl", 128u, true)) {
+-			rpmh_mmcx_voted = true;
++	if (cmd_db_base != NULL && rsc_base != 0) {
++		uint32_t want_mmcx = need_axi ? 384u : 128u;
++		if (rpmh_mmcx_level < want_mmcx && rpmh_vote_arc("mmcx.lvl", want_mmcx, true)) {
++			rpmh_mmcx_level = want_mmcx;
+ 		}
+ 	}
+ 	if (!rpmh_xo_voted && cmd_db_base != NULL && rsc_base != 0) {
+@@ -795,26 +893,33 @@ subsystem_prereq_up(bool need_axi)
+ 		return false;
+ 	}
+ 	wr(camcc_base + CAM8850_CAMCC_CAMNOC_CTRL, 0xc1u);
+-	/* cam_cc_titan_top_gdsc (0x21334; POLL_CFG_GDSCR at 0x21338 BIT(16) = GDSC_POWER_UP_COMPLETE) */
+-	if (!(rd(camcc_base + CAM8850_CAMCC_TITAN_TOP_CFG_GDSCR) & CAM8850_CFG_GDSCR_PWR_UP_DONE)) {
++	/* cam_cc_titan_top_gdsc (0x21334; must check SW_COLLAPSE==0 && PWR_ON==1 && CFG PWR_UP_DONE==1) */
++	{
+ 		uint32_t g = rd(camcc_base + CAM8850_CAMCC_TITAN_TOP_GDSCR);
+-		wr(camcc_base + CAM8850_CAMCC_TITAN_TOP_GDSCR, g & ~CAM8850_GDSCR_SW_COLLAPSE);
+-		if ((rd(camcc_base + CAM8850_CAMCC_TITAN_TOP_GDSCR) & CAM8850_GDSCR_SW_COLLAPSE) != 0u) {
+-			give_up("titan_top_gdsc SW_COLLAPSE clear failed");
+-			return false;
+-		}
+-		titan_gdsc_on = true;
+-		if (!wait_mmio_bits(camcc_base, CAM8850_CAMCC_TITAN_TOP_CFG_GDSCR, CAM8850_CFG_GDSCR_PWR_UP_DONE,
+-		    CAM8850_CFG_GDSCR_PWR_UP_DONE, 1000u)) {
+-			say("cam8850: titan_top_gdsc PWR_ON timeout (gdscr=%#x cfg=%#x)\n",
++		uint32_t cfg = rd(camcc_base + CAM8850_CAMCC_TITAN_TOP_CFG_GDSCR);
++		if ((g & CAM8850_GDSCR_SW_COLLAPSE) != 0u ||
++		    (g & CAM8850_GDSCR_PWR_ON) == 0u ||
++		    (cfg & CAM8850_CFG_GDSCR_PWR_UP_DONE) == 0u) {
++			wr(camcc_base + CAM8850_CAMCC_TITAN_TOP_GDSCR, g & ~CAM8850_GDSCR_SW_COLLAPSE);
++			if ((rd(camcc_base + CAM8850_CAMCC_TITAN_TOP_GDSCR) & CAM8850_GDSCR_SW_COLLAPSE) != 0u) {
++				give_up("titan_top_gdsc SW_COLLAPSE clear failed");
++				return false;
++			}
++			titan_gdsc_on = true;
++			if (!wait_mmio_bits(camcc_base, CAM8850_CAMCC_TITAN_TOP_CFG_GDSCR, CAM8850_CFG_GDSCR_PWR_UP_DONE,
++			    CAM8850_CFG_GDSCR_PWR_UP_DONE, 20000u) ||
++			    !wait_mmio_bits(camcc_base, CAM8850_CAMCC_TITAN_TOP_GDSCR, CAM8850_GDSCR_PWR_ON,
++			    CAM8850_GDSCR_PWR_ON, 20000u)) {
++				say("cam8850: titan_top_gdsc PWR_ON timeout (gdscr=%#x cfg=%#x)\n",
++				    rd(camcc_base + CAM8850_CAMCC_TITAN_TOP_GDSCR),
++				    rd(camcc_base + CAM8850_CAMCC_TITAN_TOP_CFG_GDSCR));
++				give_up("titan_top_gdsc power-on timeout");
++				return false;
++			}
++			say("cam8850: titan_top_gdsc ON (gdscr=%#x cfg=%#x)\n",
+ 			    rd(camcc_base + CAM8850_CAMCC_TITAN_TOP_GDSCR),
+ 			    rd(camcc_base + CAM8850_CAMCC_TITAN_TOP_CFG_GDSCR));
+-			give_up("titan_top_gdsc power-on timeout");
+-			return false;
+ 		}
+-		say("cam8850: titan_top_gdsc ON (gdscr=%#x cfg=%#x)\n",
+-		    rd(camcc_base + CAM8850_CAMCC_TITAN_TOP_GDSCR),
+-		    rd(camcc_base + CAM8850_CAMCC_TITAN_TOP_CFG_GDSCR));
+ 	}
+ 	return true;
+ }
+@@ -826,7 +931,7 @@ subsystem_prereq_down(void)
+ 		wr(camcc_base + CAM8850_CAMCC_TITAN_TOP_GDSCR,
+ 		    rd(camcc_base + CAM8850_CAMCC_TITAN_TOP_GDSCR) | CAM8850_GDSCR_SW_COLLAPSE);
+ 		(void)wait_mmio_bits(camcc_base, CAM8850_CAMCC_TITAN_TOP_CFG_GDSCR, CAM8850_CFG_GDSCR_PWR_DN_DONE,
+-		    CAM8850_CFG_GDSCR_PWR_DN_DONE, 500u);
++		    CAM8850_CFG_GDSCR_PWR_DN_DONE, 20000u);
+ 		titan_gdsc_on = false;
+ 	}
+ 	cbcr_disable(camcc_base, CAM8850_CAMCC_DRV_AHB_CBCR, &camcc_drv_ahb_on);
+@@ -843,9 +948,9 @@ subsystem_prereq_down(void)
+ 		(void)rpmh_vote_arc("xo.lvl", 0u, false);
+ 		rpmh_xo_voted = false;
+ 	}
+-	if (rpmh_mmcx_voted) {
++	if (rpmh_mmcx_level != 0u) {
+ 		(void)rpmh_vote_arc("mmcx.lvl", 0u, false);
+-		rpmh_mmcx_voted = false;
++		rpmh_mmcx_level = 0u;
+ 	}
+ }
+ 
+@@ -960,7 +1065,9 @@ sensor_power_down_rollback(void)
+ 	}
+ 	active_steps_reached = 0u;
+ 	active_sensor = NULL;
+-	subsystem_prereq_down();
++	if (!camcc_clocks_on) {
++		subsystem_prereq_down();
++	}
+ }
+ 
+ static bool
+@@ -1097,7 +1204,7 @@ struct cam_i2c_bus {
+ static inline void
+ cam_i2c_half_bit(void)
+ {
+-	spin_us(5);                             /* <= 100 kHz */
++	spin_us(2);                             /* ~250 kHz Fast-Mode */
+ }
+ 
+ static inline void
+@@ -1248,6 +1355,43 @@ sensor_i2c_read16(const struct cam8850_sensor_desc *s, uint16_t reg, uint16_t *o
+ 	return ok;
+ }
+ 
++static bool
++sensor_i2c_write8_locked(const struct cam_i2c_bus *b, uint8_t addr7, uint16_t reg, uint8_t val)
++{
++	cam_i2c_start(b);
++	if (!cam_i2c_write(b, (uint8_t)(addr7 << 1)) ||
++	    !cam_i2c_write(b, (uint8_t)(reg >> 8)) ||
++	    !cam_i2c_write(b, (uint8_t)(reg & 0xffu)) ||
++	    !cam_i2c_write(b, val)) {
++		cam_i2c_stop(b);
++		return false;
++	}
++	cam_i2c_stop(b);
++	return true;
++}
++
++static bool
++sensor_i2c_read8(const struct cam8850_sensor_desc *s, uint16_t reg, uint8_t *out)
++{
++	struct cam_i2c_bus b = { .sda = s->sda_gpio, .scl = s->scl_gpio };
++	bool ok = false;
++
++	if (!cam_i2c_take(&b)) { return 0; }
++	cam_i2c_start(&b);
++	if (cam_i2c_write(&b, (uint8_t)(s->i2c_addr_7b << 1)) &&
++	    cam_i2c_write(&b, (uint8_t)(reg >> 8)) &&
++	    cam_i2c_write(&b, (uint8_t)(reg & 0xffu))) {
++		cam_i2c_start(&b);
++		if (cam_i2c_write(&b, (uint8_t)((s->i2c_addr_7b << 1) | 1u))) {
++			*out = cam_i2c_read(&b, false);
++			ok = true;
++		}
++	}
++	cam_i2c_stop(&b);
++	cam_i2c_give_back(&b);
++	return ok;
++}
++
+ static void
+ sensor_i2c_scan_diag(const struct cam8850_sensor_desc *s)
+ {
+@@ -1430,22 +1574,37 @@ smmu_ife_up(uint64_t bytes)
+ 			smmu_old_s2cr = s2cr;
+ 		}
+ 	}
+-	for (smmu_ctx_n = 0; smmu_ctx_n < (idr1 & 0xffu) && used[smmu_ctx_n]; smmu_ctx_n++) {
++	/* Allocate from top down (banks - 2 .. 2), leaving bank 0/1 (HYP/reserved) and
++	 * banks - 1 (pcie_qcom pass-through) untouched on SM8850 apps_smmu. */
++	uint32_t banks = idr1 & 0xffu;
++	smmu_ctx_n = banks;
++	for (uint32_t c = (banks > 2u ? banks - 2u : 0u); c >= 2u; c--) {
++		if (!used[c]) {
++			smmu_ctx_n = c;
++			break;
++		}
+ 	}
+-	if (smmu_match == ~0u || smmu_ctx_n >= (idr1 & 0xffu)) {
++	if (smmu_match == ~0u || smmu_ctx_n >= banks) {
+ 		lck_mtx_unlock(&hakios_smmu_lock);
+ 		give_up("no free SMMU SMR/context");
+ 		return false;
+ 	}
+-	smmu_second = ml_io_map(b->smmu.apps + pages_sz, 0x1000UL);
+-	smmu_context = ml_io_map(b->smmu.apps + (uint64_t)(num_pages + smmu_ctx_n) * pages_sz, 0x1000UL);
++	if (smmu_second == 0) {
++		smmu_second = ml_io_map(b->smmu.apps + pages_sz, 0x1000UL);
++	}
++	if (smmu_context == 0 || smmu_ctx_mapped_n != smmu_ctx_n) {
++		smmu_context = ml_io_map(b->smmu.apps + (uint64_t)(num_pages + smmu_ctx_n) * pages_sz, 0x1000UL);
++		smmu_ctx_mapped_n = smmu_ctx_n;
++	}
+ 	if (smmu_second == 0 || smmu_context == 0 || (rd(smmu_context + SMMU_CB_SCTLR) & 1u)) {
+ 		lck_mtx_unlock(&hakios_smmu_lock);
+ 		give_up("SMMU context busy or unmappable");
+ 		return false;
+ 	}
+-	if (kmem_alloc(kernel_map, &smmu_pt_buf, (2u + thirds) * 4096u,
++	smmu_pt_bytes = round_page((uint64_t)(2u + thirds) * 4096ULL);
++	if (kmem_alloc(kernel_map, &smmu_pt_buf, smmu_pt_bytes,
+ 	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		smmu_pt_bytes = 0;
+ 		lck_mtx_unlock(&hakios_smmu_lock);
+ 		give_up("no memory for SMMU page tables");
+ 		return false;
+@@ -1517,68 +1676,245 @@ smmu_ife_down(void)
+ 		wr(smmu_context + SMMU_CB_SCTLR, 0u);
+ 		wr(smmu_context + SMMU_CB_TLBIASID, smmu_ctx_n);
+ 		wr(smmu_context + SMMU_CB_TLBSYNC, 1u);
++		(void)wait_mmio_bits(smmu_context, SMMU_CB_TLBSTATUS, 1u, 0u, 5000u);
+ 	}
+ 	if (!__atomic_load_n(&cam8850_leaving, __ATOMIC_RELAXED)) {
+ 		lck_mtx_unlock(&hakios_smmu_lock);
+ 	}
++	if (smmu_pt_buf != 0 && smmu_pt_bytes != 0 &&
++	    !__atomic_load_n(&cam8850_leaving, __ATOMIC_RELAXED)) {
++		kmem_free(kernel_map, smmu_pt_buf, smmu_pt_bytes);
++		smmu_pt_buf = 0;
++		smmu_pt_bytes = 0;
++	}
+ 	smmu_active = false;
+ 	smmu_match_taken = false;
+ 	smmu_match = ~0u;
+ }
+ 
+-/* camcc-canoe.ko: ALL 7 TPG RCGs have hw_clk_ctrl=1, flags=0x2 (CFG_HW_CLK_CTRL_MASK BIT(20)) */
+-static const struct { uint32_t off; const char *name; bool hw_clk_ctrl; } camcc_tpg_rcgs[] = {
+-	{ CAM8850_CAMCC_XO_CMD_RCGR,            "cam_cc_xo_src",            true },
+-	{ CAM8850_CAMCC_SLOW_AHB_CMD_RCGR,      "cam_cc_slow_ahb_src",      true },
+-	{ CAM8850_CAMCC_FAST_AHB_CMD_RCGR,      "cam_cc_fast_ahb_src",      true },
+-	{ CAM8850_CAMCC_CAMNOC_RT_AXI_CMD_RCGR, "cam_cc_camnoc_rt_axi_src", true },
+-	{ CAM8850_CAMCC_CPHY_RX_CMD_RCGR,       "cam_cc_cphy_rx_src",       true },
+-	{ CAM8850_CAMCC_IFE_LITE_CSID_CMD_RCGR, "cam_cc_ife_lite_csid_src", true },
+-	{ CAM8850_CAMCC_IFE_LITE_CMD_RCGR,      "cam_cc_ife_lite_src",      true },
+-};
++/* ---- SM8850 Full Titan 1080 Clock/GDSC/PLL Tree (TFE0/1/2 + PLL0/PLL3 + CSID0 + VFE0) -------------- */
+ 
+-static const struct { uint32_t off; const char *name; bool skip_halt; } camcc_tpg_cbcrs[] = {
+-	{ CAM8850_CAMCC_CORE_AHB_CBCR,          "cam_cc_core_ahb",          true },  /* BRANCH_HALT_DELAY */
+-	{ CAM8850_CAMCC_CAM_TOP_AHB_CBCR,       "cam_cc_cam_top_ahb",       false },
+-	{ CAM8850_CAMCC_CAM_TOP_FAST_AHB_CBCR,  "cam_cc_cam_top_fast_ahb",  false },
+-	{ CAM8850_CAMCC_CAMNOC_XO_CBCR,         "cam_cc_camnoc_xo",         false },
+-	{ CAM8850_CAMCC_CAMNOC_RT_AXI_CBCR,     "cam_cc_camnoc_rt_axi",     false },
+-	{ CAM8850_CAMCC_CSID_CSIPHY_RX_CBCR,    "cam_cc_csid_csiphy_rx",    false },
+-	{ CAM8850_CAMCC_IFE_LITE_AHB_CBCR,      "cam_cc_ife_lite_ahb",      false },
+-	{ CAM8850_CAMCC_IFE_LITE_CSID_CBCR,     "cam_cc_ife_lite_csid",     false },
+-	{ CAM8850_CAMCC_IFE_LITE_CPHY_RX_CBCR,  "cam_cc_ife_lite_cphy_rx",  false },
+-	{ CAM8850_CAMCC_IFE_LITE_CBCR,          "cam_cc_ife_lite",          false },
+-	{ CAM8850_CAMCC_CAMNOC_RT_IFE_LITE_CBCR,"cam_cc_camnoc_rt_ife_lite",false },
++static const uint32_t camcc_tfe_gdscs[3] = {
++	CAM8850_CAMCC_TFE0_GDSCR,
++	CAM8850_CAMCC_TFE1_GDSCR,
++	CAM8850_CAMCC_TFE2_GDSCR,
+ };
++static const char *const camcc_tfe_gdsc_names[3] = { "tfe_0", "tfe_1", "tfe_2" };
++static bool camcc_tfe_gdsc_on[3];
++
++static const struct {
++	uint32_t cmd;
++	uint32_t sel;
++	uint32_t hid;
++	const char *name;
++} camcc_full_rcgs[] = {
++	{ CAM8850_CAMCC_CPHY_RX_CMD_RCGR,       1u,  4u, "cphy_rx" },       /* PLL0_MAIN/2.5 = 480 MHz */
++	{ CAM8850_CAMCC_CSID_CMD_RCGR,          1u,  4u, "csid" },          /* PLL0_MAIN/2.5 = 480 MHz */
++	{ CAM8850_CAMCC_TFE0_CMD_RCGR,          6u,  1u, "tfe_0" },         /* PLL3_EVEN/1   = 360.28 MHz */
++	{ CAM8850_CAMCC_CAMNOC_RT_AXI_CMD_RCGR, 1u,  4u, "camnoc_rt_axi" }, /* PLL0_MAIN/2.5 = 480 MHz */
++	{ CAM8850_CAMCC_FAST_AHB_CMD_RCGR,      2u,  3u, "fast_ahb" },      /* PLL0_EVEN/2   = 300 MHz */
++	{ CAM8850_CAMCC_SLOW_AHB_CMD_RCGR,      2u, 14u, "slow_ahb" },      /* PLL0_EVEN/7.5 = 80 MHz */
++};
++static uint32_t camcc_full_rcg_cmd0[sizeof(camcc_full_rcgs) / sizeof(camcc_full_rcgs[0])];
++static uint32_t camcc_full_rcg_cfg0[sizeof(camcc_full_rcgs) / sizeof(camcc_full_rcgs[0])];
++static bool camcc_full_rcgs_saved;
++
++static const struct {
++	uint32_t off;
++	const char *name;
++	bool skip_halt;
++} camcc_full_cbcrs[] = {
++	{ CAM8850_CAMCC_CORE_AHB_CBCR,         "cam_cc_core_ahb",      true  },
++	{ CAM8850_CAMCC_CAM_TOP_AHB_CBCR,      "cam_cc_cpas_ahb",      false },
++	{ CAM8850_CAMCC_CAM_TOP_FAST_AHB_CBCR, "cam_cc_fast_ahb",      false },
++	{ CAM8850_CAMCC_CAMNOC_NRT_AXI_CBCR,   "cam_cc_camnoc_nrt",    false },
++	{ CAM8850_CAMCC_CAMNOC_RT_AXI_CBCR,    "cam_cc_camnoc_rt",     false },
++	{ CAM8850_CAMCC_QDSS_CBCR,             "cam_cc_qdss",          false },
++	{ CAM8850_CAMCC_CSID_CSIPHY_RX_CBCR,   "cam_cc_csiphy_rx",     false },
++	{ CAM8850_CAMCC_CSID_CBCR,             "cam_cc_csid",          false },
++	{ CAM8850_CAMCC_VFE0_CBCR,             "cam_cc_vfe0",          false },
++	{ CAM8850_CAMCC_VFE0_FAST_AHB_CBCR,    "cam_cc_vfe0_fast_ahb", false },
++	{ CAM8850_CAMCC_CPAS_VFE0_CBCR,        "cam_cc_cpas_vfe0",     false },
++	{ CAM8850_CAMCC_CPAS_VFE1_CBCR,        "cam_cc_cpas_vfe1",     false },
++	{ CAM8850_CAMCC_CPAS_VFE2_CBCR,        "cam_cc_cpas_vfe2",     false },
++};
++static bool camcc_full_cbcr_set[sizeof(camcc_full_cbcrs) / sizeof(camcc_full_cbcrs[0])];
++
++static bool
++camcc_gdsc_up(uint32_t gdscr, const char *name, bool *track)
++{
++	uint32_t g = rd(camcc_base + gdscr);
++	uint32_t cfg = rd(camcc_base + gdscr + 4u);
++
++	if ((g & CAM8850_GDSCR_SW_COLLAPSE) == 0u &&
++	    (g & CAM8850_GDSCR_PWR_ON) != 0u &&
++	    (cfg & CAM8850_CFG_GDSCR_PWR_UP_DONE) != 0u) {
++		*track = false;
++		return true;
++	}
++	wr(camcc_base + gdscr, g & ~CAM8850_GDSCR_SW_COLLAPSE);
++	if (!wait_mmio_bits(camcc_base, gdscr + 4u, CAM8850_CFG_GDSCR_PWR_UP_DONE,
++	    CAM8850_CFG_GDSCR_PWR_UP_DONE, 50000u) ||
++	    !wait_mmio_bits(camcc_base, gdscr, CAM8850_GDSCR_PWR_ON,
++	    CAM8850_GDSCR_PWR_ON, 50000u)) {
++		say("cam8850: %s gdsc power-on timeout (gdscr=%#x cfg=%#x)\n",
++		    name, rd(camcc_base + gdscr), rd(camcc_base + gdscr + 4u));
++		give_up("camcc GDSC power-on timeout");
++		return false;
++	}
++	cam8850_wait_ms(1u);
++	wr(camcc_base + gdscr, rd(camcc_base + gdscr) | (1u << 11)); /* RETAIN_FF */
++	*track = true;
++	return true;
++}
++
++static void
++camcc_gdsc_down(uint32_t gdscr, bool *track)
++{
++	if (!*track || camcc_base == 0) {
++		return;
++	}
++	wr(camcc_base + gdscr, rd(camcc_base + gdscr) | CAM8850_GDSCR_SW_COLLAPSE);
++	(void)wait_mmio_bits(camcc_base, gdscr + 4u, CAM8850_CFG_GDSCR_PWR_DN_DONE,
++	    CAM8850_CFG_GDSCR_PWR_DN_DONE, 20000u);
++	*track = false;
++}
+ 
+-static bool camcc_tpg_cbcr_set[sizeof(camcc_tpg_cbcrs) / sizeof(camcc_tpg_cbcrs[0])];
++static bool camcc_pll0_on, camcc_pll3_on;
++
++static void
++camcc_pll_disable(uint32_t off, bool *track)
++{
++	if (!*track || camcc_base == 0) {
++		return;
++	}
++	/* Exact clk_alpha_pll_lucid_evo_disable(): OUTCTRL=0, outputs off, STANDBY, RESET_N=0 */
++	wr(camcc_base + off + 0x00u, rd(camcc_base + off + 0x00u) & ~1u);
++	wr(camcc_base + off + 0x18u, rd(camcc_base + off + 0x18u) & ~7u);
++	wr(camcc_base + off + 0x04u, 0u);
++	wr(camcc_base + off + 0x00u, rd(camcc_base + off + 0x00u) & ~(1u << 2));
++	spin_us(5);
++	*track = false;
++}
++
++static bool
++camcc_pll_enable(uint32_t off, uint32_t l_val, uint32_t alpha, uint32_t user_ctl, const char *name, bool *track)
++{
++	uint32_t mode0 = rd(camcc_base + off + 0x00u);
++	uint32_t opmode0 = rd(camcc_base + off + 0x04u);
++
++	/* Only trust an already-running PLL if LOCK_DET (bit 31) is genuinely asserted */
++	if ((opmode0 & 1u) != 0u && (mode0 & 0x80000005u) == 0x80000005u) {
++		wr(camcc_base + off + 0x18u, rd(camcc_base + off + 0x18u) | (user_ctl & 7u));
++		*track = false;
++		say("cam8850: %s already locked (mode=%#x opmode=%#x user=%#x)\n",
++		    name, mode0, opmode0, rd(camcc_base + off + 0x18u));
++		return true;
++	}
++	/* Exact clk_lucid_evo_pll_configure() + clk_alpha_pll_lucid_evo_enable() */
++	wr(camcc_base + off + 0x00u, rd(camcc_base + off + 0x00u) & ~1u);        /* OUTCTRL=0 */
++	wr(camcc_base + off + 0x04u, 0u);                                        /* OPMODE=STANDBY */
++	wr(camcc_base + off + 0x00u, rd(camcc_base + off + 0x00u) & ~(1u << 2)); /* RESET_N=0 */
++	spin_us(5);
++	uint32_t cur_l = rd(camcc_base + off + 0x10u);
++	uint32_t eff_l = (l_val & 0xffff0000u) ? l_val :
++	    (((cur_l & 0xffff0000u) ? (cur_l & 0xffff0000u) : 0x00480000u) | (l_val & 0xffffu));
++	wr(camcc_base + off + 0x20u, 0x25c400e7u);
++	wr(camcc_base + off + 0x24u, 0x0a8062e0u);
++	wr(camcc_base + off + 0x28u, 0xf51dea20u);
++	wr(camcc_base + off + 0x10u, eff_l);
++	wr(camcc_base + off + 0x14u, alpha);
++	wr(camcc_base + off + 0x18u, user_ctl & ~7u);
++	wr(camcc_base + off + 0x1cu, 0x2u);
++	/* Bring out of reset in STANDBY, then RUN and wait for LOCK_DET (bit 31) */
++	wr(camcc_base + off + 0x00u, rd(camcc_base + off + 0x00u) | (1u << 2));
++	spin_us(5);
++	wr(camcc_base + off + 0x04u, 0x1u);
++	if (!wait_mmio_bits(camcc_base, off + 0x00u, 0x80000000u, 0x80000000u, 50000u)) {
++		uint32_t m_now = rd(camcc_base + off + 0x00u);
++		say("cam8850: %s LOCK_DET timeout (mode=%#x opmode=%#x l=%#x->%#x)\n",
++		    name, m_now, rd(camcc_base + off + 0x04u), cur_l, eff_l);
++		if ((m_now & 0x20000000u) == 0u) {
++			wr(camcc_base + off + 0x04u, 0u);
++			wr(camcc_base + off + 0x00u, rd(camcc_base + off + 0x00u) & ~(1u << 2));
++			give_up("camcc PLL lock failed");
++			return false;
++		}
++	}
++	wr(camcc_base + off + 0x18u, user_ctl);
++	wr(camcc_base + off + 0x00u, rd(camcc_base + off + 0x00u) | 1u);         /* OUTCTRL=1 */
++	*track = true;
++	say("cam8850: %s locked (mode=%#x opmode=%#x user=%#x)\n",
++	    name, rd(camcc_base + off + 0x00u), rd(camcc_base + off + 0x04u),
++	    rd(camcc_base + off + 0x18u));
++	return true;
++}
++
++static bool
++camcc_rcg_set_src(uint32_t cmd_off, uint32_t sel, uint32_t hid, const char *name)
++{
++	uint32_t cfg_off = cmd_off + 4u;
++	uint32_t cfg0 = rd(camcc_base + cfg_off);
++	uint32_t mask = 0x371fu | CAM8850_RCG_CFG_HW_CLK_CTRL;
++
++	wr(camcc_base + cmd_off, rd(camcc_base + cmd_off) | CAM8850_RCG_CMD_ROOT_EN);
++	(void)wait_mmio_bits(camcc_base, cmd_off, CAM8850_RCG_CMD_ROOT_OFF, 0u, 1000u);
++	wr(camcc_base + cfg_off, (cfg0 & ~mask) | ((sel & 7u) << 8) | (hid & 0x1fu));
++	wr(camcc_base + cmd_off, rd(camcc_base + cmd_off) | CAM8850_RCG_CMD_UPDATE);
++	if (!wait_mmio_bits(camcc_base, cmd_off, CAM8850_RCG_CMD_UPDATE, 0u, 5000u)) {
++		say("cam8850: RCG %s (%#x) update timeout (cmd=%#x cfg=%#x)\n",
++		    name, cmd_off, rd(camcc_base + cmd_off), rd(camcc_base + cfg_off));
++		give_up("camcc RCG update timeout");
++		return false;
++	}
++	return true;
++}
+ 
+ static bool
+ camcc_tpg_clocks_up(void)
+ {
+-	for (unsigned i = 0; i < sizeof(camcc_tpg_rcgs) / sizeof(camcc_tpg_rcgs[0]); i++) {
+-		if (!rcg_set_xo(camcc_base, camcc_tpg_rcgs[i].off, camcc_tpg_rcgs[i].name, NULL,
+-		    camcc_tpg_rcgs[i].hw_clk_ctrl)) {
++	if (camcc_clocks_on) {
++		return true;
++	}
++	if (!subsystem_prereq_up(true)) {
++		return false;
++	}
++	for (unsigned i = 0; i < 3u; i++) {
++		if (!camcc_gdsc_up(camcc_tfe_gdscs[i], camcc_tfe_gdsc_names[i], &camcc_tfe_gdsc_on[i])) {
++			return false;
++		}
++	}
++	if (!camcc_pll_enable(CAM8850_CAMCC_PLL0_OFF, 0x0000003eu, 0x8000u, 0x840fu, "camcc_pll0", &camcc_pll0_on) ||
++	    !camcc_pll_enable(CAM8850_CAMCC_PLL3_OFF, 0x00000025u, 0x8777u, 0x040fu, "camcc_pll3", &camcc_pll3_on)) {
++		return false;
++	}
++	for (unsigned i = 0; i < sizeof(camcc_full_rcgs) / sizeof(camcc_full_rcgs[0]); i++) {
++		camcc_full_rcg_cmd0[i] = rd(camcc_base + camcc_full_rcgs[i].cmd);
++		camcc_full_rcg_cfg0[i] = rd(camcc_base + camcc_full_rcgs[i].cmd + 4u);
++	}
++	camcc_full_rcgs_saved = true;
++	for (unsigned i = 0; i < sizeof(camcc_full_rcgs) / sizeof(camcc_full_rcgs[0]); i++) {
++		if (!camcc_rcg_set_src(camcc_full_rcgs[i].cmd, camcc_full_rcgs[i].sel,
++		    camcc_full_rcgs[i].hid, camcc_full_rcgs[i].name)) {
+ 			return false;
+ 		}
+ 	}
+-	for (unsigned i = 0; i < sizeof(camcc_tpg_cbcrs) / sizeof(camcc_tpg_cbcrs[0]); i++) {
+-		camcc_tpg_cbcr_set[i] = false;
+-		if (!cbcr_enable_opts(camcc_base, camcc_tpg_cbcrs[i].off, camcc_tpg_cbcrs[i].name,
+-		    &camcc_tpg_cbcr_set[i], camcc_tpg_cbcrs[i].skip_halt)) {
++	for (unsigned i = 0; i < sizeof(camcc_full_cbcrs) / sizeof(camcc_full_cbcrs[0]); i++) {
++		camcc_full_cbcr_set[i] = false;
++		if (!cbcr_enable_opts(camcc_base, camcc_full_cbcrs[i].off, camcc_full_cbcrs[i].name,
++		    &camcc_full_cbcr_set[i], camcc_full_cbcrs[i].skip_halt)) {
+ 			return false;
+ 		}
+-		if (camcc_tpg_cbcrs[i].off == CAM8850_CAMCC_CORE_AHB_CBCR) {
+-			camcc_core_ahb_on = camcc_tpg_cbcr_set[i];
+-			spin_us(200);           /* BRANCH_HALT_DELAY */
++		if (camcc_full_cbcrs[i].off == CAM8850_CAMCC_CORE_AHB_CBCR) {
++			camcc_core_ahb_on = camcc_full_cbcr_set[i];
++			cam8850_wait_ms(1u);
+ 		}
+ 	}
+ 	camcc_clocks_on = true;
+-	say("cam8850: camcc TPG clocks ON (top_ahb=%#x rt_axi=%#x ife_lite=%#x csid=%#x)\n",
+-	    rd(camcc_base + CAM8850_CAMCC_CAM_TOP_AHB_CBCR),
+-	    rd(camcc_base + CAM8850_CAMCC_CAMNOC_RT_AXI_CBCR),
+-	    rd(camcc_base + CAM8850_CAMCC_IFE_LITE_CBCR),
+-	    rd(camcc_base + CAM8850_CAMCC_IFE_LITE_CSID_CBCR));
++	say("cam8850: Titan 1080 full clocks ON (csid=%#x vfe0=%#x rt_axi=%#x)\n",
++	    rd(camcc_base + CAM8850_CAMCC_CSID_CBCR),
++	    rd(camcc_base + CAM8850_CAMCC_VFE0_CBCR),
++	    rd(camcc_base + CAM8850_CAMCC_CAMNOC_RT_AXI_CBCR));
+ 	return true;
+ }
+ 
+@@ -1588,50 +1924,47 @@ camcc_tpg_clocks_down(void)
+ 	if (camcc_base == 0) {
+ 		return;
+ 	}
+-	for (int i = (int)(sizeof(camcc_tpg_cbcrs) / sizeof(camcc_tpg_cbcrs[0])) - 1; i >= 0; i--) {
+-		cbcr_disable(camcc_base, camcc_tpg_cbcrs[i].off, &camcc_tpg_cbcr_set[i]);
++	for (int i = (int)(sizeof(camcc_full_cbcrs) / sizeof(camcc_full_cbcrs[0])) - 1; i >= 0; i--) {
++		cbcr_disable(camcc_base, camcc_full_cbcrs[i].off, &camcc_full_cbcr_set[i]);
++	}
++	if (camcc_full_rcgs_saved) {
++		for (int i = (int)(sizeof(camcc_full_rcgs) / sizeof(camcc_full_rcgs[0])) - 1; i >= 0; i--) {
++			uint32_t c = camcc_full_rcgs[i].cmd;
++			wr(camcc_base + c, rd(camcc_base + c) | CAM8850_RCG_CMD_ROOT_EN);
++			wr(camcc_base + c + 4u, camcc_full_rcg_cfg0[i]);
++			wr(camcc_base + c, rd(camcc_base + c) | CAM8850_RCG_CMD_UPDATE);
++			(void)wait_mmio_bits(camcc_base, c, CAM8850_RCG_CMD_UPDATE, 0u, 1000u);
++			wr(camcc_base + c, camcc_full_rcg_cmd0[i]);
++		}
++		camcc_full_rcgs_saved = false;
++	}
++	camcc_pll_disable(CAM8850_CAMCC_PLL3_OFF, &camcc_pll3_on);
++	camcc_pll_disable(CAM8850_CAMCC_PLL0_OFF, &camcc_pll0_on);
++	for (int i = 2; i >= 0; i--) {
++		camcc_gdsc_down(camcc_tfe_gdscs[i], &camcc_tfe_gdsc_on[i]);
+ 	}
+ 	camcc_core_ahb_on = false;
+ 	camcc_clocks_on = false;
+ }
+ 
+-static bool
+-blk_write_checked(vm_offset_t base, uint32_t off, uint32_t val, const char *blk, bool check)
+-{
+-	wr(base + off, val);
+-	hakios_barrier();
+-	if (check && rd(base + off) != val) {
+-		say("cam8850: %s %#x <- %#x readback %#x\n", blk, off, val, rd(base + off));
+-		give_up("camera block register readback mismatch");
+-		return false;
+-	}
+-	return true;
+-}
+-
+ static void
+ tpg_pipeline_down(void)
+ {
+-	if (tpg_running && tpg_base != 0) {
+-		wr(tpg_base + CAM8850_TPG_CTRL, 0u);
+-		wr(tpg_base + CAM8850_TPG_CLEAR, 1u);
+-		tpg_running = false;
++	if (vfe_running && vfe_base != 0) {
++		wr(vfe_base + CAM8850_VFE0_WM17_CFG, 0u);
++		vfe_running = false;
+ 	}
+ 	if (csid_running && csid_base != 0) {
++		wr(csid_base + CAM8850_CSID0_RDI0_CTRL, 0u);
+ 		wr(csid_base + CAM8850_CSID_BUF_DONE_MASK, 0u);
+-		wr(csid_base + CAM8850_CSID_RDI0_IRQ_MASK, 0u);
+-		wr(csid_base + CAM8850_CSID_RDI0_CTRL, 0u);     /* Gen3: stop RDI0 */
+-		wr(csid_base + CAM8850_CSID_RDI0_CFG0, rd(csid_base + CAM8850_CSID_RDI0_CFG0) & ~(1u << 31));
+ 		wr(csid_base + CAM8850_CSID_CSI2_RX_CFG0, 0u);
+ 		csid_running = false;
+ 	}
+-	if (vfe_running && vfe_base != 0) {
+-		wr(vfe_base + CAM8850_VFE_BUS_WM0_CFG, 0u);
+-		if (csid_base != 0) {
+-			wr(csid_base + CAM8850_CSID_RUP_AUP_CMD, CAM8850_CSID_RUP_AUP_RDI0);
+-		}
+-		spin_us(500);
+-		vfe_running = false;
++	if (tpg_running && tpg_base != 0) {
++		wr(tpg_base + CAM8850_TPG_CLEAR, 1u);   /* CTRL_CMD: HW_RESET = stream off */
++		tpg_running = false;
+ 	}
++	cam8850_wait_ms(1u);
+ 	smmu_ife_down();
+ 	camcc_tpg_clocks_down();
+ 	subsystem_prereq_down();
+@@ -1644,13 +1977,14 @@ run_tpg_capture(void)
+ 	struct cam8850_frame_header *hdr;
+ 	bool got_frame = false;
+ 
+-	if (!cam8850_build_tpg_plan(&plan, 1280u, 960u, 0u, 4u, false)) {
++	/* Use 640x480 RAW10 (stride 800, frame_bytes 384000, WM_FRAME_INCR=0x5dc) */
++	if (!cam8850_build_tpg_plan(&plan, 640u, 480u, 0u, 4u, false)) {
+ 		return false;
+ 	}
+-	say("cam8850: [cam8850=3] TPG13 -> CSID-lite0 -> VFE-lite0 -> DDR (%ux%u RAW10, stride %u)\n",
++	say("cam8850: [cam8850=3] TPG15 -> CSID0 -> VFE0(WM17) -> DDR (%ux%u RAW10, stride %u)\n",
+ 	    plan.width, plan.height, plan.stride);
+ 	if (!map_tpg_blocks()) {
+-		give_up("cannot map TPG/CSID-lite0/VFE-lite0");
++		give_up("cannot map TPG15/CSID0/VFE0");
+ 		return false;
+ 	}
+ 
+@@ -1669,7 +2003,7 @@ run_tpg_capture(void)
+ 	hdr->bayer = 0u;
+ 	hdr->frame_bytes = plan.frame_bytes;
+ 	hdr->source = 0u;
+-	strlcpy(hdr->sensor, "SM8850-TPG104", sizeof(hdr->sensor));
++	strlcpy(hdr->sensor, "SM8850-TPG15", sizeof(hdr->sensor));
+ 	hakios_cache_flush(frame_buf, frame_buf + frame_buf_bytes);
+ 	loader_recording[0] = kvtophys(frame_buf);
+ 	loader_recording[1] = frame_buf_bytes;
+@@ -1680,170 +2014,1881 @@ run_tpg_capture(void)
+ 		return false;
+ 	}
+ 
+-	say("cam8850: TPG13 ver=%#x, CSID-lite0 ver=%#x, VFE-lite0 bus=%#x\n",
++	cam8850_wait_ms(2u);
++	say("cam8850: TPG15 ver=%#x, CSID0 ver=%#x, VFE0 ver=%#x\n",
+ 	    rd(tpg_base + CAM8850_TPG_HW_VERSION),
+ 	    rd(csid_base + CAM8850_CSID_HW_VERSION),
+-	    rd(vfe_base + CAM8850_VFE_BUS_HW_VERSION));
++	    rd(vfe_base + 0x0u));
+ 
+-	/* Reset CSID-lite0 Gen3 (0x3000000a, camss-csid-gen3.c): RST_CFG(0x0c) + RST_CMD(0x10) */
+-	wr(csid_base + CAM8850_CSID_TOP_IRQ_CLEAR, 1u);
+-	wr(csid_base + CAM8850_CSID_IRQ_CMD, CAM8850_CSID_IRQ_CMD_CLEAR);
+-	wr(csid_base + CAM8850_CSID_TOP_IRQ_MASK, 1u);
+-	wr(csid_base + CAM8850_CSID_BUF_DONE_CLEAR, 0x3u);
++	/* Pre-fill slot 0 with sentinel 0xa5a5a5a5 to prove VFE0 DMA overwrote real pixels */
++	{
++		uint32_t *fb = (uint32_t *)(frame_buf + CAM8850_HDR_BYTES);
++		for (uint32_t i = 0; i < plan.frame_bytes / 4u; i++) {
++			fb[i] = 0xa5a5a5a5u;
++		}
++		hakios_cache_flush(frame_buf + CAM8850_HDR_BYTES,
++		    frame_buf + CAM8850_HDR_BYTES + plan.frame_bytes);
++	}
++
++	/* 1. Reset CSID0 Titan 1080 */
++	wr(csid_base + CAM8850_CSID_TOP_IRQ_CLEAR, 0x9u);
++	wr(csid_base + CAM8850_CSID_TOP_IRQ_MASK, 0x9u);
++	wr(csid_base + CAM8850_CSID_BUF_DONE_CLEAR, CAM8850_CSID_BUF_DONE_VC0);
++	wr(csid_base + CAM8850_CSID_BUF_DONE_MASK, CAM8850_CSID_BUF_DONE_VC0);
+ 	wr(csid_base + CAM8850_CSID_IRQ_CMD, CAM8850_CSID_IRQ_CMD_CLEAR);
+-	wr(csid_base + CAM8850_CSID_BUF_DONE_MASK, 0x3u);
+ 	wr(csid_base + CAM8850_CSID_RST_CFG, CAM8850_CSID_RST_MODE | CAM8850_CSID_RST_LOCATION);
+ 	wr(csid_base + CAM8850_CSID_RST_CMD, CAM8850_CSID_SELECT_HW_RST | CAM8850_CSID_SELECT_IRQ_RST);
+ 	if (!wait_mmio_bits(csid_base, CAM8850_CSID_TOP_IRQ_STATUS, 1u, 1u, 100000u)) {
+-		say("cam8850: CSID-lite0 Gen3 reset timeout (rst_cfg=%#x rst_cmd=%#x top_irq=%#x)\n",
+-		    rd(csid_base + CAM8850_CSID_RST_CFG),
+-		    rd(csid_base + CAM8850_CSID_RST_CMD),
+-		    rd(csid_base + CAM8850_CSID_TOP_IRQ_STATUS));
+-		give_up("CSID-lite0 reset timeout");
++		say("cam8850: CSID0 reset timeout (top_irq=%#x)\n", rd(csid_base + CAM8850_CSID_TOP_IRQ_STATUS));
++		give_up("CSID0 reset timeout");
+ 		tpg_pipeline_down();
+ 		return false;
+ 	}
+-	wr(csid_base + CAM8850_CSID_TOP_IRQ_CLEAR, 1u);
++	wr(csid_base + CAM8850_CSID_TOP_IRQ_CLEAR, 0x9u);
+ 	wr(csid_base + CAM8850_CSID_IRQ_CMD, CAM8850_CSID_IRQ_CMD_CLEAR);
+-	say("cam8850: CSID-lite0 Gen3 reset OK\n");
+-
+-	/* Configure VFE-lite0 Gen3 BUS_WR WM0 -> SMMU IOVA (camss-vfe-gen3.c: addr>>8, frame_incr>>8) */
+-	if (!blk_write_checked(vfe_base, CAM8850_VFE_BUS_CGC_OVD, 0x7ffffffu, "VFE", false) ||
+-	    !blk_write_checked(vfe_base, CAM8850_VFE_BUS_TEST_CTRL, 0u, "VFE", false) ||
+-	    !blk_write_checked(vfe_base, CAM8850_VFE_BUS_IRQ_CLEAR0, 0xffffffffu, "VFE", false) ||
+-	    !blk_write_checked(vfe_base, CAM8850_VFE_BUS_IRQ_CLEAR1, 0xffffffffu, "VFE", false) ||
+-	    !blk_write_checked(vfe_base, CAM8850_VFE_BUS_IRQ_CLEAR_GLOB, 1u, "VFE", false) ||
+-	    !blk_write_checked(vfe_base, CAM8850_VFE_BUS_WM0_IMAGE_CFG0, 0xffffu, "VFE", false) ||
+-	    !blk_write_checked(vfe_base, CAM8850_VFE_BUS_WM0_IMAGE_CFG2, 0xffffu, "VFE", false) ||
+-	    !blk_write_checked(vfe_base, CAM8850_VFE_BUS_WM0_PACKER_CFG, 0u, "VFE", false) ||
+-	    !blk_write_checked(vfe_base, CAM8850_VFE_BUS_WM0_FDROP_PER, 0u, "VFE", false) ||
+-	    !blk_write_checked(vfe_base, CAM8850_VFE_BUS_WM0_FDROP_PAT, 1u, "VFE", false) ||
+-	    !blk_write_checked(vfe_base, CAM8850_VFE_BUS_WM0_IRQ_SUB_PER, 0u, "VFE", false) ||
+-	    !blk_write_checked(vfe_base, CAM8850_VFE_BUS_WM0_IRQ_SUB_PAT, 1u, "VFE", false) ||
+-	    !blk_write_checked(vfe_base, CAM8850_VFE_BUS_WM0_MMU_PREF, 1u, "VFE", false) ||
+-	    !blk_write_checked(vfe_base, CAM8850_VFE_BUS_WM0_MMU_MAX_OFF, 0xffffffffu, "VFE", false) ||
+-	    !blk_write_checked(vfe_base, CAM8850_VFE_BUS_IRQ_MASK1, 1u, "VFE", false) ||
+-	    !blk_write_checked(vfe_base, CAM8850_VFE_BUS_WM0_IMAGE_ADDR, (uint32_t)((CAM8850_IOVA_BASE + CAM8850_HDR_BYTES) >> 8), "VFE", false) ||
+-	    !blk_write_checked(vfe_base, CAM8850_VFE_BUS_WM0_FRAME_INCR, plan.frame_bytes >> 8, "VFE", false) ||
+-	    !blk_write_checked(vfe_base, CAM8850_VFE_BUS_WM0_CFG, CAM8850_VFE_WM_CFG_EN | CAM8850_VFE_WM_CFG_MODE_FRAME, "VFE", false)) {
+-		tpg_pipeline_down();
+-		return false;
+-	}
+-	vfe_running = true;
+-
+-	/* Configure CSID-lite0 Gen3 RX + RDI0 (camss-csid-gen3.c) and trigger RUP/AUP */
+-	if (!blk_write_checked(csid_base, CAM8850_CSID_RDI0_CFG0, plan.csid_rdi0_cfg0, "CSID", false) ||
+-	    !blk_write_checked(csid_base, CAM8850_CSID_RDI0_CFG1, plan.csid_rdi0_cfg1, "CSID", false) ||
+-	    !blk_write_checked(csid_base, CAM8850_CSID_RDI0_IRQ_SUB_PER, 0u, "CSID", false) ||
+-	    !blk_write_checked(csid_base, CAM8850_CSID_RDI0_IRQ_SUB_PAT, 1u, "CSID", false) ||
+-	    !blk_write_checked(csid_base, CAM8850_CSID_RDI0_CTRL, 0u, "CSID", false) ||
+-	    !blk_write_checked(csid_base, CAM8850_CSID_RDI0_CFG0, plan.csid_rdi0_cfg0 | (1u << 31), "CSID", false) ||
+-	    !blk_write_checked(csid_base, CAM8850_CSID_CSI2_RX_CFG0, plan.csid_rx_cfg0, "CSID", false) ||
+-	    !blk_write_checked(csid_base, CAM8850_CSID_CSI2_RX_CFG1, plan.csid_rx_cfg1, "CSID", false) ||
+-	    !blk_write_checked(csid_base, CAM8850_CSID_RDI0_CTRL, 1u, "CSID", false) ||
+-	    !blk_write_checked(csid_base, CAM8850_CSID_RUP_AUP_CMD, CAM8850_CSID_RUP_AUP_RDI0, "CSID", false)) {
+-		tpg_pipeline_down();
+-		return false;
+-	}
++	say("cam8850: CSID0 Titan 1080 reset OK\n");
++
++	/* 2. Configure TPG15 v2.4.0 (640x480 RAW10 color bars, 4-lane; defer TEST_EN until last) */
++	wr(tpg_base + CAM8850_TPG_CLEAR, 0x1u);
++	cam8850_wait_ms(1u);
++	wr(tpg_base + CAM8850_TPG_VC0_CFG0, 0u);
++	wr(tpg_base + CAM8850_TPG_VC0_LFSR_SEED, 0x12345678u);
++	wr(tpg_base + CAM8850_TPG_VC0_HBI_CFG, 0x442u);
++	wr(tpg_base + CAM8850_TPG_VC0_VBI_CFG, 0x30u);
++	wr(tpg_base + CAM8850_TPG_VC0_COLOR_BARS_CFG, 0xa00u);
++	wr(tpg_base + CAM8850_TPG_VC0_DT0_CFG0, (plan.width << 16) | plan.height);
++	wr(tpg_base + CAM8850_TPG_VC0_DT0_CFG1, CAM8850_MIPI_DT_RAW10);
++	wr(tpg_base + CAM8850_TPG_VC0_DT0_CFG2, 0x20000be8u);
++	wr(tpg_base + CAM8850_TPG_CTRL, 0x30u);
++
++	/* 3. Configure CSID0 RX (tpg15/tpg2 mux_sel=3 -> 0x38032103) + RDI0 @ 0x5480 */
++	wr(csid_base + CAM8850_CSID_CSI2_RX_CFG0, 0x38032103u);
++	wr(csid_base + CAM8850_CSID_CSI2_RX_CFG1, 1u);
++	for (unsigned tries = 0; tries < 50u; tries++) {
++		wr(csid_base + CAM8850_CSID0_RDI0_CFG0, 0x002bf160u);
++		if (rd(csid_base + CAM8850_CSID0_RDI0_CFG0) == 0x002bf160u) {
++			break;
++		}
++		cam8850_wait_ms(1u);
++	}
++	wr(csid_base + CAM8850_CSID0_RDI0_CFG1, 0x8000u);
++	wr(csid_base + CAM8850_CSID0_RDI0_PIX_STORE_CFG0, 0x9u);
++	wr(csid_base + CAM8850_CSID0_RDI0_CTRL, 0u);
++	wr(csid_base + CAM8850_CSID0_RDI0_CFG0, rd(csid_base + CAM8850_CSID0_RDI0_CFG0) | (1u << 31));
++	for (unsigned i = 0; i < 2u; i++) {
++		wr(csid_base + CAM8850_CSID_AUP_CMD, CAM8850_CSID_RUP_AUP_RDI0);
++		wr(csid_base + CAM8850_CSID_RUP_AUP_CMD, 1u);
++	}
++	wr(csid_base + CAM8850_CSID_RUP_CMD, CAM8850_CSID_RUP_AUP_RDI0);
++	wr(csid_base + CAM8850_CSID_RUP_AUP_CMD, 1u);
++	wr(csid_base + CAM8850_CSID0_RDI0_CTRL, 1u);
+ 	csid_running = true;
+ 
+-	/* Program standalone TPG13 (ver 0x20040000 = v2.0.x, camss-tpg-gen1.c) and start color-bar stream */
+-	if (!blk_write_checked(tpg_base, CAM8850_TPG_VC0_GAIN_CFG, 0u, "TPG", false) ||
+-	    !blk_write_checked(tpg_base, CAM8850_TPG_VC0_CFG0, plan.tpg_vc0_cfg0, "TPG", false) ||
+-	    !blk_write_checked(tpg_base, CAM8850_TPG_VC0_LFSR_SEED, 0x12345678u, "TPG", false) ||
+-	    !blk_write_checked(tpg_base, CAM8850_TPG_VC0_HBI_CFG, plan.tpg_vc0_hbi, "TPG", false) ||
+-	    !blk_write_checked(tpg_base, CAM8850_TPG_VC0_VBI_CFG, plan.tpg_vc0_vbi, "TPG", false) ||
+-	    !blk_write_checked(tpg_base, CAM8850_TPG_VC0_COLOR_BARS_CFG, plan.tpg_vc0_color_bars, "TPG", false) ||
+-	    !blk_write_checked(tpg_base, CAM8850_TPG_VC0_DT0_CFG0, plan.tpg_vc0_dt0_cfg0, "TPG", false) ||
+-	    !blk_write_checked(tpg_base, CAM8850_TPG_VC0_DT0_CFG1, plan.tpg_vc0_dt0_cfg1, "TPG", false) ||
+-	    !blk_write_checked(tpg_base, CAM8850_TPG_VC0_DT0_CFG2, plan.tpg_vc0_dt0_cfg2, "TPG", false) ||
+-	    !blk_write_checked(tpg_base, CAM8850_TPG_CTRL, plan.tpg_ctrl, "TPG", false)) {
+-		tpg_pipeline_down();
+-		return false;
+-	}
+-	tpg_running = true;
++	/* 4. Configure VFE0 BUS_WR WM 0x17 (RDI0) @ 0x2c00 -> SMMU IOVA >> 8 */
++	uint32_t stride_aligned = (plan.stride + 15u) & ~15u;
++	uint32_t frame_incr = (stride_aligned * plan.height) >> 8;
++	wr(vfe_base + CAM8850_VFE0_BUS_CGC_OVD, 0x7ffffffu);
++	wr(vfe_base + CAM8850_VFE0_BUS_TEST_BUS_CTRL, 0u);
++	wr(vfe_base + CAM8850_VFE0_WM17_FRAME_INCR, frame_incr);
++	wr(vfe_base + CAM8850_VFE0_WM17_IMAGE_CFG0, 0xffffu);
++	wr(vfe_base + CAM8850_VFE0_WM17_IMAGE_CFG2, 0xffffu);
++	wr(vfe_base + CAM8850_VFE0_WM17_PACKER_CFG, 0u);
++	wr(vfe_base + CAM8850_VFE0_WM17_IRQ_SUB_PERIOD, 0u);
++	wr(vfe_base + CAM8850_VFE0_WM17_IRQ_SUB_PATTERN, 1u);
++	wr(vfe_base + CAM8850_VFE0_WM17_FD_PERIOD, 0u);
++	wr(vfe_base + CAM8850_VFE0_WM17_FD_PATTERN, 1u);
++	wr(vfe_base + CAM8850_VFE0_WM17_MMU_PREFETCH_CFG, 1u);
++	wr(vfe_base + CAM8850_VFE0_WM17_MMU_PREFETCH_MAX, 0xffffffffu);
++	wr(vfe_base + CAM8850_VFE0_WM17_IMAGE_ADDR,
++	    (uint32_t)((CAM8850_IOVA_BASE + CAM8850_HDR_BYTES) >> 8));
++	wr(vfe_base + CAM8850_VFE0_WM17_CFG, CAM8850_VFE_WM_CFG_EN | CAM8850_VFE_WM_CFG_MODE_FRAME);
++	wr(csid_base + CAM8850_CSID_RUP_CMD, CAM8850_CSID_RUP_AUP_RDI0);
++	wr(csid_base + CAM8850_CSID_RUP_AUP_CMD, 1u);
++	vfe_running = true;
+ 
+-	for (unsigned ms = 0; ms < 1000u; ms += 50u) {
+-		cam8850_wait_ms(50u);
+-		if ((rd(csid_base + CAM8850_CSID_BUF_DONE_STATUS) & 0x3u) != 0u ||
+-		    (rd(vfe_base + CAM8850_VFE_BUS_IRQ_STATUS1) & 1u) != 0u) {
+-			hdr->frames = 1u;
++	/* 5. Start TPG15 last (CTRL_CMD TEST_EN = 0x10u) */
++	wr(tpg_base + CAM8850_TPG_CLEAR, 0x10u);
++	tpg_running = true;
++	cam8850_wait_ms(2u);
++	say("cam8850: TPG15 started: rdi_cfg0=%#x rdi_ctrl=%#x rx_cfg0=%#x wm_cfg=%#x addr=%#x incr=%#x\n",
++	    rd(csid_base + CAM8850_CSID0_RDI0_CFG0), rd(csid_base + CAM8850_CSID0_RDI0_CTRL),
++	    rd(csid_base + CAM8850_CSID_CSI2_RX_CFG0), rd(vfe_base + CAM8850_VFE0_WM17_CFG),
++	    rd(vfe_base + CAM8850_VFE0_WM17_IMAGE_ADDR), rd(vfe_base + CAM8850_VFE0_WM17_FRAME_INCR));
++
++	for (unsigned i = 0; i < 200u; i++) {
++		uint32_t bd = rd(csid_base + CAM8850_CSID_BUF_DONE_STATUS);
++		if ((bd & CAM8850_CSID_BUF_DONE_VC0) != 0u) {
++			hdr->frames++;
+ 			got_frame = true;
+-			say("cam8850: TPG frame captured by CSID-lite0/VFE-lite0 WM0 after %u ms\n", ms + 50u);
+-			break;
++			wr(csid_base + CAM8850_CSID_BUF_DONE_CLEAR, CAM8850_CSID_BUF_DONE_VC0);
++			if (hdr->frames >= 3u) {
++				break;
++			}
+ 		}
++		cam8850_wait_ms(1u);
+ 	}
+-	say("cam8850: TPG status=%#x CSID buf_done=%#x rx_irq=%#x rdi0_irq=%#x pkts=%u VFE bus_irq1=%#x viol=%#x\n",
+-	    rd(tpg_base + CAM8850_TPG_HW_STATUS),
++	say("cam8850: TPG15 RESULT frames=%u buf_done=%#x rx_irq=%#x rdi0_irq=%#x top_irq=%#x\n",
++	    hdr->frames,
+ 	    rd(csid_base + CAM8850_CSID_BUF_DONE_STATUS),
+ 	    rd(csid_base + CAM8850_CSID_CSI2_RX_IRQ_STATUS),
+ 	    rd(csid_base + CAM8850_CSID_RDI0_IRQ_STATUS),
+-	    rd(csid_base + CAM8850_CSID_CSI2_RX_PKTS),
+-	    rd(vfe_base + CAM8850_VFE_BUS_IRQ_STATUS1),
+-	    rd(vfe_base + CAM8850_VFE_BUS_VIOLATION));
++	    rd(csid_base + CAM8850_CSID_TOP_IRQ_STATUS));
+ 	tpg_pipeline_down();
+ 
+-	hakios_cache_flush(frame_buf, frame_buf + CAM8850_HDR_BYTES + 64u);
++	hakios_cache_invalidate(frame_buf + CAM8850_HDR_BYTES,
++	    frame_buf + CAM8850_HDR_BYTES + plan.frame_bytes);
+ 	{
+-		const uint8_t *px = (const uint8_t *)(frame_buf + CAM8850_HDR_BYTES);
+-		say("cam8850: frame[0..7]=%02x %02x %02x %02x %02x %02x %02x %02x (frames=%u)\n",
+-		    px[0], px[1], px[2], px[3], px[4], px[5], px[6], px[7], hdr->frames);
++		const uint32_t *w32 = (const uint32_t *)(frame_buf + CAM8850_HDR_BYTES);
++		uint32_t n_a5 = 0, n_ff = 0, n_00 = 0, n_other = 0, first_idx = 0, first_other = 0;
++		for (uint32_t wi = 0; wi < plan.frame_bytes / 4u; wi++) {
++			uint32_t w = w32[wi];
++			if (w == 0xa5a5a5a5u) n_a5++;
++			else if (w == 0xffffffffu) n_ff++;
++			else if (w == 0u) n_00++;
++			else {
++				if (n_other == 0u) { first_other = w; first_idx = wi; }
++				n_other++;
++			}
++		}
++		say("cam8850: frame[0..7]=%#x %#x %#x %#x %#x %#x %#x %#x\n",
++		    w32[0], w32[1], w32[2], w32[3], w32[4], w32[5], w32[6], w32[7]);
++		say("cam8850: scan a5=%u ff=%u zero=%u other=%u first_other[%u]=%#x (frames=%u)\n",
++		    n_a5, n_ff, n_00, n_other, first_idx, first_other, hdr->frames);
+ 	}
+ 	hakios_cache_clean(frame_buf, frame_buf + CAM8850_HDR_BYTES);
+ 	return got_frame;
+ }
+ 
+-/* ---- Public Entrypoints ---------------------------------------------------------------------------- */
++/* ---- Mode 5: Phase 2 Live Real Sensor Streaming (OV32D40 CSIPHY4 & OV50M40 CSIPHY2 -> DDR) --------- */
+ 
+-static void
+-cam8850_worker(void *arg __unused, wait_result_t wait __unused)
++struct cam8850_ctab_head {
++	char        magic[8];
++	uint32_t    slave, address_bytes, data_bytes, id_address, id, id_mask, lane_assign, modes;
++};
++struct cam8850_ctab_mode {
++	uint32_t    width, height, x, y, lanes, cphy, settle, pixel_clock, line_length, frame_length, fps_milli, data_type;
++};
++struct cam8850_ctab_entry {
++	uint16_t    address, data;
++	uint8_t     address_bytes, data_bytes, operation, zero;
++	uint32_t    delay_us;
++};
++
++struct cam8850_ctab_parsed {
++	const struct cam8850_ctab_head *head;
++	const struct cam8850_ctab_mode *modes;
++	const uint8_t *tables;
++	uint64_t size;
++};
++
++static bool
++cam8850_ctab_load(const char *tab_name, struct cam8850_ctab_parsed *out)
+ {
+-	const struct cam8850_sensor_desc *s = &cam8850_sensors[cam8850_slot < 4u ? cam8850_slot : 2u];
++	uint64_t sz = 0;
++	const uint8_t *buf = hakios_wifi_file(tab_name, &sz);
++	const struct cam8850_ctab_head *h;
++	const uint8_t *at, *end;
+ 
+-	thread_set_thread_name(current_thread(), "cam8850");
+-	if (!map_core_blocks()) {
+-		say("cam8850: failed to map SM8850 camera MMIO blocks\n");
+-		goto done;
++	if (buf == NULL || sz < sizeof(*h)) {
++		say("cam8850: missing %s in fw/ of root26-darwin.apfs\n", tab_name);
++		return false;
+ 	}
+-	if (cam8850_level == 1u) {
+-		run_survey(s);
+-	} else if (cam8850_level == 2u) {
+-		(void)run_sensor_id_probe(s);
+-	} else if (cam8850_level == 3u) {
+-		(void)run_tpg_capture();
++	h = (const struct cam8850_ctab_head *)buf;
++	if (memcmp(h->magic, "RWCTAB02", 8) != 0 || h->modes == 0u || h->modes > 16u) {
++		say("cam8850: invalid RWCTAB02 header in %s\n", tab_name);
++		return false;
+ 	}
+-done:
+-	if (cam8850_return != 0u && !__atomic_load_n(&cam8850_leaving, __ATOMIC_ACQUIRE)) {
+-		say("cam8850: returning to loader (cam8850_return=1)\n");
+-		loader_return();
++	end = buf + sz;
++	at = (const uint8_t *)((const struct cam8850_ctab_mode *)(h + 1) + h->modes);
++	for (int p = 0; p < 2; p++) {
++		if (at + 12 > end) {
++			return false;
++		}
++		at += 12u + *(const uint32_t *)(at + 8) * sizeof(struct cam8850_ctab_entry);
+ 	}
+-	thread_terminate(current_thread());
++	if (at + 4 > end) {
++		return false;
++	}
++	out->head = h;
++	out->modes = (const struct cam8850_ctab_mode *)(h + 1);
++	out->tables = at;
++	out->size = sz;
++	return true;
+ }
+ 
+-void
+-hakios_camera_sm8850_quiesce(void)
++static const struct cam8850_ctab_entry *
++cam8850_ctab_find(const struct cam8850_ctab_parsed *t, const char *name, uint32_t *count)
+ {
+-	__atomic_store_n(&cam8850_leaving, true, __ATOMIC_RELEASE);
+-	tpg_pipeline_down();
+-	sensor_power_down_rollback();
++	const uint8_t *end = (const uint8_t *)t->head + t->size;
++	uint32_t blocks = *(const uint32_t *)t->tables;
++	const uint8_t *at = t->tables + 4;
++
++	for (uint32_t i = 0; i < blocks && at + 12 <= end; i++) {
++		uint32_t n = *(const uint32_t *)(at + 8);
++		if (strncmp((const char *)at, name, 8) == 0 &&
++		    at + 12u + n * sizeof(struct cam8850_ctab_entry) <= end) {
++			*count = n;
++			return (const struct cam8850_ctab_entry *)(at + 12);
++		}
++		at += 12u + n * sizeof(struct cam8850_ctab_entry);
++	}
++	*count = 0u;
++	return NULL;
+ }
+ 
+-void
+-hakios_camera_sm8850_init(void)
++static uint32_t
++sensor_i2c_apply_table(const struct cam8850_sensor_desc *s, const struct cam8850_ctab_entry *e,
++    uint32_t n, uint32_t *nacks_out)
+ {
+-	thread_t t = NULL;
++	struct cam_i2c_bus b = { .sda = s->sda_gpio, .scl = s->scl_gpio };
++	uint32_t ok = 0u, nacks = 0u;
+ 
+-	if (!PE_parse_boot_argn("cam8850", &cam8850_level, sizeof(cam8850_level)) || cam8850_level == 0u) {
+-		return;
++	if (!cam_i2c_take(&b)) { return 0; }
++	for (uint32_t i = 0; i < n; i++) {
++		if (e[i].operation != 0u) {
++			continue;
++		}
++		if (sensor_i2c_write8_locked(&b, s->i2c_addr_7b, e[i].address, (uint8_t)e[i].data)) {
++			ok++;
++		} else {
++			nacks++;
++		}
++		if (e[i].address == 0x0103u && e[i].data != 0u) {
++			cam8850_wait_ms(2u);
++		} else if (e[i].delay_us >= 1000u) {
++			cam8850_wait_ms((e[i].delay_us + 999u) / 1000u);
++		} else if (e[i].delay_us != 0u) {
++			spin_us(e[i].delay_us);
++		}
+ 	}
+-	(void)PE_parse_boot_argn("cam8850_slot", &cam8850_slot, sizeof(cam8850_slot));
+-	if (cam8850_slot >= 4u) {
+-		cam8850_slot = 2u;
++	cam_i2c_give_back(&b);
++	if (nacks_out != NULL) {
++		*nacks_out = nacks;
+ 	}
+-	(void)PE_parse_boot_argn("cam8850_return", &cam8850_return, sizeof(cam8850_return));
+-	if (cam8850_level > 3u) {
+-		say("cam8850: unsupported mode cam8850=%u (valid: 1..3)\n", cam8850_level);
+-		return;
++	return ok;
++}
++
++/* SM8850 CSIPHY v2.4.0 2-phase D-PHY per-lane table (extracted from byron camera.ko csiphy_2ph_v2_4_0_reg)
++ * type: 0 = const, 1 = settle_cnt & 0xff, 2 = skew_cal (write val if skew_cal else 0) */
++static const struct { uint16_t addr; uint8_t val; uint8_t type; uint16_t delay_us; } csiphy_v240_2ph_lane[] = {
++	{ 0x0094u, 0x00u, 0u,   0u },
++	{ 0x00a0u, 0x00u, 0u,   0u },
++	{ 0x0090u, 0x0fu, 0u,   0u },
++	{ 0x0098u, 0x08u, 0u,   0u },
++	{ 0x0094u, 0x07u, 0u, 215u }, /* 209 us bias settle from csiphy_2ph_v2_4_0_reg */
++	{ 0x0030u, 0x00u, 0u,   0u },
++	/* 0x0028 (0x0a) is combo-mode only (skipped when combo_mode == 0) */
++	{ 0x0000u, 0x8cu, 0u,   0u },
++	{ 0x0038u, 0xfeu, 0u,   0u },
++	{ 0x002cu, 0x01u, 0u,   0u },
++	{ 0x0034u, 0x0fu, 0u,   0u },
++	{ 0x001cu, 0x0au, 0u,   0u },
++	{ 0x0014u, 0x60u, 0u,   0u },
++	{ 0x003cu, 0xb8u, 0u,   0u },
++	{ 0x0004u, 0x0cu, 0u,   0u },
++	{ 0x0020u, 0x00u, 0u,   0u },
++	{ 0x0008u, 0x19u, 1u,   0u }, /* settle_cnt */
++	{ 0x0010u, 0x52u, 0u,   0u },
++	{ 0x0094u, 0xd7u, 2u,   0u }, /* skew_cal_en ? 0xd7 : 0x00 */
++	{ 0x005cu, 0x54u, 2u,   0u },
++	{ 0x0060u, 0xfdu, 2u,   0u },
++	{ 0x0064u, 0x7fu, 2u,   0u },
++};
++
++static const uint8_t csiphy_v240_irq_masks[11] = {
++	0xffu, 0xffu, 0xfbu, 0xffu, 0x7fu, 0xffu, 0xffu, 0xefu, 0xffu, 0xffu, 0xffu,
++};
++
++static vm_offset_t csiphy_va[6];
++static vm_offset_t cpas_top_va;
++static bool csiphy_timer_cbcr_on, csiphy_clk_cbcr_on, csiphy_running;
++static uint32_t csiphy_timer_cbcr_off, csiphy_clk_cbcr_off;
++static uint32_t csiphy_timer_rcg_off, csiphy_timer_rcg_cmd0, csiphy_timer_rcg_cfg0;
++
++static bool
++camcc_rcg_try_src(uint32_t cmd_off, uint32_t sel, uint32_t hid)
++{
++	uint32_t cfg_off = cmd_off + 4u;
++	uint32_t cfg0 = rd(camcc_base + cfg_off);
++	uint32_t mask = 0x371fu | CAM8850_RCG_CFG_HW_CLK_CTRL;
++
++	wr(camcc_base + cmd_off, rd(camcc_base + cmd_off) | CAM8850_RCG_CMD_ROOT_EN);
++	(void)wait_mmio_bits(camcc_base, cmd_off, CAM8850_RCG_CMD_ROOT_OFF, 0u, 1000u);
++	wr(camcc_base + cfg_off, (cfg0 & ~mask) | ((sel & 7u) << 8) | (hid & 0x1fu));
++	wr(camcc_base + cmd_off, rd(camcc_base + cmd_off) | CAM8850_RCG_CMD_UPDATE);
++	return wait_mmio_bits(camcc_base, cmd_off, CAM8850_RCG_CMD_UPDATE, 0u, 5000u);
++}
++
++static void
++csiphy_v240_program_lane(vm_offset_t phy, uint32_t lane_off, uint32_t settle, bool skew_cal)
++{
++	for (unsigned i = 0; i < sizeof(csiphy_v240_2ph_lane) / sizeof(csiphy_v240_2ph_lane[0]); i++) {
++		uint32_t val;
++		if (csiphy_v240_2ph_lane[i].type == 1u) {
++			val = settle & 0xffu;
++		} else if (csiphy_v240_2ph_lane[i].type == 2u) {
++			val = skew_cal ? csiphy_v240_2ph_lane[i].val : 0u;
++		} else {
++			val = csiphy_v240_2ph_lane[i].val;
++		}
++		wr(phy + lane_off + csiphy_v240_2ph_lane[i].addr, val);
++		if (csiphy_v240_2ph_lane[i].delay_us != 0u) {
++			spin_us(csiphy_v240_2ph_lane[i].delay_us);
++		}
++	}
++}
++
++static void
++cpas_select_main_over_aon(uint8_t csiphy_idx)
++{
++	uint32_t off;
++	if (csiphy_idx == 4u) {
++		off = CAM8850_CPAS_AON_CAM_SEL0;
++	} else if (csiphy_idx == 2u) {
++		off = CAM8850_CPAS_AON_CAM_SEL1;
++	} else {
++		return;
++	}
++	if (cpas_top_va == 0) {
++		cpas_top_va = ml_io_map(CAM8850_CPAS_TOP_PHYS, CAM8850_CPAS_TOP_SIZE);
++		if (cpas_top_va == 0) {
++			return;
++		}
++	}
++	uint32_t before = rd(cpas_top_va + off);
++	uint32_t after = before & ~CAM8850_CPAS_AON_CAM_SEL_MASK;
++	wr(cpas_top_va + off, after);
++	say("cam8850: CPAS_TOP+%#x (CSIPHY%u AON->Main): %#x -> %#x (rb=%#x)\n",
++	    off, csiphy_idx, before, after, rd(cpas_top_va + off));
++}
++
++static bool
++csiphy_dphy4_up(uint8_t idx, uint32_t settle, bool skew_cal)
++{
++	static const uint32_t data_lane_offs[4] = { 0x000u, 0x400u, 0x800u, 0xc00u };
++	uint32_t timer_rcg = (idx == 2u) ? CAM8850_CAMCC_CSI2PHYTIMER_CMD_RCGR : CAM8850_CAMCC_CSI4PHYTIMER_CMD_RCGR;
++	uint32_t timer_cbcr = (idx == 2u) ? CAM8850_CAMCC_CSI2PHYTIMER_CBCR : CAM8850_CAMCC_CSI4PHYTIMER_CBCR;
++	uint32_t phy_cbcr = (idx == 2u) ? CAM8850_CAMCC_CSIPHY2_CBCR : CAM8850_CAMCC_CSIPHY4_CBCR;
++	uint32_t skew_arg = 0u;
++	vm_offset_t phy;
++
++	if (PE_parse_boot_argn("cam8850_skew", &skew_arg, sizeof(skew_arg))) {
++		skew_cal = (skew_arg != 0u);
++	}
++
++	csiphy_running = false;
++	if (idx != 2u && idx != 4u) {
++		return false;
++	}
++	if (csiphy_va[idx] == 0) {
++		csiphy_va[idx] = ml_io_map(CAM8850_CSIPHY_BASE(idx), CAM8850_CSIPHY_SIZE);
++		if (csiphy_va[idx] == 0) {
++			return false;
++		}
++	}
++	phy = csiphy_va[idx];
++
++	/* L3D_E0 (0.88V) and L1D_E0 (1.2V) are shared ABL proxy-consumer rails (Display/USB/UFS/CSIPHY).
++	 * Never write PM8010 mode or turn them OFF on teardown; only ensure mmcx.lvl is voted. */
++	(void)rpmh_vote_arc("mmcx.lvl", 384u, true);
++
++	/* Route CSIPHY4 (aon-cam 0) / CSIPHY2 (aon-cam 1) to Main Camera over AON */
++	cpas_select_main_over_aon(idx);
++
++	/* Exact camcc-canoe.ko frequencies:
++	 *   cphy_rx_clk_src      = 266.67 MHz: src=1 (PLL0_MAIN=1200 MHz), hid=8 (/4.5)
++	 *   csi{2,4}phytimer_src = 400.00 MHz: src=3 (PLL0_OUT_ODD=400 MHz), hid=1 (/1.0) */
++	(void)camcc_rcg_try_src(CAM8850_CAMCC_CPHY_RX_CMD_RCGR, 1u, 4u);
++	csiphy_timer_rcg_off = timer_rcg;
++	csiphy_timer_rcg_cmd0 = rd(camcc_base + timer_rcg);
++	csiphy_timer_rcg_cfg0 = rd(camcc_base + timer_rcg + 4u);
++	uint32_t used_sel = 3u;
++	if (!camcc_rcg_try_src(timer_rcg, 3u, 1u)) {
++		used_sel = 1u;
++		if (!camcc_rcg_try_src(timer_rcg, 1u, 5u)) {
++			say("cam8850: CSIPHY%u phytimer RCG %#x failed (cmd=%#x cfg=%#x)\n",
++			    idx, timer_rcg, rd(camcc_base + timer_rcg), rd(camcc_base + timer_rcg + 4u));
++			return false;
++		}
++	}
++	csiphy_timer_cbcr_off = timer_cbcr;
++	csiphy_clk_cbcr_off = phy_cbcr;
++	csiphy_timer_cbcr_on = false;
++	csiphy_clk_cbcr_on = false;
++	if (!cbcr_enable(camcc_base, timer_cbcr, "csiphytimer_clk", &csiphy_timer_cbcr_on) ||
++	    !cbcr_enable(camcc_base, phy_cbcr, "csiphy_clk", &csiphy_clk_cbcr_on)) {
++		say("cam8850: CSIPHY%u CBCR failed (sel=%u timer=%#x phy=%#x)\n",
++		    idx, used_sel, rd(camcc_base + timer_cbcr), rd(camcc_base + phy_cbcr));
++		return false;
++	}
++	say("cam8850: CSIPHY%u clks ON (sel=%u timer_cfg=%#x timer=%#x phy=%#x)\n",
++	    idx, used_sel, rd(camcc_base + timer_rcg + 4u),
++	    rd(camcc_base + timer_cbcr), rd(camcc_base + phy_cbcr));
++	csiphy_running = true;
++	active_csiphy_idx = idx;
++
++	/* Exact byron camera.ko CSIPHY v2.4.0 D-PHY4 sequence:
++	 * 1. cam_csiphy_reset (enter): 0x1000 = 1, wait 25 us
++	 * 2. cam_csiphy_program_common_registers: 0x1084=0, 0x108c=0 (1us), 0x101c=0x7a, 0x1018=1
++	 * 3. cam_csiphy_config_dev:
++	 *      - lane_en: 0x1014 = 0xd5
++	 *      - 4 data lanes (0x000, 0x400, 0x800, 0xc00): csiphy_2ph_v2_4_0_reg
++	 *      - clock lane (0x0e00): csiphy_2ph_v2_4_0_reg + csiphy_2ph_v2_4_0_clk_ln_reg
++	 * 4. cam_csiphy_cphy_irq_config: 0x102c..0x1054, clear 0x1058..0x1080 + 0x1028 pulse
++	 * 5. cam_csiphy_release_from_reset_state: 0x1000 = 2, wait 15 us */
++	wr(phy + 0x1000u, 1u);
++	spin_us(25);
++	wr(phy + 0x1084u, 0u);
++	wr(phy + 0x108cu, 0u);
++	spin_us(5);
++	wr(phy + 0x101cu, 0x7au);
++	wr(phy + 0x1018u, 1u);
++	wr(phy + CAM8850_CSIPHY_V240_LANE_EN, CAM8850_CSIPHY_V240_DPHY4_MASK);
++	for (unsigned l = 0; l < 4u; l++) {
++		csiphy_v240_program_lane(phy, data_lane_offs[l], settle, skew_cal);
++	}
++	csiphy_v240_program_lane(phy, 0x0e00u, settle, skew_cal);
++	wr(phy + 0x0e00u, 0x80u);
++	wr(phy + 0x0e0cu, 0xffu);
++	wr(phy + 0x0e28u, CAM8850_CSIPHY_V240_CLK_EN_SEL);
++	wr(phy + 0x0e38u, 0x1fu);
++
++	for (unsigned i = 0; i < 11u; i++) {
++		wr(phy + 0x102cu + 4u * i, csiphy_v240_irq_masks[i]);
++		wr(phy + 0x1058u + 4u * i, 0xffu);
++	}
++	spin_us(105);
++	wr(phy + 0x1028u, 1u);
++	wr(phy + 0x1028u, 0u);
++
++	wr(phy + 0x1000u, 2u);
++	spin_us(50);
++	/* Clear any reset-release transient IRQs BEFORE sensor streamOn */
++	for (unsigned i = 0; i < 11u; i++) {
++		wr(phy + 0x1058u + 4u * i, 0xffu);
++	}
++	wr(phy + 0x1028u, 1u);
++	wr(phy + 0x1028u, 0u);
++	say("cam8850: CSIPHY%u v2.4.0 D-PHY4 UP (settle=%u skew=%u rst=%#x ln0=%#x/%#x/%#x clk=%#x/%#x sts=%#x/%#x pre_irq=%02x/%02x/%02x/%02x)\n",
++	    idx, settle, (unsigned)skew_cal, rd(phy + 0x1000u),
++	    rd(phy + 0x0000u), rd(phy + 0x0008u), rd(phy + 0x0094u),
++	    rd(phy + 0x0e00u), rd(phy + 0x0e28u),
++	    rd(phy + 0x0340u), rd(phy + 0x1184u),
++	    rd(phy + 0x1138u) & 0xffu, rd(phy + 0x113cu) & 0xffu,
++	    rd(phy + 0x1140u) & 0xffu, rd(phy + 0x1144u) & 0xffu);
++	return true;
++}
++
++static void
++csiphy_dphy4_down(uint8_t idx)
++{
++	if (csiphy_running && idx < 6u && csiphy_va[idx] != 0) {
++		vm_offset_t phy = csiphy_va[idx];
++		csiphy_running = false;
++		active_csiphy_idx = 0xffu;
++		wr(phy + CAM8850_CSIPHY_V240_LANE_EN, 0u);
++		spin_us(5);
++		wr(phy + 0x1018u, 0u);
++		wr(phy + 0x101cu, 0u);
++		wr(phy + 0x1000u, 1u);
++		spin_us(20);
++	}
++	if (camcc_base != 0) {
++		cbcr_disable(camcc_base, csiphy_clk_cbcr_off, &csiphy_clk_cbcr_on);
++		cbcr_disable(camcc_base, csiphy_timer_cbcr_off, &csiphy_timer_cbcr_on);
++		if (csiphy_timer_rcg_off != 0u) {
++			uint32_t c = csiphy_timer_rcg_off;
++			wr(camcc_base + c, rd(camcc_base + c) | CAM8850_RCG_CMD_ROOT_EN);
++			wr(camcc_base + c + 4u, csiphy_timer_rcg_cfg0);
++			wr(camcc_base + c, rd(camcc_base + c) | CAM8850_RCG_CMD_UPDATE);
++			(void)wait_mmio_bits(camcc_base, c, CAM8850_RCG_CMD_UPDATE, 0u, 1000u);
++			wr(camcc_base + c, csiphy_timer_rcg_cmd0);
++			csiphy_timer_rcg_off = 0u;
++		}
++	}
++}
++
++static bool
++run_live_sensor_capture(const struct cam8850_sensor_desc *s, const char *tab_name, uint32_t mode_idx)
++{
++	struct cam8850_ctab_parsed tab;
++	const struct cam8850_ctab_mode *m;
++	const struct cam8850_ctab_entry *init_e, *res_e, *on_e, *off_e;
++	uint32_t init_n = 0, res_n = 0, on_n = 0, off_n = 0;
++	uint32_t ok_w, nacks = 0;
++	char res_name[8];
++	uint16_t chip_id = 0;
++	uint8_t st0100 = 0;
++	uint32_t stride, stride_aligned, frame_bytes, frame_incr;
++	uint32_t frames = 0;
++	vm_offset_t lbuf = 0;
++	uint64_t lbytes = 0;
++	vm_offset_t saved_fbuf = frame_buf;
++	uint64_t saved_fbytes = frame_buf_bytes;
++
++	say("cam8850: [cam8850=5] LIVE %s (%s slot %u CSIPHY%u) mode %u via %s\n",
++	    s->name, s->chip, s->slot, s->csiphy_idx, mode_idx, tab_name);
++	if (!cam8850_ctab_load(tab_name, &tab) || mode_idx >= tab.head->modes) {
++		return false;
++	}
++	m = &tab.modes[mode_idx];
++	snprintf(res_name, sizeof(res_name), "res%u", mode_idx);
++	init_e = cam8850_ctab_find(&tab, "init", &init_n);
++	res_e = cam8850_ctab_find(&tab, res_name, &res_n);
++	on_e = cam8850_ctab_find(&tab, "on", &on_n);
++	off_e = cam8850_ctab_find(&tab, "off", &off_n);
++	if (!init_e || !res_e || !on_e || !off_e) {
++		say("cam8850: missing init/res/on/off tables in %s\n", tab_name);
++		return false;
++	}
++	stride = (m->width * 5u) / 4u;
++	stride_aligned = (stride + 15u) & ~15u;
++	frame_bytes = stride_aligned * m->height;
++	frame_incr = frame_bytes >> 8;
++	say("cam8850: mode %u: %ux%u RAW10 stride=%u bytes=%u incr=%#x settle=%u fps=%u.%03u\n",
++	    mode_idx, m->width, m->height, stride, frame_bytes, frame_incr, m->settle,
++	    m->fps_milli / 1000u, m->fps_milli % 1000u);
++
++	if (!map_tpg_blocks()) {
++		return false;
++	}
++	lbytes = round_page(CAM8850_HDR_BYTES + (uint64_t)frame_bytes);
++	if (kmem_alloc(kernel_map, &lbuf, lbytes,
++	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		say("cam8850: failed to alloc %llu KB for live sensor frame\n", lbytes >> 10);
++		return false;
++	}
++	frame_buf = lbuf;
++	frame_buf_bytes = lbytes;
++
++	/* Pre-fill sentinel 0xa5a5a5a5 */
++	{
++		uint32_t *fb = (uint32_t *)(frame_buf + CAM8850_HDR_BYTES);
++		for (uint32_t i = 0; i < frame_bytes / 4u; i++) {
++			fb[i] = 0xa5a5a5a5u;
++		}
++		hakios_cache_flush(frame_buf + CAM8850_HDR_BYTES, frame_buf + CAM8850_HDR_BYTES + frame_bytes);
++	}
++
++	/* 1. Power up sensor & verify chip ID */
++	spmi1_scan_pm8010();
++	if (!sensor_power_up(s)) {
++		goto fail_buf;
++	}
++	if (!sensor_i2c_read16(s, s->id_reg, &chip_id) || (chip_id & s->id_mask) != s->id_expected) {
++		say("cam8850: live probe chip_id mismatch/NACK (%#x != %#x)\n", chip_id, s->id_expected);
++		sensor_power_down_rollback();
++		goto fail_buf;
++	}
++	say("cam8850: %s chip_id=%#04x OK; replaying init(%u) + %s(%u)...\n",
++	    s->chip, chip_id, init_n, res_name, res_n);
++
++	/* 2. Replay init + res mode tables (keeping sensor in standby) */
++	ok_w = sensor_i2c_apply_table(s, init_e, init_n, &nacks);
++	say("cam8850: %s init applied=%u/%u nacks=%u\n", s->chip, ok_w, init_n, nacks);
++	ok_w = sensor_i2c_apply_table(s, res_e, res_n, &nacks);
++	say("cam8850: %s %s applied=%u/%u nacks=%u\n", s->chip, res_name, ok_w, res_n, nacks);
++	(void)sensor_i2c_apply_table(s, off_e, off_n, NULL);
++	cam8850_wait_ms(2u);
++
++	/* 3. Bring up Titan 1080 clocks + SMMU + CSIPHY + CSID0 + VFE0 WM17 BEFORE stream-on */
++	if (!subsystem_prereq_up(true) || !camcc_tpg_clocks_up() || !smmu_ife_up(frame_buf_bytes)) {
++		goto fail_pipe;
++	}
++	if (cam8850_step == 1u) {
++		say("cam8850: [step=1] pre-CSIPHY camcc: p2_rcg=%#x/%#x p2_cbcr=%#x/%#x p4_rcg=%#x/%#x p4_cbcr=%#x/%#x pll0=%#x/%#x\n",
++		    rd(camcc_base + CAM8850_CAMCC_CSI2PHYTIMER_CMD_RCGR), rd(camcc_base + CAM8850_CAMCC_CSI2PHYTIMER_CMD_RCGR + 4u),
++		    rd(camcc_base + CAM8850_CAMCC_CSI2PHYTIMER_CBCR), rd(camcc_base + CAM8850_CAMCC_CSIPHY2_CBCR),
++		    rd(camcc_base + CAM8850_CAMCC_CSI4PHYTIMER_CMD_RCGR), rd(camcc_base + CAM8850_CAMCC_CSI4PHYTIMER_CMD_RCGR + 4u),
++		    rd(camcc_base + CAM8850_CAMCC_CSI4PHYTIMER_CBCR), rd(camcc_base + CAM8850_CAMCC_CSIPHY4_CBCR),
++		    rd(camcc_base + 0x0u), rd(camcc_base + 0x18u));
++		goto fail_pipe;
++	}
++	/* CSID0 reset */
++	wr(csid_base + CAM8850_CSID_TOP_IRQ_CLEAR, 0x9u);
++	wr(csid_base + CAM8850_CSID_TOP_IRQ_MASK, 0x9u);
++	wr(csid_base + CAM8850_CSID_BUF_DONE_CLEAR, CAM8850_CSID_BUF_DONE_VC0);
++	wr(csid_base + CAM8850_CSID_BUF_DONE_MASK, CAM8850_CSID_BUF_DONE_VC0);
++	wr(csid_base + CAM8850_CSID_IRQ_CMD, CAM8850_CSID_IRQ_CMD_CLEAR);
++	wr(csid_base + CAM8850_CSID_RST_CFG, CAM8850_CSID_RST_MODE | CAM8850_CSID_RST_LOCATION);
++	wr(csid_base + CAM8850_CSID_RST_CMD, CAM8850_CSID_SELECT_HW_RST | CAM8850_CSID_SELECT_IRQ_RST);
++	if (!wait_mmio_bits(csid_base, CAM8850_CSID_TOP_IRQ_STATUS, 1u, 1u, 100000u)) {
++		say("cam8850: CSID0 reset timeout (live)\n");
++		goto fail_pipe;
++	}
++	wr(csid_base + CAM8850_CSID_TOP_IRQ_CLEAR, 0x9u);
++	wr(csid_base + CAM8850_CSID_IRQ_CMD, CAM8850_CSID_IRQ_CMD_CLEAR);
++
++	/* SM8850 Titan 1080 (CSID1080): CSI2_RX_CFG0 phy_sel is 1-based (csiphy_idx + 1) */
++	uint32_t rx_cfg0 = (((uint32_t)s->csiphy_idx + 1u) << 20) | ((uint32_t)s->lane_assign << 4) | (s->lanes - 1u);
++	wr(csid_base + CAM8850_CSID_CSI2_RX_CFG0, rx_cfg0);
++	wr(csid_base + CAM8850_CSID_CSI2_RX_CFG1, 0x41u);
++	wr(csid_base + 0x134u, 0x00000000u);
++	wr(csid_base + 0x13cu, 0x27fff000u);
++	wr(csid_base + 0x1b8u, 0xffffffffu);
++	wr(csid_base + 0x1c8u, 0xffffffffu);
++	wr(csid_base + CAM8850_CSID_RDI0_IRQ_CLEAR, 0xffffffffu);
++	wr(csid_base + CAM8850_CSID_IRQ_CMD, CAM8850_CSID_IRQ_CMD_CLEAR);
++	wr(csid_base + 0x1b4u, 0xffffffffu);
++	wr(csid_base + 0x1c4u, 0xffffffffu);
++	wr(csid_base + CAM8850_CSID_RDI0_IRQ_MASK, 0xffffffffu);
++	for (unsigned tries = 0; tries < 50u; tries++) {
++		wr(csid_base + CAM8850_CSID0_RDI0_CFG0, 0x002bf160u);
++		if (rd(csid_base + CAM8850_CSID0_RDI0_CFG0) == 0x002bf160u) {
++			break;
++		}
++		cam8850_wait_ms(1u);
++	}
++	wr(csid_base + CAM8850_CSID0_RDI0_CFG1, 0x8000u);
++	wr(csid_base + CAM8850_CSID0_RDI0_PIX_STORE_CFG0, 0x9u);
++	wr(csid_base + CAM8850_CSID0_RDI0_CTRL, 0u);
++	wr(csid_base + CAM8850_CSID0_RDI0_CFG0, rd(csid_base + CAM8850_CSID0_RDI0_CFG0) | (1u << 31));
++	for (unsigned i = 0; i < 2u; i++) {
++		wr(csid_base + CAM8850_CSID_AUP_CMD, CAM8850_CSID_RUP_AUP_RDI0);
++		wr(csid_base + CAM8850_CSID_RUP_AUP_CMD, 1u);
++	}
++	wr(csid_base + CAM8850_CSID_RUP_CMD, CAM8850_CSID_RUP_AUP_RDI0);
++	wr(csid_base + CAM8850_CSID_RUP_AUP_CMD, 1u);
++	wr(csid_base + CAM8850_CSID0_RDI0_CTRL, 1u);
++	csid_running = true;
++
++	/* VFE0 WM 0x17 -> SMMU IOVA >> 8 */
++	wr(vfe_base + CAM8850_VFE0_BUS_CGC_OVD, 0x7ffffffu);
++	wr(vfe_base + CAM8850_VFE0_BUS_TEST_BUS_CTRL, 0u);
++	wr(vfe_base + CAM8850_VFE0_WM17_FRAME_INCR, frame_incr);
++	wr(vfe_base + CAM8850_VFE0_WM17_IMAGE_CFG0, 0xffffu);
++	wr(vfe_base + CAM8850_VFE0_WM17_IMAGE_CFG2, 0xffffu);
++	wr(vfe_base + CAM8850_VFE0_WM17_PACKER_CFG, 0u);
++	wr(vfe_base + CAM8850_VFE0_WM17_IRQ_SUB_PERIOD, 0u);
++	wr(vfe_base + CAM8850_VFE0_WM17_IRQ_SUB_PATTERN, 1u);
++	wr(vfe_base + CAM8850_VFE0_WM17_FD_PERIOD, 0u);
++	wr(vfe_base + CAM8850_VFE0_WM17_FD_PATTERN, 1u);
++	wr(vfe_base + CAM8850_VFE0_WM17_MMU_PREFETCH_CFG, 1u);
++	wr(vfe_base + CAM8850_VFE0_WM17_MMU_PREFETCH_MAX, 0xffffffffu);
++	wr(vfe_base + CAM8850_VFE0_WM17_IMAGE_ADDR,
++	    (uint32_t)((CAM8850_IOVA_BASE + CAM8850_HDR_BYTES) >> 8));
++	wr(vfe_base + CAM8850_VFE0_WM17_CFG, CAM8850_VFE_WM_CFG_EN | CAM8850_VFE_WM_CFG_MODE_FRAME);
++	wr(csid_base + CAM8850_CSID_RUP_CMD, CAM8850_CSID_RUP_AUP_RDI0);
++	wr(csid_base + CAM8850_CSID_RUP_AUP_CMD, 1u);
++	vfe_running = true;
++
++	/* Enable CSIPHY v2.4.0 AFTER CSID0+VFE0 (auto skew_cal for MIPI D-PHY > 1.5 Gbps/lane) */
++	bool auto_skew = ((uint64_t)m->pixel_clock * 10ULL) > (1500000000ULL * (uint64_t)s->lanes);
++	if (!csiphy_dphy4_up(s->csiphy_idx, m->settle, auto_skew)) {
++		goto fail_pipe;
++	}
++
++	/* 4. Stream ON last! */
++	uint32_t rx_pkts_pre = rd(csid_base + CAM8850_CSID_CSI2_RX_PKTS);
++	ok_w = sensor_i2c_apply_table(s, on_e, on_n, &nacks);
++	(void)sensor_i2c_read8(s, 0x0100u, &st0100);
++	say("cam8850: %s streamOn=%u/%u (nacks=%u, reg0100=%#x) rx_cfg0=%#x rx_cfg1=%#x\n",
++	    s->chip, ok_w, on_n, nacks, st0100,
++	    rd(csid_base + CAM8850_CSID_CSI2_RX_CFG0), rd(csid_base + CAM8850_CSID_CSI2_RX_CFG1));
++
++	/* Poll up to 800 ms for 3 live frames */
++	uint32_t seen_rx = 0, seen_rx_err = 0, seen_rdi = 0, seen_bd = 0;
++	for (unsigned ms = 0; ms < 800u; ms += 2u) {
++		uint32_t bd = rd(csid_base + CAM8850_CSID_BUF_DONE_STATUS);
++		seen_rx |= rd(csid_base + CAM8850_CSID_CSI2_RX_IRQ_STATUS);
++		seen_rx_err |= rd(csid_base + 0x1c0u);
++		seen_rdi |= rd(csid_base + CAM8850_CSID_RDI0_IRQ_STATUS);
++		seen_bd |= bd;
++		if ((bd & CAM8850_CSID_BUF_DONE_VC0) != 0u) {
++			frames++;
++			wr(csid_base + CAM8850_CSID_BUF_DONE_CLEAR, CAM8850_CSID_BUF_DONE_VC0);
++			wr(csid_base + CAM8850_CSID_IRQ_CMD, CAM8850_CSID_IRQ_CMD_CLEAR);
++			if (frames >= 3u) {
++				break;
++			}
++		}
++		cam8850_wait_ms(2u);
++	}
++	vm_offset_t phy = csiphy_va[s->csiphy_idx];
++	say("cam8850: LIVE %s CSID top=%#x hdr=%#x/%#x/%#x phy_ln=%#x/%#x/%#x\n",
++	    s->chip, rd(csid_base + CAM8850_CSID_TOP_IRQ_STATUS),
++	    rd(csid_base + 0x890u), rd(csid_base + 0x894u), rd(csid_base + 0x898u),
++	    rd(phy + 0x0358u), rd(phy + 0x0758u), rd(phy + 0x0b58u));
++	say("cam8850: LIVE %s RESULT frames=%u bd=%#x rx_irq=%#x rx_err=%#x rdi0_irq=%#x pkts=%#x->%#x phy_sts=%#x/%#x phy_irq=%02x/%02x/%02x/%02x/%02x/%02x/%02x/%02x\n",
++	    s->chip, frames, seen_bd, seen_rx, seen_rx_err, seen_rdi,
++	    rx_pkts_pre, rd(csid_base + CAM8850_CSID_CSI2_RX_PKTS),
++	    rd(phy + 0x0340u), rd(phy + 0x1184u),
++	    rd(phy + 0x1138u) & 0xffu, rd(phy + 0x113cu) & 0xffu,
++	    rd(phy + 0x1140u) & 0xffu, rd(phy + 0x1144u) & 0xffu,
++	    rd(phy + 0x1148u) & 0xffu, rd(phy + 0x114cu) & 0xffu,
++	    rd(phy + 0x1150u) & 0xffu, rd(phy + 0x1154u) & 0xffu);
++
++	/* 5. Graceful stop + readback stats */
++	(void)sensor_i2c_apply_table(s, off_e, off_n, NULL);
++fail_pipe:
++	if (vfe_running && vfe_base != 0) {
++		wr(vfe_base + CAM8850_VFE0_WM17_CFG, 0u);
++		if (csid_base != 0) {
++			wr(csid_base + CAM8850_CSID_RUP_CMD, CAM8850_CSID_RUP_AUP_RDI0);
++			wr(csid_base + CAM8850_CSID_RUP_AUP_CMD, 1u);
++		}
++		vfe_running = false;
++	}
++	if (csid_running && csid_base != 0) {
++		wr(csid_base + CAM8850_CSID_BUF_DONE_MASK, 0u);
++		wr(csid_base + CAM8850_CSID_RDI0_IRQ_MASK, 0u);
++		wr(csid_base + CAM8850_CSID0_RDI0_CTRL, 2u);
++		wr(csid_base + CAM8850_CSID0_RDI0_CFG0, rd(csid_base + CAM8850_CSID0_RDI0_CFG0) & ~(1u << 31));
++		wr(csid_base + CAM8850_CSID_CSI2_RX_CFG0, 0u);
++		cam8850_wait_ms(40u);
++		csid_running = false;
++	} else {
++		cam8850_wait_ms(2u);
++	}
++	csiphy_dphy4_down(s->csiphy_idx);
++	smmu_ife_down();
++	sensor_power_down_rollback();
++
++	hakios_cache_invalidate(frame_buf + CAM8850_HDR_BYTES, frame_buf + CAM8850_HDR_BYTES + frame_bytes);
++	{
++		const uint32_t *w32 = (const uint32_t *)(frame_buf + CAM8850_HDR_BYTES);
++		const uint8_t *px = (const uint8_t *)(frame_buf + CAM8850_HDR_BYTES);
++		uint32_t n_a5 = 0, n_00 = 0, n_other = 0;
++		uint64_t sum = 0;
++		uint32_t pmin = 1023u, pmax = 0u, samples = 0u;
++		for (uint32_t wi = 0; wi < frame_bytes / 4u; wi++) {
++			uint32_t w = w32[wi];
++			if (w == 0xa5a5a5a5u) n_a5++;
++			else if (w == 0u) n_00++;
++			else n_other++;
++		}
++		/* Sample 10-bit pixel MSB bytes (every 5th group, first 4 bytes) across center */
++		for (uint32_t off = frame_bytes / 4u; off + 5u < (frame_bytes * 3u) / 4u; off += 500u) {
++			uint32_t v = ((uint32_t)px[off] << 2) | (px[off + 4u] & 3u);
++			if (v < pmin) pmin = v;
++			if (v > pmax) pmax = v;
++			sum += v;
++			samples++;
++		}
++		say("cam8850: LIVE %s frame[0..3]=%#x %#x %#x %#x scan a5=%u zero=%u other=%u px10=[%u..%u mean=%llu]\n",
++		    s->chip, w32[0], w32[1], w32[2], w32[3], n_a5, n_00, n_other,
++		    pmin, pmax, samples ? (unsigned long long)(sum / samples) : 0ULL);
++	}
++fail_buf:
++	kmem_free(kernel_map, lbuf, lbytes);
++	frame_buf = saved_fbuf;
++	frame_buf_bytes = saved_fbytes;
++	return frames > 0u;
++}
++
++/* ---- Phase 3: /dev/hakios-camera Live Streaming Service (cam8850=6) & Self-Test (cam8850=7) --------- */
++
++#define CAM8850_RING_SLOTS          3u
++#define CAM8850_SLOT_SPARE          65536u
++#define CAM8850_IDLE_MS             1500u
++#define CAM8850_FRAME_TIMEOUT_MS    1500u
++#define CAM8850_EXPOSURE_MARGIN     40u
++#define CAM8850_GAIN_UNITY          0x100u
++#define CAM8850_GAIN_MAX            0xf80u
++#define CAM8850_FRAME_LINES_MAX     0xfff0u
++#define CAM8850_DARWIN_MAX_PIXELS   13000000ULL
++#define CAM8850_DARWIN_BACK_SLOT    2u              /* Rear Ultra-Wide OV50M40 */
++#define CAM8850_DARWIN_FRONT_SLOT   1u              /* Front OV32D40 */
++
++enum {
++	CAM8850_SLOT_FREE = 0,
++	CAM8850_SLOT_WRITING,
++	CAM8850_SLOT_READY,
++	CAM8850_SLOT_READING,
++	CAM8850_SLOT_QUEUED,
++};
++
++struct cam8850_darwin_slot {
++	uint8_t  state;
++	uint64_t sequence;
++	uint64_t time;
++	uint32_t exposure_lines;
++	uint32_t gain;
++	uint32_t frame_lines;
++};
++
++static LCK_GRP_DECLARE(cam8850_darwin_lck_grp, "hakios-camera-sm8850");
++static LCK_MTX_DECLARE(cam8850_darwin_lock, &cam8850_darwin_lck_grp);
++
++static struct cam8850_darwin_slot darwin_slots[CAM8850_RING_SLOTS];
++static vm_offset_t darwin_ring;
++static uint64_t darwin_ring_bytes, darwin_slot_bytes;
++static uint32_t darwin_frame_bytes, darwin_stride_aligned;
++static uint32_t darwin_sensor_slot = CAM8850_DARWIN_BACK_SLOT;
++static uint32_t darwin_mode_idx = 1u;
++static uint32_t darwin_line_ns;
++static struct cam8850_ctab_parsed darwin_tab;
++static const struct cam8850_ctab_mode *darwin_mode;
++static const struct cam8850_sensor_desc *darwin_sensor_desc;
++static const struct cam8850_ctab_entry *darwin_holdon_e, *darwin_holdoff_e, *darwin_off_e;
++static uint32_t darwin_holdon_n, darwin_holdoff_n, darwin_off_n;
++
++static volatile bool darwin_open, darwin_streaming, darwin_wanted, darwin_sensor_on;
++#define CAM8850_OPEN_CHAN ((void *)(uintptr_t)&darwin_open)
++static uint64_t darwin_last_read, darwin_given, darwin_frames_done, darwin_writes_late;
++static uint32_t darwin_readers;
++static struct { uint32_t lines, gain, frame_lines; bool pending; } darwin_ask;
++static struct { uint32_t lines, gain, frame_lines; uint64_t from; } darwin_now, darwin_next;
++static uint32_t darwin_longest_lines;
++static volatile uint32_t darwin_switch_to;      /* 1 + slot; 0 = none */
++static uint32_t darwin_switch_mode = ~0u;
++static bool darwin_started;
++static uint32_t darwin_started_slot, darwin_started_mode;
++static bool cam8850_dev_made;
++
++static uint64_t
++cam8850_now_ms(void)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / NSEC_PER_MSEC;
++}
++
++static const char *
++cam8850_tab_for_slot(uint32_t slot, uint32_t *default_mode, uint32_t *bayer_out, uint32_t *black_out)
++{
++	if (slot == CAM8850_DARWIN_FRONT_SLOT) {
++		if (default_mode) *default_mode = 1u;   /* OV32D40: 3264x2448@30fps full FOV */
++		if (bayer_out) *bayer_out = 2u;         /* GBRG per vendor sensormodule */
++		if (black_out) *black_out = 64u;
++		return "camera-ov32d40.tab";
++	}
++	if (slot == CAM8850_DARWIN_BACK_SLOT) {
++		if (default_mode) *default_mode = 1u;   /* OV50M40: 4096x3072@30fps full FOV */
++		if (bayer_out) *bayer_out = 2u;         /* GBRG per vendor sensormodule */
++		if (black_out) *black_out = 64u;
++		return "camera-ov50m40.tab";
++	}
++	return NULL;
++}
++
++static void
++cam8850_exposure_limits(const struct cam8850_ctab_mode *m, uint32_t *lines, uint32_t *gain, uint32_t *frame_lines)
++{
++	uint32_t shortest = m->frame_length;
++
++	if (*gain < CAM8850_GAIN_UNITY) *gain = CAM8850_GAIN_UNITY;
++	if (*gain > CAM8850_GAIN_MAX) *gain = CAM8850_GAIN_MAX;
++	if (*lines < 4u) *lines = 4u;
++	if (*lines > CAM8850_FRAME_LINES_MAX - CAM8850_EXPOSURE_MARGIN) {
++		*lines = CAM8850_FRAME_LINES_MAX - CAM8850_EXPOSURE_MARGIN;
++	}
++	if (*frame_lines == 0u) {
++		*frame_lines = (*lines + CAM8850_EXPOSURE_MARGIN > shortest) ?
++		    (*lines + CAM8850_EXPOSURE_MARGIN) : shortest;
++	}
++	if (*frame_lines < shortest) *frame_lines = shortest;
++	if (*frame_lines > CAM8850_FRAME_LINES_MAX) *frame_lines = CAM8850_FRAME_LINES_MAX;
++	if (*lines > *frame_lines - CAM8850_EXPOSURE_MARGIN) {
++		*lines = *frame_lines - CAM8850_EXPOSURE_MARGIN;
++	}
++}
++
++/* Atomic OmniVision REGS_OV16 exposure/gain/VTS write inside sensor group-hold */
++static bool
++cam8850_ov16_exposure_write(const struct cam8850_sensor_desc *s,
++    const struct cam8850_ctab_entry *holdon, uint32_t holdon_n,
++    const struct cam8850_ctab_entry *holdoff, uint32_t holdoff_n,
++    uint32_t lines, uint32_t gain, uint32_t frame_lines)
++{
++	struct cam_i2c_bus b = { .sda = s->sda_gpio, .scl = s->scl_gpio };
++	bool ok = true;
++
++	if (!cam_i2c_take(&b)) {
++		return false;
++	}
++	for (uint32_t i = 0; ok && i < holdon_n; i++) {
++		if (holdon[i].operation == 0u) {
++			ok = sensor_i2c_write8_locked(&b, s->i2c_addr_7b, holdon[i].address, (uint8_t)holdon[i].data);
++		}
++	}
++	ok = ok &&
++	    sensor_i2c_write8_locked(&b, s->i2c_addr_7b, 0x380eu, (uint8_t)((frame_lines >> 8) & 0xffu)) &&
++	    sensor_i2c_write8_locked(&b, s->i2c_addr_7b, 0x380fu, (uint8_t)(frame_lines & 0xffu)) &&
++	    sensor_i2c_write8_locked(&b, s->i2c_addr_7b, 0x3500u, (uint8_t)((lines >> 16) & 0xffu)) &&
++	    sensor_i2c_write8_locked(&b, s->i2c_addr_7b, 0x3501u, (uint8_t)((lines >> 8) & 0xffu)) &&
++	    sensor_i2c_write8_locked(&b, s->i2c_addr_7b, 0x3502u, (uint8_t)(lines & 0xffu)) &&
++	    sensor_i2c_write8_locked(&b, s->i2c_addr_7b, 0x3508u, (uint8_t)((gain >> 8) & 0x1fu)) &&
++	    sensor_i2c_write8_locked(&b, s->i2c_addr_7b, 0x3509u, (uint8_t)(gain & 0xffu));
++	for (uint32_t i = 0; ok && i < holdoff_n; i++) {
++		if (holdoff[i].operation == 0u) {
++			ok = sensor_i2c_write8_locked(&b, s->i2c_addr_7b, holdoff[i].address, (uint8_t)holdoff[i].data);
++		}
++	}
++	cam_i2c_give_back(&b);
++	return ok;
++}
++
++static bool
++darwin_ring_alloc(uint32_t fbytes)
++{
++	darwin_frame_bytes = fbytes;
++	darwin_slot_bytes = round_page((uint64_t)fbytes) + CAM8850_SLOT_SPARE;
++	darwin_ring_bytes = (uint64_t)CAM8850_RING_SLOTS * darwin_slot_bytes;
++	if (kmem_alloc(kernel_map, &darwin_ring, darwin_ring_bytes,
++	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		say("cam8850: no memory for %u-slot ring (%llu KB)\n",
++		    CAM8850_RING_SLOTS, darwin_ring_bytes >> 10);
++		darwin_ring = 0;
++		return false;
++	}
++	hakios_cache_flush(darwin_ring, darwin_ring + darwin_ring_bytes);
++	frame_buf = darwin_ring;
++	frame_buf_bytes = darwin_ring_bytes;
++	return true;
++}
++
++static void
++darwin_ring_free(void)
++{
++	lck_mtx_lock(&cam8850_darwin_lock);
++	while (darwin_readers > 0u) {
++		(void)msleep(&darwin_readers, &cam8850_darwin_lock, PZERO, "cam8850-readers", NULL);
++	}
++	lck_mtx_unlock(&cam8850_darwin_lock);
++	if (darwin_ring != 0) {
++		kmem_free(kernel_map, darwin_ring, darwin_ring_bytes);
++		darwin_ring = 0;
++		darwin_ring_bytes = 0;
++	}
++	frame_buf = 0;
++	frame_buf_bytes = 0;
++}
++
++static bool
++darwin_select(uint32_t slot, uint32_t req_mode)
++{
++	uint32_t def_mode = 1u;
++	const char *tab_name = cam8850_tab_for_slot(slot, &def_mode, NULL, NULL);
++	struct cam8850_ctab_parsed tab;
++	uint32_t mode_n;
++	const struct cam8850_ctab_mode *m;
++	char res_name[8];
++	uint32_t dummy_n = 0;
++
++	if (tab_name == NULL) {
++		return false;
++	}
++	if (!cam8850_ctab_load(tab_name, &tab)) {
++		return false;
++	}
++	mode_n = (req_mode == ~0u) ? def_mode : req_mode;
++	if (mode_n >= tab.head->modes) {
++		return false;
++	}
++	m = &tab.modes[mode_n];
++	if (m->cphy != 0u || m->data_type != CAM8850_MIPI_DT_RAW10 ||
++	    m->width == 0u || m->height == 0u || m->fps_milli == 0u || m->frame_length == 0u ||
++	    (uint64_t)m->width * (uint64_t)m->height > CAM8850_DARWIN_MAX_PIXELS) {
++		return false;
++	}
++	snprintf(res_name, sizeof(res_name), "res%u", mode_n);
++	if (!cam8850_ctab_find(&tab, "init", &dummy_n) ||
++	    !cam8850_ctab_find(&tab, res_name, &dummy_n) ||
++	    !cam8850_ctab_find(&tab, "on", &dummy_n) ||
++	    !cam8850_ctab_find(&tab, "off", &dummy_n)) {
++		return false;
++	}
++
++	const struct cam8850_sensor_desc *tbl = cam8850_sensor_table();
++	darwin_sensor_slot = slot;
++	darwin_sensor_desc = &tbl[slot];
++	darwin_tab = tab;
++	darwin_mode_idx = mode_n;
++	darwin_mode = m;
++	darwin_stride_aligned = (((m->width * 5u) / 4u) + 15u) & ~15u;
++	darwin_line_ns = (uint32_t)(1000000000000ULL / ((uint64_t)m->fps_milli * (uint64_t)m->frame_length));
++	darwin_holdon_e = cam8850_ctab_find(&darwin_tab, "holdon", &darwin_holdon_n);
++	darwin_holdoff_e = cam8850_ctab_find(&darwin_tab, "holdoff", &darwin_holdoff_n);
++	darwin_off_e = cam8850_ctab_find(&darwin_tab, "off", &darwin_off_n);
++
++	/* Default initial indoor exposure until Darwin AE takes over */
++	darwin_ask.lines = m->frame_length - CAM8850_EXPOSURE_MARGIN;
++	darwin_ask.gain = 4u * CAM8850_GAIN_UNITY;
++	darwin_ask.frame_lines = 0u;
++	darwin_ask.pending = false;
++
++	say("cam8850: /dev/hakios-camera selected slot %u (%s %s) mode %u: %ux%u RAW10 %u.%03u fps\n",
++	    slot, darwin_sensor_desc->name, darwin_sensor_desc->chip, mode_n,
++	    m->width, m->height, m->fps_milli / 1000u, m->fps_milli % 1000u);
++	return true;
++}
++
++static bool
++darwin_slot_written(int writing, int next)
++{
++	if (next < 0 || darwin_slots[writing].state != CAM8850_SLOT_WRITING) {
++		return false;
++	}
++	darwin_slots[writing].state = CAM8850_SLOT_READY;
++	darwin_slots[writing].sequence = darwin_frames_done;
++	darwin_slots[writing].time = mach_absolute_time();
++	darwin_slots[writing].exposure_lines = darwin_now.lines;
++	darwin_slots[writing].gain = darwin_now.gain;
++	darwin_slots[writing].frame_lines = darwin_now.frame_lines;
++	return true;
++}
++
++static void
++darwin_slot_started(int *writing, int *next)
++{
++	if (*next >= 0) {
++		*writing = *next;
++		*next = -1;
++	} else {
++		darwin_writes_late++;
++	}
++	if (darwin_slots[*writing].state != CAM8850_SLOT_READING) {
++		darwin_slots[*writing].state = CAM8850_SLOT_WRITING;
++	}
++	for (int i = 0; i < (int)CAM8850_RING_SLOTS; i++) {
++		int c = (*writing + 1 + i) % (int)CAM8850_RING_SLOTS;
++		if (c != *writing && darwin_slots[c].state != CAM8850_SLOT_READING &&
++		    (*next < 0 || darwin_slots[c].sequence < darwin_slots[*next].sequence)) {
++			*next = c;
++		}
++	}
++	if (*next >= 0) {
++		darwin_slots[*next].state = CAM8850_SLOT_QUEUED;
++	}
++}
++
++static void
++darwin_stop(const char *why)
++{
++	lck_mtx_lock(&cam8850_darwin_lock);
++	darwin_streaming = false;
++	for (unsigned i = 0; i < CAM8850_RING_SLOTS; i++) {
++		darwin_slots[i].state = CAM8850_SLOT_FREE;
++	}
++	lck_mtx_unlock(&cam8850_darwin_lock);
++	wakeup(&darwin_frames_done);
++
++	if (!cam8850_broken && darwin_sensor_on && darwin_sensor_desc != NULL && darwin_off_e != NULL) {
++		(void)sensor_i2c_apply_table(darwin_sensor_desc, darwin_off_e, darwin_off_n, NULL);
++	}
++	darwin_sensor_on = false;
++	/* Gracefully halt RDI0 + disable VFE0 WM17 with RUP + drain active frame before gating SMMU/clocks */
++	if (vfe_running && vfe_base != 0) {
++		wr(vfe_base + CAM8850_VFE0_WM17_CFG, 0u);
++		if (csid_base != 0) {
++			wr(csid_base + CAM8850_CSID_RUP_CMD, CAM8850_CSID_RUP_AUP_RDI0);
++			wr(csid_base + CAM8850_CSID_RUP_AUP_CMD, 1u);
++		}
++		vfe_running = false;
++	}
++	if (csid_running && csid_base != 0) {
++		wr(csid_base + CAM8850_CSID_BUF_DONE_MASK, 0u);
++		wr(csid_base + CAM8850_CSID_RDI0_IRQ_MASK, 0u);
++		wr(csid_base + CAM8850_CSID0_RDI0_CTRL, 2u); /* HALT_IMMEDIATELY */
++		wr(csid_base + CAM8850_CSID0_RDI0_CFG0, rd(csid_base + CAM8850_CSID0_RDI0_CFG0) & ~(1u << 31));
++		wr(csid_base + CAM8850_CSID_CSI2_RX_CFG0, 0u);
++		cam8850_wait_ms(40u); /* let any in-flight AXI write burst drain completely */
++		wr(csid_base + CAM8850_CSID_TOP_IRQ_CLEAR, 0x9u);
++		wr(csid_base + CAM8850_CSID_IRQ_CMD, CAM8850_CSID_IRQ_CMD_CLEAR);
++		wr(csid_base + CAM8850_CSID_RST_CFG, CAM8850_CSID_RST_MODE | CAM8850_CSID_RST_LOCATION);
++		wr(csid_base + CAM8850_CSID_RST_CMD, CAM8850_CSID_SELECT_HW_RST | CAM8850_CSID_SELECT_IRQ_RST);
++		(void)wait_mmio_bits(csid_base, CAM8850_CSID_TOP_IRQ_STATUS, 1u, 1u, 20000u);
++		wr(csid_base + CAM8850_CSID_TOP_IRQ_CLEAR, 0x9u);
++		wr(csid_base + CAM8850_CSID_IRQ_CMD, CAM8850_CSID_IRQ_CMD_CLEAR);
++		csid_running = false;
++	} else {
++		cam8850_wait_ms(2u);
++	}
++	if (darwin_sensor_desc != NULL) {
++		csiphy_dphy4_down(darwin_sensor_desc->csiphy_idx);
++	}
++	smmu_ife_down();
++	sensor_power_down_rollback();
++	darwin_ring_free();
++	say("cam8850: /dev/hakios-camera stopped (%s): done=%llu given=%llu late=%llu\n",
++	    why, darwin_frames_done, darwin_given, darwin_writes_late);
++}
++
++static bool
++darwin_start(bool fill_sentinels)
++{
++	const struct cam8850_sensor_desc *s = darwin_sensor_desc;
++	const struct cam8850_ctab_mode *m = darwin_mode;
++	const struct cam8850_ctab_entry *init_e, *res_e, *on_e;
++	uint32_t init_n = 0, res_n = 0, on_n = 0, nacks = 0;
++	char res_name[8];
++	uint16_t chip_id = 0;
++	uint32_t fbytes, frame_incr;
++	uint32_t lines, gain, frame_lines;
++
++	if (s == NULL || m == NULL) {
++		return false;
++	}
++	snprintf(res_name, sizeof(res_name), "res%u", darwin_mode_idx);
++	init_e = cam8850_ctab_find(&darwin_tab, "init", &init_n);
++	res_e = cam8850_ctab_find(&darwin_tab, res_name, &res_n);
++	on_e = cam8850_ctab_find(&darwin_tab, "on", &on_n);
++	if (!init_e || !res_e || !on_e) {
++		return false;
++	}
++
++	darwin_frames_done = 0;
++	darwin_given = 0;
++	darwin_writes_late = 0;
++	fbytes = darwin_stride_aligned * m->height;
++	frame_incr = fbytes >> 8;
++
++	if (!map_tpg_blocks() || !darwin_ring_alloc(fbytes)) {
++		return false;
++	}
++	if (fill_sentinels) {
++		for (unsigned si = 0; si < CAM8850_RING_SLOTS; si++) {
++			uint32_t *p = (uint32_t *)(darwin_ring + (uint64_t)si * darwin_slot_bytes);
++			uint32_t sent = 0xa5a5a5a0u | si;
++			for (uint32_t wi = 0; wi < fbytes / 4u; wi++) {
++				p[wi] = sent;
++			}
++		}
++		hakios_cache_flush(darwin_ring, darwin_ring + darwin_ring_bytes);
++	}
++
++	spmi1_scan_pm8010();
++	if (!sensor_power_up(s)) {
++		return false;
++	}
++	if (!sensor_i2c_read16(s, s->id_reg, &chip_id) || (chip_id & s->id_mask) != s->id_expected) {
++		say("cam8850: %s chip_id mismatch (%#x != %#x)\n", s->chip, chip_id, s->id_expected);
++		return false;
++	}
++	(void)sensor_i2c_apply_table(s, init_e, init_n, &nacks);
++	if (nacks != 0u) {
++		say("cam8850: %s init table had %u NACKs\n", s->chip, nacks);
++		return false;
++	}
++	(void)sensor_i2c_apply_table(s, res_e, res_n, &nacks);
++	if (nacks != 0u) {
++		say("cam8850: %s %s table had %u NACKs\n", s->chip, res_name, nacks);
++		return false;
++	}
++
++	/* Apply initial exposure/gain/VTS before streamOn */
++	lck_mtx_lock(&cam8850_darwin_lock);
++	for (unsigned i = 0; i < CAM8850_RING_SLOTS; i++) {
++		darwin_slots[i].state = CAM8850_SLOT_FREE;
++		darwin_slots[i].sequence = 0;
++	}
++	darwin_slots[0].state = CAM8850_SLOT_WRITING;
++	lines = darwin_ask.lines;
++	gain = darwin_ask.gain;
++	frame_lines = darwin_ask.frame_lines;
++	darwin_ask.pending = false;
++	lck_mtx_unlock(&cam8850_darwin_lock);
++	cam8850_exposure_limits(m, &lines, &gain, &frame_lines);
++	if (!cam8850_ov16_exposure_write(s, darwin_holdon_e, darwin_holdon_n,
++	    darwin_holdoff_e, darwin_holdoff_n, lines, gain, frame_lines)) {
++		say("cam8850: %s initial exposure write failed\n", s->chip);
++		return false;
++	}
++
++	if (!camcc_tpg_clocks_up() || !smmu_ife_up(darwin_ring_bytes)) {
++		return false;
++	}
++
++	/* CSID0 reset */
++	wr(csid_base + CAM8850_CSID_TOP_IRQ_CLEAR, 0x9u);
++	wr(csid_base + CAM8850_CSID_TOP_IRQ_MASK, 0x9u);
++	wr(csid_base + CAM8850_CSID_BUF_DONE_CLEAR, CAM8850_CSID_BUF_DONE_VC0);
++	wr(csid_base + CAM8850_CSID_BUF_DONE_MASK, CAM8850_CSID_BUF_DONE_VC0);
++	wr(csid_base + CAM8850_CSID_IRQ_CMD, CAM8850_CSID_IRQ_CMD_CLEAR);
++	wr(csid_base + CAM8850_CSID_RST_CFG, CAM8850_CSID_RST_MODE | CAM8850_CSID_RST_LOCATION);
++	wr(csid_base + CAM8850_CSID_RST_CMD, CAM8850_CSID_SELECT_HW_RST | CAM8850_CSID_SELECT_IRQ_RST);
++	if (!wait_mmio_bits(csid_base, CAM8850_CSID_TOP_IRQ_STATUS, 1u, 1u, 100000u)) {
++		say("cam8850: CSID0 reset timeout (darwin)\n");
++		return false;
++	}
++	wr(csid_base + CAM8850_CSID_TOP_IRQ_CLEAR, 0x9u);
++	wr(csid_base + CAM8850_CSID_IRQ_CMD, CAM8850_CSID_IRQ_CMD_CLEAR);
++
++	/* CSID0 1-based phy_sel (csiphy_idx + 1) + ECC correction + RDI0 */
++	uint32_t rx_cfg0 = (((uint32_t)s->csiphy_idx + 1u) << 20) | ((uint32_t)s->lane_assign << 4) | (s->lanes - 1u);
++	wr(csid_base + CAM8850_CSID_CSI2_RX_CFG0, rx_cfg0);
++	wr(csid_base + CAM8850_CSID_CSI2_RX_CFG1, 0x41u);
++	wr(csid_base + 0x134u, 0x00000000u);
++	wr(csid_base + 0x13cu, 0x27fff000u);
++	wr(csid_base + 0x1b8u, 0xffffffffu);
++	wr(csid_base + 0x1c8u, 0xffffffffu);
++	wr(csid_base + CAM8850_CSID_RDI0_IRQ_CLEAR, 0xffffffffu);
++	wr(csid_base + CAM8850_CSID_BUF_DONE_CLEAR, CAM8850_CSID_BUF_DONE_VC0);
++	wr(csid_base + CAM8850_CSID_IRQ_CMD, CAM8850_CSID_IRQ_CMD_CLEAR);
++	wr(csid_base + 0x1b4u, 0xffffffffu);
++	wr(csid_base + 0x1c4u, 0xffffffffu);
++	wr(csid_base + CAM8850_CSID_RDI0_IRQ_MASK, 0xffffffffu);
++	for (unsigned tries = 0; tries < 50u; tries++) {
++		wr(csid_base + CAM8850_CSID0_RDI0_CFG0, 0x002bf160u);
++		if (rd(csid_base + CAM8850_CSID0_RDI0_CFG0) == 0x002bf160u) {
++			break;
++		}
++		cam8850_wait_ms(1u);
++	}
++	wr(csid_base + CAM8850_CSID0_RDI0_CFG1, 0x8000u);
++	wr(csid_base + CAM8850_CSID0_RDI0_PIX_STORE_CFG0, 0x9u);
++	wr(csid_base + CAM8850_CSID0_RDI0_CTRL, 0u);
++	wr(csid_base + CAM8850_CSID0_RDI0_CFG0, rd(csid_base + CAM8850_CSID0_RDI0_CFG0) | (1u << 31));
++	wr(csid_base + CAM8850_CSID_RUP_CMD, CAM8850_CSID_RUP_AUP_RDI0);
++	wr(csid_base + CAM8850_CSID_RUP_AUP_CMD, 1u);
++	wr(csid_base + CAM8850_CSID0_RDI0_CTRL, 1u);
++	csid_running = true;
++
++	/* VFE0 WM 0x17 -> slot 0 (1 AUP + RUP arms Frame 1 -> slot 0; each SOF issues next AUP + RUP) */
++	wr(vfe_base + CAM8850_VFE0_BUS_CGC_OVD, 0x7ffffffu);
++	wr(vfe_base + CAM8850_VFE0_BUS_TEST_BUS_CTRL, 0u);
++	wr(vfe_base + CAM8850_VFE0_WM17_FRAME_INCR, frame_incr);
++	wr(vfe_base + CAM8850_VFE0_WM17_IMAGE_CFG0, 0xffffu);
++	wr(vfe_base + CAM8850_VFE0_WM17_IMAGE_CFG2, 0xffffu);
++	wr(vfe_base + CAM8850_VFE0_WM17_PACKER_CFG, 0u);
++	wr(vfe_base + CAM8850_VFE0_WM17_IRQ_SUB_PERIOD, 0u);
++	wr(vfe_base + CAM8850_VFE0_WM17_IRQ_SUB_PATTERN, 1u);
++	wr(vfe_base + CAM8850_VFE0_WM17_FD_PERIOD, 0u);
++	wr(vfe_base + CAM8850_VFE0_WM17_FD_PATTERN, 1u);
++	wr(vfe_base + CAM8850_VFE0_WM17_MMU_PREFETCH_CFG, 1u);
++	wr(vfe_base + CAM8850_VFE0_WM17_MMU_PREFETCH_MAX, 0xffffffffu);
++	wr(vfe_base + CAM8850_VFE0_WM17_IMAGE_ADDR, (uint32_t)(CAM8850_IOVA_BASE >> 8));
++	wr(vfe_base + CAM8850_VFE0_WM17_CFG, CAM8850_VFE_WM_CFG_EN | CAM8850_VFE_WM_CFG_MODE_FRAME);
++	wr(csid_base + CAM8850_CSID_AUP_CMD, CAM8850_CSID_RUP_AUP_RDI0);
++	wr(csid_base + CAM8850_CSID_RUP_CMD, CAM8850_CSID_RUP_AUP_RDI0);
++	wr(csid_base + CAM8850_CSID_RUP_AUP_CMD, 1u);
++	vfe_running = true;
++
++	bool auto_skew = ((uint64_t)m->pixel_clock * 10ULL) > (1500000000ULL * (uint64_t)s->lanes);
++	if (!csiphy_dphy4_up(s->csiphy_idx, m->settle, auto_skew)) {
++		return false;
++	}
++
++	/* Clear any pre-stream status right before streamOn so Frame 1 SOF is never lost */
++	wr(csid_base + CAM8850_CSID_RDI0_IRQ_CLEAR, 0xffffffffu);
++	wr(csid_base + CAM8850_CSID_BUF_DONE_CLEAR, CAM8850_CSID_BUF_DONE_VC0);
++	wr(csid_base + CAM8850_CSID_IRQ_CMD, CAM8850_CSID_IRQ_CMD_CLEAR);
++
++	darwin_sensor_on = true;
++	(void)sensor_i2c_apply_table(s, on_e, on_n, &nacks);
++	if (nacks != 0u) {
++		say("cam8850: %s streamOn had %u NACKs\n", s->chip, nacks);
++		return false;
++	}
++
++	darwin_now.lines = darwin_next.lines = lines;
++	darwin_now.gain = darwin_next.gain = gain;
++	darwin_now.frame_lines = darwin_next.frame_lines = frame_lines;
++	darwin_next.from = 0;
++	darwin_longest_lines = frame_lines;
++	say("cam8850: /dev/hakios-camera streaming %s mode %u (%ux%u, stride=%u, exp=%u, gain=%#x, fl=%u)\n",
++	    s->chip, darwin_mode_idx, m->width, m->height, darwin_stride_aligned, lines, gain, frame_lines);
++	return true;
++}
++
++static bool
++darwin_session(void)
++{
++	int writing = 0, next = 0;
++	uint64_t last_frame;
++
++	if (!darwin_start(false)) {
++		darwin_stop("start failed");
++		return cam8850_broken;
++	}
++	darwin_started = true;
++	darwin_started_slot = darwin_sensor_slot;
++	darwin_started_mode = darwin_mode_idx;
++	last_frame = cam8850_now_ms();
++
++	lck_mtx_lock(&cam8850_darwin_lock);
++	darwin_streaming = true;
++	darwin_last_read = last_frame;
++	lck_mtx_unlock(&cam8850_darwin_lock);
++
++	while (!cam8850_broken && !__atomic_load_n(&cam8850_leaving, __ATOMIC_ACQUIRE) &&
++	    darwin_open && darwin_switch_to == 0u) {
++		uint32_t bd, rdi;
++		uint64_t now;
++
++		cam8850_wait_ms(1u);
++		now = cam8850_now_ms();
++		bd = rd(csid_base + CAM8850_CSID_BUF_DONE_STATUS);
++		rdi = rd(csid_base + CAM8850_CSID_RDI0_IRQ_STATUS);
++		if (!(bd & CAM8850_CSID_BUF_DONE_VC0) && !(rdi & CAM8850_RDI0_IRQ_SOF)) {
++			uint64_t max_ms = (2ULL * (uint64_t)darwin_longest_lines * (uint64_t)darwin_line_ns) / 1000000ULL;
++			if (max_ms < CAM8850_FRAME_TIMEOUT_MS) max_ms = CAM8850_FRAME_TIMEOUT_MS;
++			if (now - last_frame > max_ms) {
++				say("cam8850: frame timeout (rx_err=%#x rdi=%#x bd=%#x)\n",
++				    rd(csid_base + 0x1c0u), rdi, bd);
++				give_up("no frame in its time");
++				break;
++			}
++			if (now - darwin_last_read > CAM8850_IDLE_MS) {
++				break;
++			}
++			continue;
++		}
++		if (bd & CAM8850_CSID_BUF_DONE_VC0) {
++			wr(csid_base + CAM8850_CSID_BUF_DONE_CLEAR, CAM8850_CSID_BUF_DONE_VC0);
++		}
++		if (rdi != 0u) {
++			wr(csid_base + CAM8850_CSID_RDI0_IRQ_CLEAR, rdi);
++		}
++		wr(csid_base + CAM8850_CSID_IRQ_CMD, CAM8850_CSID_IRQ_CMD_CLEAR);
++
++		lck_mtx_lock(&cam8850_darwin_lock);
++		if (bd & CAM8850_CSID_BUF_DONE_VC0) {
++			last_frame = now;
++			darwin_frames_done++;
++			if (darwin_next.from != 0u && darwin_frames_done >= darwin_next.from) {
++				darwin_now = darwin_next;
++				darwin_next.from = 0u;
++				darwin_longest_lines = darwin_now.frame_lines;
++			}
++			(void)darwin_slot_written(writing, next);
++		}
++		if (rdi & CAM8850_RDI0_IRQ_SOF) {
++			darwin_slot_started(&writing, &next);
++			if (next >= 0) {
++				uint64_t iova = CAM8850_IOVA_BASE + (uint64_t)next * darwin_slot_bytes;
++				wr(vfe_base + CAM8850_VFE0_WM17_IMAGE_ADDR, (uint32_t)(iova >> 8));
++				wr(csid_base + CAM8850_CSID_AUP_CMD, CAM8850_CSID_RUP_AUP_RDI0);
++				wr(csid_base + CAM8850_CSID_RUP_CMD, CAM8850_CSID_RUP_AUP_RDI0);
++				wr(csid_base + CAM8850_CSID_RUP_AUP_CMD, 1u);
++			}
++		}
++		bool ask = (bd & CAM8850_CSID_BUF_DONE_VC0) != 0u && darwin_ask.pending;
++		uint32_t lines = darwin_ask.lines, gain = darwin_ask.gain, fl = darwin_ask.frame_lines;
++		if (ask) {
++			darwin_ask.pending = false;
++		}
++		lck_mtx_unlock(&cam8850_darwin_lock);
++
++		if (bd & CAM8850_CSID_BUF_DONE_VC0) {
++			wakeup(&darwin_frames_done);
++		}
++		if (ask) {
++			cam8850_exposure_limits(darwin_mode, &lines, &gain, &fl);
++			if (lines != darwin_now.lines || gain != darwin_now.gain || fl != darwin_now.frame_lines) {
++				if (!cam8850_ov16_exposure_write(darwin_sensor_desc,
++				    darwin_holdon_e, darwin_holdon_n, darwin_holdoff_e, darwin_holdoff_n,
++				    lines, gain, fl)) {
++					give_up("sensor exposure I2C write failed");
++					break;
++				}
++				darwin_next.lines = lines;
++				darwin_next.gain = gain;
++				darwin_next.frame_lines = fl;
++				darwin_next.from = darwin_frames_done + 2u;
++				if (fl > darwin_longest_lines) darwin_longest_lines = fl;
++			}
++		}
++		if ((bd & CAM8850_CSID_BUF_DONE_VC0) && (darwin_frames_done % 30u) == 0u) {
++			uint32_t fsr = rd(smmu_context + SMMU_CB_FSR);
++			if ((fsr & SMMU_FSR_ALL) != 0u) {
++				say("cam8850: SMMU fault during stream fsr=%#x\n", fsr);
++				give_up("SMMU fault during stream");
++				break;
++			}
++		}
++	}
++	darwin_stop(cam8850_broken ? "fault" : !darwin_open ? "closed" :
++	    darwin_switch_to != 0u ? "sensor switch" : "idle");
++	return true;
++}
++
++static int
++cam8850_dev_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	if (cam8850_broken) {
++		return EIO;
++	}
++	lck_mtx_lock(&cam8850_darwin_lock);
++	darwin_open = true;
++	darwin_last_read = cam8850_now_ms();
++	lck_mtx_unlock(&cam8850_darwin_lock);
++	return 0;
++}
++
++static int
++cam8850_dev_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	lck_mtx_lock(&cam8850_darwin_lock);
++	darwin_open = false;
++	darwin_wanted = false;
++	lck_mtx_unlock(&cam8850_darwin_lock);
++	wakeup(CAM8850_OPEN_CHAN);
++	return 0;
++}
++
++static int
++cam8850_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	struct hakios_camera_frame f;
++	uint64_t since = cam8850_now_ms();
++	int b = -1, error = 0;
++	vm_offset_t at;
++	uint32_t fbytes, bayer = 2u, black = 64u;
++
++	if (uio_resid(uio) < (user_ssize_t)sizeof(f)) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&cam8850_darwin_lock);
++	darwin_last_read = cam8850_now_ms();
++	if (!darwin_streaming && !darwin_wanted) {
++		darwin_wanted = true;
++		wakeup(CAM8850_OPEN_CHAN);
++	}
++	for (;;) {
++		if (cam8850_broken) {
++			lck_mtx_unlock(&cam8850_darwin_lock);
++			return EIO;
++		}
++		b = -1;
++		for (int i = 0; i < (int)CAM8850_RING_SLOTS; i++) {
++			if (darwin_slots[i].state == CAM8850_SLOT_READY &&
++			    darwin_slots[i].sequence > darwin_given &&
++			    (b < 0 || darwin_slots[i].sequence > darwin_slots[b].sequence)) {
++				b = i;
++			}
++		}
++		if (b >= 0) {
++			break;
++		}
++		if (cam8850_now_ms() - since > (darwin_streaming ? 3000u : 15000u)) {
++			lck_mtx_unlock(&cam8850_darwin_lock);
++			return EAGAIN;
++		}
++		if (!darwin_streaming && !darwin_wanted) {
++			darwin_wanted = true;
++			wakeup(CAM8850_OPEN_CHAN);
++		}
++		struct timespec ts = { 0, 100 * NSEC_PER_MSEC };
++		error = msleep(&darwin_frames_done, &cam8850_darwin_lock, PZERO | PCATCH, "hakios-camera", &ts);
++		if (error != 0 && error != EWOULDBLOCK) {
++			lck_mtx_unlock(&cam8850_darwin_lock);
++			return error;
++		}
++		darwin_last_read = cam8850_now_ms();
++	}
++	darwin_slots[b].state = CAM8850_SLOT_READING;
++	darwin_given = darwin_slots[b].sequence;
++	darwin_readers++;
++	at = darwin_ring + (uint64_t)b * darwin_slot_bytes;
++	fbytes = darwin_frame_bytes;
++
++	(void)cam8850_tab_for_slot(darwin_sensor_slot, NULL, &bayer, &black);
++	bzero(&f, sizeof(f));
++	memcpy(f.magic, HAKIOS_CAMERA_MAGIC, 8);
++	f.header_bytes = sizeof(f);
++	f.width = darwin_mode->width;
++	f.height = darwin_mode->height;
++	f.stride = darwin_stride_aligned;
++	f.format = 1u;
++	f.bayer = bayer;
++	f.black = black;
++	f.sequence = darwin_slots[b].sequence;
++	f.time = darwin_slots[b].time;
++	f.exposure_lines = darwin_slots[b].exposure_lines;
++	f.line_ns = darwin_line_ns;
++	f.gain = darwin_slots[b].gain;
++	f.gain_unity = CAM8850_GAIN_UNITY;
++	f.gain_max = CAM8850_GAIN_MAX;
++	f.frame_lines = darwin_slots[b].frame_lines;
++	f.frame_lines_min = darwin_mode->frame_length;
++	f.frame_lines_max = CAM8850_FRAME_LINES_MAX;
++	f.margin = CAM8850_EXPOSURE_MARGIN;
++	f.sensor = darwin_sensor_slot;
++	f.focus = HAKIOS_CAMERA_NO_FOCUS;
++	strlcpy(f.chip, darwin_sensor_desc->chip, sizeof(f.chip));
++	f.upside_down = (uint8_t)((cam8850_flip_mask >> darwin_sensor_slot) & 1u);
++	f.darwin_back = CAM8850_DARWIN_BACK_SLOT;
++	f.darwin_front = CAM8850_DARWIN_FRONT_SLOT;
++	lck_mtx_unlock(&cam8850_darwin_lock);
++
++	error = uiomove((caddr_t)&f, sizeof(f), uio);
++	if (error == 0 && uio_resid(uio) > 0) {
++		uint32_t n = (uint32_t)MIN((uint64_t)fbytes, (uint64_t)uio_resid(uio));
++		hakios_cache_invalidate(at, at + n);
++		error = uiomove((caddr_t)at, (int)n, uio);
++	}
++	lck_mtx_lock(&cam8850_darwin_lock);
++	if (darwin_slots[b].state == CAM8850_SLOT_READING) {
++		darwin_slots[b].state = CAM8850_SLOT_READY;
++	}
++	darwin_last_read = cam8850_now_ms();
++	if (--darwin_readers == 0u) {
++		wakeup(&darwin_readers);
++	}
++	lck_mtx_unlock(&cam8850_darwin_lock);
++	return error;
++}
++
++static int
++cam8850_dev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	struct hakios_camera_command c;
++	int error;
++
++	if (uio_resid(uio) < (user_ssize_t)sizeof(c)) {
++		return EINVAL;
++	}
++	if ((error = uiomove((caddr_t)&c, sizeof(c), uio)) != 0) {
++		return error;
++	}
++	if (c.command == HAKIOS_CAMERA_EXPOSURE) {
++		lck_mtx_lock(&cam8850_darwin_lock);
++		darwin_ask.lines = c.a;
++		darwin_ask.gain = c.b;
++		darwin_ask.frame_lines = c.c;
++		darwin_ask.pending = true;
++		lck_mtx_unlock(&cam8850_darwin_lock);
++		return 0;
++	}
++	if (c.command == HAKIOS_CAMERA_KEEP) {
++		return ENOSPC;
++	}
++	if (c.command == HAKIOS_CAMERA_FOCUS) {
++		return 0;       /* fixed-focus OV50M40 ultra-wide & OV32D40 front */
++	}
++	if (c.command == HAKIOS_CAMERA_SENSOR) {
++		if (cam8850_tab_for_slot(c.a, NULL, NULL, NULL) == NULL) {
++			return EINVAL;
++		}
++		lck_mtx_lock(&cam8850_darwin_lock);
++		darwin_switch_mode = c.b;
++		darwin_switch_to = c.a + 1u;
++		lck_mtx_unlock(&cam8850_darwin_lock);
++		wakeup(CAM8850_OPEN_CHAN);
++		return 0;
++	}
++	return EINVAL;
++}
++
++static const struct cdevsw cam8850_cdevsw = {
++	.d_open = cam8850_dev_open, .d_close = cam8850_dev_close,
++	.d_read = cam8850_dev_read, .d_write = cam8850_dev_write,
++	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset,
++	.d_select = eno_select, .d_mmap = eno_mmap, .d_strategy = eno_strat,
++	.d_type = 0
++};
++
++static void
++cam8850_dev_make(void)
++{
++	int major = cdevsw_add(-1, &cam8850_cdevsw);
++	cam8850_dev_made = (major >= 0 &&
++	    devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-camera") != NULL);
++	say("cam8850: /dev/hakios-camera %s (major=%d)\n",
++	    cam8850_dev_made ? "registered" : "FAILED", major);
++}
++
++static void
++serve_darwin_sm8850(void)
++{
++	if (!cam8850_dev_made) {
++		say("cam8850: /dev/hakios-camera not registered\n");
++		return;
++	}
++	uint32_t init_slot = (cam8850_tab_for_slot(cam8850_slot, NULL, NULL, NULL) != NULL) ?
++	    cam8850_slot : CAM8850_DARWIN_BACK_SLOT;
++	if (!darwin_select(init_slot, cam8850_mode_arg) &&
++	    (cam8850_mode_arg == ~0u || !darwin_select(init_slot, ~0u))) {
++		give_up("initial Darwin sensor/mode unusable");
++		return;
++	}
++	while (!cam8850_broken && !__atomic_load_n(&cam8850_leaving, __ATOMIC_ACQUIRE)) {
++		lck_mtx_lock(&cam8850_darwin_lock);
++		while (!cam8850_broken && !__atomic_load_n(&cam8850_leaving, __ATOMIC_ACQUIRE) &&
++		    !(darwin_open && darwin_wanted) && darwin_switch_to == 0u) {
++			(void)msleep(CAM8850_OPEN_CHAN, &cam8850_darwin_lock, PZERO, "cam8850-idle", NULL);
++		}
++		uint32_t to = darwin_switch_to;
++		darwin_switch_to = 0u;
++		lck_mtx_unlock(&cam8850_darwin_lock);
++		if (cam8850_broken || __atomic_load_n(&cam8850_leaving, __ATOMIC_ACQUIRE)) {
++			break;
++		}
++		if (to != 0u) {
++			uint32_t was_slot = darwin_sensor_slot, was_mode = darwin_mode_idx;
++			if (!darwin_select(to - 1u, darwin_switch_mode)) {
++				say("cam8850: requested slot %u mode %u rejected; staying on slot %u mode %u\n",
++				    to - 1u, darwin_switch_mode, was_slot, was_mode);
++				(void)darwin_select(was_slot, was_mode);
++			}
++			continue;
++		}
++		lck_mtx_lock(&cam8850_darwin_lock);
++		darwin_wanted = false;
++		lck_mtx_unlock(&cam8850_darwin_lock);
++		if (!darwin_session()) {
++			uint32_t was_slot = darwin_sensor_slot, was_mode = darwin_mode_idx;
++			if (darwin_started && (darwin_started_slot != was_slot || darwin_started_mode != was_mode)) {
++				say("cam8850: slot %u mode %u failed to start; reverting to slot %u mode %u\n",
++				    was_slot, was_mode, darwin_started_slot, darwin_started_mode);
++				if (darwin_select(darwin_started_slot, darwin_started_mode)) {
++					continue;
++				}
++			}
++			give_up("Darwin camera session failed to start");
++			break;
++		}
++	}
++}
++
++/* Silent/dark headless kernel self-test of the exact cam8850=6 ring/exposure/switch engine */
++static bool
++run_darwin_selftest_one(uint32_t slot, uint32_t req_mode, uint32_t target_frames, bool test_ae)
++{
++	int writing = 0, next = 0;
++	uint32_t seen_rx_err = 0, sof_cnt = 0, bd_cnt = 0;
++	uint32_t slot_hits[CAM8850_RING_SLOTS] = { 0, 0, 0 };
++	bool ae_written = false, ae_verified = false;
++	uint32_t ae_lines = 0, ae_gain = 0, ae_fl = 0;
++
++	if (!darwin_select(slot, req_mode)) {
++		say("cam8850: SELFTEST slot %u mode %u select FAILED\n", slot, req_mode);
++		return false;
++	}
++	if (!darwin_start(true)) {
++		darwin_stop("selftest start failed");
++		return false;
++	}
++	uint64_t t0 = cam8850_now_ms();
++	while (!cam8850_broken && bd_cnt < target_frames && (cam8850_now_ms() - t0) < 1500u) {
++		cam8850_wait_ms(1u);
++		uint32_t bd = rd(csid_base + CAM8850_CSID_BUF_DONE_STATUS);
++		uint32_t rdi = rd(csid_base + CAM8850_CSID_RDI0_IRQ_STATUS);
++		seen_rx_err |= rd(csid_base + 0x1c0u);
++		if (!(bd & CAM8850_CSID_BUF_DONE_VC0) && !(rdi & CAM8850_RDI0_IRQ_SOF)) {
++			continue;
++		}
++		if (bd & CAM8850_CSID_BUF_DONE_VC0) {
++			wr(csid_base + CAM8850_CSID_BUF_DONE_CLEAR, CAM8850_CSID_BUF_DONE_VC0);
++		}
++		if (rdi != 0u) {
++			wr(csid_base + CAM8850_CSID_RDI0_IRQ_CLEAR, rdi);
++		}
++		wr(csid_base + CAM8850_CSID_IRQ_CMD, CAM8850_CSID_IRQ_CMD_CLEAR);
++
++		if (bd & CAM8850_CSID_BUF_DONE_VC0) {
++			darwin_frames_done++;
++			bd_cnt++;
++			if (darwin_next.from != 0u && darwin_frames_done >= darwin_next.from) {
++				darwin_now = darwin_next;
++				darwin_next.from = 0u;
++				if (ae_written && darwin_now.lines == ae_lines && darwin_now.gain == ae_gain) {
++					ae_verified = true;
++				}
++			}
++			if (darwin_slot_written(writing, next) && writing >= 0 && writing < (int)CAM8850_RING_SLOTS) {
++				slot_hits[writing]++;
++			}
++			if (test_ae && !ae_written && bd_cnt == 2u) {
++				ae_lines = darwin_mode->frame_length / 2u;
++				ae_gain = 2u * CAM8850_GAIN_UNITY;
++				ae_fl = 0u;
++				cam8850_exposure_limits(darwin_mode, &ae_lines, &ae_gain, &ae_fl);
++				if (cam8850_ov16_exposure_write(darwin_sensor_desc,
++				    darwin_holdon_e, darwin_holdon_n, darwin_holdoff_e, darwin_holdoff_n,
++				    ae_lines, ae_gain, ae_fl)) {
++					ae_written = true;
++					darwin_next.lines = ae_lines;
++					darwin_next.gain = ae_gain;
++					darwin_next.frame_lines = ae_fl;
++					darwin_next.from = darwin_frames_done + 2u;
++				}
++			}
++		}
++		if (rdi & CAM8850_RDI0_IRQ_SOF) {
++			sof_cnt++;
++			darwin_slot_started(&writing, &next);
++			if (next >= 0) {
++				uint64_t iova = CAM8850_IOVA_BASE + (uint64_t)next * darwin_slot_bytes;
++				wr(vfe_base + CAM8850_VFE0_WM17_IMAGE_ADDR, (uint32_t)(iova >> 8));
++				wr(csid_base + CAM8850_CSID_AUP_CMD, CAM8850_CSID_RUP_AUP_RDI0);
++				wr(csid_base + CAM8850_CSID_RUP_CMD, CAM8850_CSID_RUP_AUP_RDI0);
++				wr(csid_base + CAM8850_CSID_RUP_AUP_CMD, 1u);
++			}
++		}
++	}
++
++	/* Stop sensor + VFE0/CSID0 DMA cleanly BEFORE invalidating & scanning ring memory */
++	if (!cam8850_broken && darwin_sensor_on && darwin_sensor_desc != NULL && darwin_off_e != NULL) {
++		(void)sensor_i2c_apply_table(darwin_sensor_desc, darwin_off_e, darwin_off_n, NULL);
++		darwin_sensor_on = false;
++	}
++	if (vfe_running && vfe_base != 0) {
++		wr(vfe_base + CAM8850_VFE0_WM17_CFG, 0u);
++		if (csid_base != 0) {
++			wr(csid_base + CAM8850_CSID_RUP_CMD, CAM8850_CSID_RUP_AUP_RDI0);
++			wr(csid_base + CAM8850_CSID_RUP_AUP_CMD, 1u);
++		}
++		vfe_running = false;
++	}
++	if (csid_running && csid_base != 0) {
++		wr(csid_base + CAM8850_CSID_BUF_DONE_MASK, 0u);
++		wr(csid_base + CAM8850_CSID_RDI0_IRQ_MASK, 0u);
++		wr(csid_base + CAM8850_CSID0_RDI0_CTRL, 2u);
++		wr(csid_base + CAM8850_CSID0_RDI0_CFG0, rd(csid_base + CAM8850_CSID0_RDI0_CFG0) & ~(1u << 31));
++		wr(csid_base + CAM8850_CSID_CSI2_RX_CFG0, 0u);
++		cam8850_wait_ms(40u);
++		wr(csid_base + CAM8850_CSID_TOP_IRQ_CLEAR, 0x9u);
++		wr(csid_base + CAM8850_CSID_IRQ_CMD, CAM8850_CSID_IRQ_CMD_CLEAR);
++		wr(csid_base + CAM8850_CSID_RST_CFG, CAM8850_CSID_RST_MODE | CAM8850_CSID_RST_LOCATION);
++		wr(csid_base + CAM8850_CSID_RST_CMD, CAM8850_CSID_SELECT_HW_RST | CAM8850_CSID_SELECT_IRQ_RST);
++		(void)wait_mmio_bits(csid_base, CAM8850_CSID_TOP_IRQ_STATUS, 1u, 1u, 20000u);
++		wr(csid_base + CAM8850_CSID_TOP_IRQ_CLEAR, 0x9u);
++		wr(csid_base + CAM8850_CSID_IRQ_CMD, CAM8850_CSID_IRQ_CMD_CLEAR);
++		csid_running = false;
++	}
++	bool all_slots_ok = true;
++	uint32_t smmu_fsr = smmu_active ? rd(smmu_context + SMMU_CB_FSR) : 0u;
++	uint32_t fbytes = darwin_frame_bytes;
++	for (unsigned si = 0; si < CAM8850_RING_SLOTS; si++) {
++		vm_offset_t at = darwin_ring + (uint64_t)si * darwin_slot_bytes;
++		hakios_cache_invalidate(at, at + fbytes);
++		const uint32_t *w32 = (const uint32_t *)at;
++		const uint8_t *px = (const uint8_t *)at;
++		uint32_t sent = 0xa5a5a5a0u | si;
++		uint32_t n_sent = 0, n_zero = 0, n_other = 0;
++		uint32_t pmin = 1023u, pmax = 0u, samples = 0u;
++		uint64_t sum = 0;
++		for (uint32_t wi = 0; wi < fbytes / 4u; wi++) {
++			uint32_t w = w32[wi];
++			if (w == sent) n_sent++;
++			else if (w == 0u) n_zero++;
++			else n_other++;
++		}
++		for (uint32_t off = fbytes / 4u; off + 5u < (fbytes * 3u) / 4u; off += 500u) {
++			uint32_t v = ((uint32_t)px[off] << 2) | (px[off + 4u] & 3u);
++			if (v < pmin) pmin = v;
++			if (v > pmax) pmax = v;
++			sum += v;
++			samples++;
++		}
++		say("cam8850: SELFTEST %s slot[%u] hits=%u sent=%u zero=%u other=%u px10=[%u..%u mean=%llu] w0=%#x\n",
++		    darwin_sensor_desc->chip, si, slot_hits[si], n_sent, n_zero, n_other,
++		    pmin, pmax, samples ? (unsigned long long)(sum / samples) : 0ULL, w32[0]);
++		if (slot_hits[si] == 0u || n_sent != 0u || n_other == 0u) {
++			all_slots_ok = false;
++		}
++	}
++	uint64_t elapsed = cam8850_now_ms() - t0;
++	say("cam8850: SELFTEST %s SUMMARY bd=%u sof=%u ms=%llu rx_err=%#x fsr=%#x ae=%u/%u all3=%u rx_irq=%#x rdi=%#x\n",
++	    darwin_sensor_desc->chip, bd_cnt, sof_cnt, (unsigned long long)elapsed,
++	    seen_rx_err, smmu_fsr, (unsigned)ae_written, (unsigned)ae_verified, (unsigned)all_slots_ok,
++	    rd(csid_base + CAM8850_CSID_CSI2_RX_IRQ_STATUS), rd(csid_base + CAM8850_CSID_RDI0_IRQ_STATUS));
++	darwin_stop("selftest done");
++	return (bd_cnt >= target_frames && seen_rx_err == 0u && (smmu_fsr & SMMU_FSR_ALL) == 0u &&
++	    all_slots_ok && (!test_ae || ae_verified));
++}
++
++static void
++run_darwin_selftest(void)
++{
++	say("cam8850: [cam8850=7 step=%u] FULL END-TO-END RING + AE + REAR<->FRONT SWITCH SELFTEST\n", cam8850_step);
++	if (cam8850_step == 1u) {
++		bool ok1 = run_darwin_selftest_one(CAM8850_DARWIN_BACK_SLOT, 1u, 6u, true);
++		say("cam8850: [cam8850=7 step=1] FINAL RESULT: rear1=%s\n", ok1 ? "PASS" : "FAIL");
++		return;
++	}
++	if (cam8850_step == 2u) {
++		bool ok2 = run_darwin_selftest_one(CAM8850_DARWIN_FRONT_SLOT, 1u, 6u, true);
++		say("cam8850: [cam8850=7 step=2] FINAL RESULT: front=%s\n", ok2 ? "PASS" : "FAIL");
++		return;
++	}
++	bool ok1 = run_darwin_selftest_one(CAM8850_DARWIN_BACK_SLOT, 1u, 6u, true);
++	cam8850_broken = false;
++	bool ok2 = run_darwin_selftest_one(CAM8850_DARWIN_FRONT_SLOT, 1u, 6u, true);
++	cam8850_broken = false;
++	bool ok3 = run_darwin_selftest_one(CAM8850_DARWIN_BACK_SLOT, 1u, 4u, false);
++	say("cam8850: [cam8850=7] FINAL RESULT: rear1=%s front=%s rear2=%s => %s\n",
++	    ok1 ? "PASS" : "FAIL", ok2 ? "PASS" : "FAIL", ok3 ? "PASS" : "FAIL",
++	    (ok1 && ok2 && ok3) ? "ALL_PASS" : "SOME_FAIL");
++}
++
++/* ---- Public Entrypoints ---------------------------------------------------------------------------- */
++
++static void
++cam8850_worker(void *arg __unused, wait_result_t wait __unused)
++{
++	const struct cam8850_sensor_desc *tbl = cam8850_sensor_table();
++	const struct cam8850_sensor_desc *s = &tbl[cam8850_slot < 4u ? cam8850_slot : 2u];
++
++	thread_set_thread_name(current_thread(), "cam8850");
++	if (!map_core_blocks()) {
++		say("cam8850: failed to map SM8850 camera MMIO blocks\n");
++		goto done;
++	}
++	if (cam8850_level == 1u) {
++		run_survey(s);
++	} else if (cam8850_level == 2u) {
++		(void)run_sensor_id_probe(s);
++	} else if (cam8850_level == 3u) {
++		(void)run_tpg_capture();
++	} else if (cam8850_level == 4u) {
++		/* Combined Phase 1 bringup: probe Ultra-Wide OV50M40 + Front OV32D40 + Titan TPG15 -> DDR */
++		(void)run_sensor_id_probe(&tbl[2]);
++		cam8850_broken = false;
++		(void)run_sensor_id_probe(&tbl[1]);
++		cam8850_broken = false;
++		(void)run_tpg_capture();
++	} else if (cam8850_level == 5u) {
++		/* Phase 2 live sensor streaming: Front OV32D40 (mode 1: 3264x2448) + Ultra-Wide OV50M40 (mode 1: 4096x3072) */
++		if (cam8850_step != 4u) {
++			(void)run_live_sensor_capture(&tbl[1], "camera-ov32d40.tab", 1u);
++		}
++		if (cam8850_step == 0u || cam8850_step == 4u) {
++			cam8850_broken = false;
++			(void)run_live_sensor_capture(&tbl[2], "camera-ov50m40.tab", 1u);
++		}
++	} else if (cam8850_level == 6u) {
++		serve_darwin_sm8850();
++	} else if (cam8850_level == 7u) {
++		run_darwin_selftest();
++	}
++done:
++	if (cam8850_return != 0u && !__atomic_load_n(&cam8850_leaving, __ATOMIC_ACQUIRE)) {
++		say("cam8850: returning to loader (cam8850_return=1)\n");
++		loader_return();
++	}
++	thread_terminate(current_thread());
++}
++
++void
++hakios_camera_sm8850_quiesce(void)
++{
++	__atomic_store_n(&cam8850_leaving, true, __ATOMIC_RELEASE);
++	darwin_open = false;
++	darwin_wanted = false;
++	if (csiphy_running && active_csiphy_idx < 6u) {
++		csiphy_dphy4_down(active_csiphy_idx);
++	}
++	tpg_pipeline_down();
++	sensor_power_down_rollback();
++}
++
++void
++hakios_camera_sm8850_init(void)
++{
++	thread_t t = NULL;
++
++	if (!PE_parse_boot_argn("cam8850", &cam8850_level, sizeof(cam8850_level)) || cam8850_level == 0u) {
++		return;
++	}
++	(void)PE_parse_boot_argn("cam8850_slot", &cam8850_slot, sizeof(cam8850_slot));
++	if (cam8850_slot >= 4u) {
++		cam8850_slot = 2u;
++	}
++	(void)PE_parse_boot_argn("cam8850_return", &cam8850_return, sizeof(cam8850_return));
++	(void)PE_parse_boot_argn("cam8850_step", &cam8850_step, sizeof(cam8850_step));
++	(void)PE_parse_boot_argn("cam8850_mode", &cam8850_mode_arg, sizeof(cam8850_mode_arg));
++	(void)PE_parse_boot_argn("cam8850_flip", &cam8850_flip_mask, sizeof(cam8850_flip_mask));
++	if (cam8850_level > 7u) {
++		say("cam8850: unsupported mode cam8850=%u (valid: 1..7)\n", cam8850_level);
++		return;
++	}
++	/* Register /dev/hakios-camera synchronously before launchd starts cameracaptured */
++	if (cam8850_level == 6u) {
++		cam8850_dev_make();
+ 	}
+ 	if (kernel_thread_start(cam8850_worker, NULL, &t) == KERN_SUCCESS) {
+ 		thread_deallocate(t);
+diff --git a/include/board/camera_sm8850.h b/include/board/camera_sm8850.h
+index 57ccb63..d92c41f 100644
+--- a/include/board/camera_sm8850.h
++++ b/include/board/camera_sm8850.h
+@@ -292,43 +292,49 @@ pm8010_ldo_encode_vset(uint16_t mv, uint8_t *vset_lb, uint8_t *vset_ub)
+ #define CAM8850_TPG_VC0_DT0_CFG2        0x084u          /* v2.0.x: [3:0] payload_mode (5=color bars), [19:4] user (0xbe), [23:20] encode (2=RAW10) */
+ #define CAM8850_TPG_CLEAR               0x1f4u
+ 
+-/* ---- CSID-lite0 (qcom,csid-lite1080 @ 0x092d3000, live HW ver 0x3000000a = Gen3) ------------------- */
++/* ---- CSID-lite0 (qcom,csid-lite1080 @ 0x092d3000, live HW ver 0x3000000a = Titan 1080) ------------- */
+ 
+ #define CAM8850_CSID_HW_VERSION         0x000u
+ #define CAM8850_CSID_CFG0               0x004u
+-#define CAM8850_CSID_RST_CFG            0x00cu          /* Gen3: BIT(0)=RST_MODE | BIT(4)=RST_LOCATION */
++#define CAM8850_CSID_RST_CFG            0x108u          /* Titan 1080: BIT(0)=RST_MODE | BIT(4)=RST_LOCATION */
+ #define  CAM8850_CSID_RST_MODE          (1u << 0)
+ #define  CAM8850_CSID_RST_LOCATION      (1u << 4)
+-#define CAM8850_CSID_RST_CMD            0x010u          /* Gen3: BIT(0)=SELECT_HW_RST | BIT(2)=SELECT_IRQ_RST */
++#define CAM8850_CSID_RST_CMD            0x10cu          /* Titan 1080: BIT(0)=SELECT_HW_RST | BIT(2)=SELECT_IRQ_RST */
+ #define  CAM8850_CSID_SELECT_HW_RST     (1u << 0)
+ #define  CAM8850_CSID_SELECT_IRQ_RST    (1u << 2)
+-#define CAM8850_CSID_IRQ_CMD            0x014u
++#define CAM8850_CSID_IRQ_CMD            0x110u
+ #define  CAM8850_CSID_IRQ_CMD_CLEAR     0x001u
+-#define CAM8850_CSID_RUP_AUP_CMD        0x018u          /* Gen3: (BIT(4)|BIT(20)) << rdi latches CSID+VFE */
+-#define  CAM8850_CSID_RUP_AUP_RDI0      ((1u << 4) | (1u << 20))
+-#define CAM8850_CSID_TOP_IRQ_STATUS     0x07cu
+-#define CAM8850_CSID_TOP_IRQ_MASK       0x080u
+-#define CAM8850_CSID_TOP_IRQ_CLEAR      0x084u
+-#define CAM8850_CSID_BUF_DONE_STATUS    0x08cu          /* Gen3: BIT(1) = RDI0 buf done */
+-#define CAM8850_CSID_BUF_DONE_MASK      0x090u
+-#define CAM8850_CSID_BUF_DONE_CLEAR     0x094u
+-#define CAM8850_CSID_CSI2_RX_IRQ_STATUS 0x09cu
+-#define CAM8850_CSID_CSI2_RX_IRQ_MASK   0x0a0u
+-#define CAM8850_CSID_CSI2_RX_IRQ_CLEAR  0x0a4u
+-#define CAM8850_CSID_RDI0_IRQ_STATUS    0x0ecu          /* Gen3: CSID_CSI2_RDIN_IRQ_STATUS(0) */
+-#define CAM8850_CSID_RDI0_IRQ_MASK      0x0f0u
+-#define CAM8850_CSID_RDI0_IRQ_CLEAR     0x0f4u
+-#define CAM8850_CSID_CSI2_RX_CFG0       0x200u
++#define CAM8850_CSID_RUP_CMD            0x114u          /* Titan 1080: RDI0 = 0x100u */
++#define CAM8850_CSID_AUP_CMD            0x118u          /* Titan 1080: RDI0 = 0x100u */
++#define CAM8850_CSID_RUP_AUP_CMD        0x11cu          /* Titan 1080: RUP_SET = 0x1u */
++#define  CAM8850_CSID_RUP_AUP_RDI0      0x100u
++#define CAM8850_CSID_TOP_IRQ_STATUS     0x180u
++#define CAM8850_CSID_TOP_IRQ_MASK       0x184u
++#define CAM8850_CSID_TOP_IRQ_CLEAR      0x188u
++#define CAM8850_CSID_BUF_DONE_STATUS    0x1a0u          /* Titan 1080: BIT(16) = 0x10000u VC0/RDI0 */
++#define CAM8850_CSID_BUF_DONE_MASK      0x1a4u
++#define CAM8850_CSID_BUF_DONE_CLEAR     0x1a8u
++#define  CAM8850_CSID_BUF_DONE_VC0      0x10000u
++#define CAM8850_CSID_CSI2_RX_IRQ_STATUS 0x1b0u
++#define CAM8850_CSID_CSI2_RX_IRQ_MASK   0x1b4u
++#define CAM8850_CSID_CSI2_RX_IRQ_CLEAR  0x1b8u
++#define CAM8850_CSID_RDI0_IRQ_STATUS    0x224u          /* Titan 1080: CSI2_RDIN_IRQ_STATUS(0) */
++#define CAM8850_CSID_RDI0_IRQ_MASK      0x228u
++#define CAM8850_CSID_RDI0_IRQ_CLEAR     0x22cu
++#define  CAM8850_RDI0_IRQ_EOF           (1u << 3)       /* CAMIF_EOF */
++#define  CAM8850_RDI0_IRQ_SOF           (1u << 4)       /* CAMIF_SOF */
++#define  CAM8850_RDI0_IRQ_RUP_DONE      (1u << 23)      /* RUP_DONE */
++#define CAM8850_CSID_CSI2_RX_CFG0       0x880u
+ #define  CAM8850_CSI2_RX_TPG_MUX_EN     (1u << 27)
+ #define  CAM8850_CSI2_RX_TPG_MUX_SEL(n) (((uint32_t)(n) & 3u) << 28)
+-#define CAM8850_CSID_CSI2_RX_CFG1       0x204u
+-#define CAM8850_CSID_CSI2_RX_PKTS       0x260u
+-#define CAM8850_CSID_RDI0_CFG0          0x500u
+-#define CAM8850_CSID_RDI0_CTRL          0x504u          /* Gen3: RDI_CTRL at +0x504 */
+-#define CAM8850_CSID_RDI0_CFG1          0x510u          /* Gen3: RDI_CFG1 at +0x510 */
+-#define CAM8850_CSID_RDI0_IRQ_SUB_PAT   0x548u          /* Gen3: IRQ_SUBSAMPLE_PATTERN at +0x548 */
+-#define CAM8850_CSID_RDI0_IRQ_SUB_PER   0x54cu          /* Gen3: IRQ_SUBSAMPLE_PERIOD at +0x54c */
+-#define CAM8850_CSID_RDI0_STATUS        0x550u
++#define CAM8850_CSID_CSI2_RX_CFG1       0x884u
++#define CAM8850_CSID_CSI2_RX_PKTS       0x8e0u
++#define CAM8850_CSID_RDI0_CFG0          0x3080u         /* Titan 1080 CSID-lite RDI0 */
++#define CAM8850_CSID_RDI0_CTRL          0x3088u
++#define CAM8850_CSID_RDI0_CFG1          0x3094u
++#define CAM8850_CSID_RDI0_IRQ_SUB_PAT   0x30ccu
++#define CAM8850_CSID_RDI0_IRQ_SUB_PER   0x30d0u
++#define CAM8850_CSID_RDI0_STATUS        0x30d4u
+ 
+ /* VFE-lite0 BUS_WR offsets (base = 0x092dc000, live HW ver 0x20070000 = Gen3) */
+ #define CAM8850_VFE_BUS_HW_VERSION      0x0000u
+@@ -341,25 +347,84 @@ pm8010_ldo_encode_vset(uint16_t mv, uint8_t *vset_lb, uint8_t *vset_ub)
+ #define CAM8850_VFE_BUS_IRQ_STATUS1     0x0040u
+ #define CAM8850_VFE_BUS_IRQ_CLEAR_GLOB  0x0048u
+ #define CAM8850_VFE_BUS_VIOLATION       0x0064u
+-#define CAM8850_VFE_BUS_TEST_CTRL       0x00dcu
+-#define CAM8850_VFE_BUS_WM0_CFG         0x0200u
++#define CAM8850_VFE_BUS_TEST_CTRL       0x0128u         /* Titan 1080 BUS_WR ver 0x20070000 */
++#define CAM8850_VFE_BUS_WM0_CFG         0x0500u         /* Titan 1080 BUS_WR WM(n) = 0x500 + n*0x100 */
+ #define  CAM8850_VFE_WM_CFG_EN          (1u << 0)
+ #define  CAM8850_VFE_WM_CFG_MODE_FRAME  (1u << 16)
+-#define CAM8850_VFE_BUS_WM0_IMAGE_ADDR  0x0204u         /* Gen3 (VFE 780+): IOVA >> 8 */
+-#define CAM8850_VFE_BUS_WM0_FRAME_INCR  0x0208u         /* Gen3 (VFE 780+): frame_bytes >> 8 */
+-#define CAM8850_VFE_BUS_WM0_IMAGE_CFG0  0x020cu
+-#define CAM8850_VFE_BUS_WM0_IMAGE_CFG2  0x0214u         /* stride */
+-#define CAM8850_VFE_BUS_WM0_PACKER_CFG  0x0218u
+-#define CAM8850_VFE_BUS_WM0_IRQ_SUB_PER 0x0230u
+-#define CAM8850_VFE_BUS_WM0_IRQ_SUB_PAT 0x0234u
+-#define CAM8850_VFE_BUS_WM0_FDROP_PER   0x0238u
+-#define CAM8850_VFE_BUS_WM0_FDROP_PAT   0x023cu
+-#define CAM8850_VFE_BUS_WM0_BURST_LIM   0x0240u
+-#define CAM8850_VFE_BUS_WM0_STATUS0     0x0250u
+-#define CAM8850_VFE_BUS_WM0_MMU_PREF    0x0260u
+-#define CAM8850_VFE_BUS_WM0_MMU_MAX_OFF 0x0264u
++#define CAM8850_VFE_BUS_WM0_IMAGE_ADDR  0x0504u         /* Titan 1080: IOVA >> 8 */
++#define CAM8850_VFE_BUS_WM0_FRAME_INCR  0x0508u         /* Titan 1080: frame_bytes >> 8 */
++#define CAM8850_VFE_BUS_WM0_IMAGE_CFG0  0x050cu
++#define CAM8850_VFE_BUS_WM0_IMAGE_CFG2  0x0514u
++#define CAM8850_VFE_BUS_WM0_PACKER_CFG  0x0518u
++#define CAM8850_VFE_BUS_WM0_IRQ_SUB_PER 0x0530u
++#define CAM8850_VFE_BUS_WM0_IRQ_SUB_PAT 0x0534u
++#define CAM8850_VFE_BUS_WM0_FDROP_PER   0x0538u
++#define CAM8850_VFE_BUS_WM0_FDROP_PAT   0x053cu
++#define CAM8850_VFE_BUS_WM0_BURST_LIM   0x0540u
++#define CAM8850_VFE_BUS_WM0_STATUS0     0x0550u
++#define CAM8850_VFE_BUS_WM0_MMU_PREF    0x0560u
++#define CAM8850_VFE_BUS_WM0_MMU_MAX_OFF 0x0564u
+ #define CAM8850_VFE_BUS_REG_UPDATE      0x0090u
+ 
++/* ---- Full SM8850 Titan 1080 Pipeline (TPG15@93ff000 -> CSID0@9253000 -> VFE0@9151000 WM 0x17) ---- */
++#define CAM8850_TPG15_PHYS                  0x093ff000UL    /* qcom,tpg15@93ff000 (tpg2, mux_sel=3) */
++#define CAM8850_TPG15_SIZE                  0x00000400UL
++#define CAM8850_CSID0_PHYS                  0x09253000UL    /* qcom,csid0@9253000 (qcom,csid1080) */
++#define CAM8850_CSID0_SIZE                  0x00006000UL
++#define CAM8850_VFE0_PHYS                   0x09151000UL    /* qcom,ife0@9151000 (qcom,mc_tfe1080) */
++#define CAM8850_VFE0_SIZE                   0x00004000UL
++
++#define CAM8850_CAMCC_PLL0_OFF              0x00000u        /* 1200 MHz: csid/cphy_rx/camnoc/ahb */
++#define CAM8850_CAMCC_PLL3_OFF              0x03000u        /* 720.56 MHz: tfe_0 */
++#define CAM8850_CAMCC_TFE0_CMD_RCGR         0x21018u        /* PLL3_EVEN/1 = 360.28 MHz */
++#define CAM8850_CAMCC_CSID_CMD_RCGR         0x212a4u        /* PLL0_MAIN/3 = 400 MHz */
++#define CAM8850_CAMCC_VFE0_CBCR             0x21030u
++#define CAM8850_CAMCC_CPAS_VFE0_CBCR        0x21040u
++#define CAM8850_CAMCC_VFE0_FAST_AHB_CBCR    0x2105cu
++#define CAM8850_CAMCC_CPAS_VFE1_CBCR        0x210bcu
++#define CAM8850_CAMCC_CPAS_VFE2_CBCR        0x21120u
++#define CAM8850_CAMCC_CSID_CBCR             0x212bcu
++#define CAM8850_CAMCC_CAMNOC_NRT_AXI_CBCR   0x212f8u
++#define CAM8850_CAMCC_QDSS_CBCR             0x21330u
++
++#define CAM8850_CSID0_RDI0_BASE             0x5480u
++#define CAM8850_CSID0_RDI0_CFG0             0x5480u
++#define CAM8850_CSID0_RDI0_CTRL             0x5488u
++#define CAM8850_CSID0_RDI0_CFG1             0x5494u
++#define CAM8850_CSID0_RDI0_PIX_STORE_CFG0   0x5498u
++
++#define CAM8850_VFE0_BUS_CGC_OVD            0x1008u
++#define CAM8850_VFE0_BUS_TEST_BUS_CTRL      0x1128u
++#define CAM8850_VFE0_WM17_BASE              0x2c00u         /* BUS=0x1000, WM 0x17 (RDI0) */
++#define CAM8850_VFE0_WM17_CFG               0x2c00u
++#define CAM8850_VFE0_WM17_IMAGE_ADDR        0x2c04u
++#define CAM8850_VFE0_WM17_FRAME_INCR        0x2c08u
++#define CAM8850_VFE0_WM17_IMAGE_CFG0        0x2c0cu
++#define CAM8850_VFE0_WM17_IMAGE_CFG2        0x2c14u
++#define CAM8850_VFE0_WM17_PACKER_CFG        0x2c18u
++#define CAM8850_VFE0_WM17_IRQ_SUB_PERIOD    0x2c30u
++#define CAM8850_VFE0_WM17_IRQ_SUB_PATTERN   0x2c34u
++#define CAM8850_VFE0_WM17_FD_PERIOD         0x2c38u
++#define CAM8850_VFE0_WM17_FD_PATTERN        0x2c3cu
++#define CAM8850_VFE0_WM17_MMU_PREFETCH_CFG  0x2c60u
++#define CAM8850_VFE0_WM17_MMU_PREFETCH_MAX  0x2c64u
++
++/* ---- CSIPHY v2.4.0 (CSIPHY2 Ultra-Wide OV50M40, CSIPHY4 Front OV32D40) ---- */
++#define CAM8850_CSIPHY_BASE(idx)            (0x09523000UL + 0x2000UL * (uint32_t)(idx))
++#define CAM8850_CSIPHY4_PHYS                0x0952b000UL
++#define CAM8850_CSIPHY_SIZE                 0x00002000UL
++#define CAM8850_CAMCC_CSI4PHYTIMER_CMD_RCGR 0x20084u
++#define CAM8850_CAMCC_CSI4PHYTIMER_CBCR     0x2009cu
++#define CAM8850_CAMCC_CSIPHY4_CBCR          0x200a0u
++#define CAM8850_CSIPHY_V240_LANE_EN         0x1014u
++#define CAM8850_CSIPHY_V240_DPHY4_MASK      ((1u << 0) | (1u << 2) | (1u << 4) | (1u << 6) | (1u << 7))
++#define CAM8850_CPAS_TOP_PHYS               0x0900b000UL    /* qcom,cam-cpas@900b000 */
++#define CAM8850_CPAS_TOP_SIZE               0x00001000UL
++#define CAM8850_CPAS_AON_CAM_SEL0           0x01e0u         /* aon-camera-id 0 = CSIPHY4 (Front OV32D40) */
++#define CAM8850_CPAS_AON_CAM_SEL1           0x01e4u         /* aon-camera-id 1 = CSIPHY2 (Rear UW OV50M40) */
++#define CAM8850_CPAS_AON_CAM_SEL_MASK       0x0101u         /* clear both bits -> Main Camera over AON */
++#define CAM8850_CSIPHY_V240_CLK_EN_SEL      (1u << 2)
++
+ #define CAM8850_MIPI_DT_RAW10           0x2bu
+ #define CAM8850_RAW10_STRIDE(w)         ((((uint32_t)(w) * 10u) / 8u + 15u) & ~15u)
+ 

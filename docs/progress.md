@@ -44,6 +44,25 @@ This document tracks the detailed stage-by-stage bringup notes, hardware measure
 | **5g: DMIC Mic, Dual TFA9866 Speakers & 24 MHz Timebase** | `0010` | Direct LPASS DMIC (`TX2_DEC2`, 2.4 MHz VA clock, cleared `TX2/VA0 ADPT` for -72 dBFS floor, +12 dB gain, `48,000 fps`, `err=0`, `0 reads short`, `ring_overflows=0`); Dual NXP TFA9866 stereo speakers (`0x34`/`0x35` on `i2c13`, `MANSTATE=9`, warm standby `< 1 ms`, `guard.c` HPF + `-8.0 dB` PCM ceiling); **19.2 MHz → 24 MHz Mach timebase scaling** (`hakios_mach_timebase.h` + `locore.s` EL0 `-3/-4` fastpath) fixing iOS 26 `CoreAudio` 42,273 fps clamp → exact `~48,000 fps` (`underruns: 60 → 1`) |
 | **5h: Mesa/AIR Sync, Zero-Copy `'LA08'` & Bounded Scanout Guard** | `0011` | Mesa 26.2.5 `0010` (`cbuf_written`), `0011` (`is_shared` no-shadow), `0019` (`fd_context_all_dirty` + unbound texture slot zeroing), `0021` (`zero_ubo_mem`); `air_metal.c` FB-switch `pipe->flush()` & `u_blitter`/compute state invalidation; `drawable.m` zero-copy `'LA08'` import; `metal_driver.m` full hash + 16 ms refresh on small fallback surfaces; bounded 9 ms `shownUntil` scanout guard (`0` GPU timeouts, sustained `118 fps` direct display) |
 
+### Stage 6 — SM8850 Titan 1080 Camera Bring-up (`0012`)
+- **Phase 1 (Hardware-Verified)**:
+  - Verified `byron` sensor power rails (RPMh VRM `BOB2` + `PM8010@c` LDOs with SPMI-1 RO telemetry), `cambistmclkcc` 19.2 MHz XO MCLKs, and bit-bang QUPv3 I2C Chip IDs for both D-PHY4 cameras: Front `OV32D40` (`slot 1`, `0x5632 @ 0x300a`) and Rear Ultra-Wide `OV50M40` (`slot 2`, `0x504d @ 0x300b`).
+  - Verified Titan 1080 `TPG15 -> CSID0 -> VFE0 (WM 0x17 @ 0x2c00) -> apps_smmu (SID 0x1c00, ctx 79) -> DDR` RAW10 DMA (`frames=3`, 0 SMMU faults).
+- **Phase 2 — Live MIPI CSI-2 Breakthrough (Hardware-Verified)**:
+  - Extended `components/camera/tools/camsensor.py` to decode SM8850 `byron` V6.1.4 sensormodule `.bin` files into local `RWCTAB02` tables (`camera-ov32d40.tab`, `camera-ov50m40.tab`, GBRG Bayer, black level 64).
+  - Identified SM8850 Titan 1080 (`CSID1080`) hardware quirks via `camera.ko` & `camcc-canoe.ko` reverse-engineering + live sweep:
+    1. `CSI2_RX_CFG0` `phy_sel` is **1-based (`csiphy_idx + 1`)**, not 0-based (`CSIPHY2 -> 3`, `CSIPHY4 -> 5`).
+    2. `CSIPHY v2.4.0` D-PHY4 clock lane requires `0x0e28 = 0x04` (`CSIPHY_V240_CLK_EN_SEL`) to bring lane status `0xd3 -> 0xd4`.
+    3. `CSID_BUF_DONE_CLEAR` & `CSID_RDI0_IRQ_CLEAR` require `CSID_IRQ_CMD (0x110) = 1`; each `SOF` frame-buffer rotation requires **`CSID_AUP_CMD (0x118)` + `CSID_RUP_CMD (0x114)` + `CSID_RUP_AUP_CMD (0x11c) = 1`**.
+    4. Keeping `camcc` GDSCs/PLLs warm across sensor switches (matching `camcc-canoe.ko` critical CBCRs & Android `cam_crm`) eliminates Run-2 `TFE0`/`CAMNOC` re-entry bus hangs; `camcc_pll0` & `camcc_pll3` lock cleanly (`mode=0xe0000005`) via Lucid Evo `RESET_N=1 -> OPMODE=1` preserving hardware `PROCESS_CAL_L_VAL`.
+- **Phase 3 — `/dev/hakios-camera` Darwin Driver & Headless End-to-End Self-Test (`cam8850=6/7`, Hardware-Verified)**:
+  - Implemented full `hakios_camera_frame` (120 B) / `hakios_camera_command` (24 B) `/dev/hakios-camera` cdevsw (`cam8850=6`) compatible with `libhakios-capture.dylib` (`cameracaptured`) & `libhakios-camapp.dylib` (`Camera.app`), including 3-slot `kmem_alloc` ring buffer, atomic `REGS_OV16` group-hold AE/VTS control, rear↔front switching, and 1.5 s idle sensor power-down.
+  - Silent/dark headless self-test (`cam8850=7`, `bl_level=0 adsp=0 haptic=0`) achieved **`rear1=PASS front=PASS rear2=PASS => ALL_PASS`**:
+    - Rear `OV50M40` mode 1 (`4096×3072` RAW10 @ 30 fps, `CSIPHY2`): `bd=6/6`, `sof=6`, `279 ms`, `rx_err=0`, `0` SMMU faults, all 3 ring slots `sent=0` (`3,932,160` real words/slot), `ae=1/1`.
+    - Front `OV32D40` mode 1 (`3264×2448` RAW10 @ 30 fps, `CSIPHY4`): `bd=6/6`, `sof=6`, `283 ms`, `rx_err=0`, `0` SMMU faults, all 3 ring slots `sent=0` (`2,496,960` real words/slot), `ae=1/1`.
+    - Rear `OV50M40` 2nd switch (`rear2`): `bd=4/4`, `sof=4`, `212 ms`, `rx_err=0`, all 3 slots `sent=0`.
+  - **Next**: Interactive iOS `Camera.app` visual/orientation check (`cam8850=6`), then C-PHY 3-trio bring-up for Rear Wide `S5KHP9` (`slot 0`) & Telephoto `IMX882` (`slot 3`).
+
 ## Patch Index (`patches/hakios-pudding/`)
 
 | Patch | Purpose |
@@ -59,3 +78,4 @@ This document tracks the detailed stage-by-stage bringup notes, hardware measure
 | `0009-stage5f-gpu-120hz-thermal-battery.patch` | Zero-copy 120 Hz DPU, GPU/CPU thermal DCVS & BQ27Z561 battery |
 | `0010-stage5g-dmic-mic-tfa9866-speakers-24mhz-timebase.patch` | Direct LPASS DMIC, Dual TFA9866 stereo speakers & 24 MHz timebase |
 | `0011-stage5h-display-mesa-metal-sync.patch` | Mesa `0010/0011/0019/0021`, AIR sync, zero-copy `'LA08'` & `shownUntil` guard |
+| `0012-stage6-camera-sm8850.patch` | SM8850 Titan 1080 camera (`OV50M40` + `OV32D40` live RAW10, `/dev/hakios-camera`, `camsensor.py`) |
