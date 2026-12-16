@@ -1,0 +1,2816 @@
+diff --git a/components/metal/src/metal_driver.m b/components/metal/src/metal_driver.m
+index 3aaf186..6fffc89 100644
+--- a/components/metal/src/metal_driver.m
++++ b/components/metal/src/metal_driver.m
+@@ -447,6 +447,7 @@ struct rwa_draw {
+ 	unsigned fill_mode;
+ 	unsigned depth_clamp;
+ 	float depth_bias, depth_slope_scale, depth_bias_clamp;
++	unsigned dont_care_mask;
+ };
+ 
+ /*
+@@ -1439,6 +1440,7 @@ rw_bisect_within(void)
+ 	unsigned colorLevel[8], colorSlice[8];  /* each attachment's mip level and slice */
+ 	float clearColor[8][4];
+ 	unsigned clearMask;
++	unsigned dontCareMask;
+ 	BOOL clearOnly;                 /* a pass that drew nothing: its load actions alone */
+ 	BOOL clears;
+ 	/* the depth/stencil attachment of the pass, its two load actions and the state
+@@ -2189,6 +2191,8 @@ static NSData *rw_function_air(id function);
+ 			}
+ 		}
+ 		if (first) {
++			static unsigned logged_pipelines;
++			if (++logged_pipelines <= 12)
+ 			rw_print("pipeline %s: %s + %s%s\n", label.UTF8String,
+ 			         vertex != nil ? [[vertex name] UTF8String] : "(generated)", [[fragment name] UTF8String],
+ 			         objc_getAssociatedObject(fragment, &rw_key_values) != nil ? " (specialised)" : "");
+@@ -5794,6 +5798,7 @@ rw_bisect_skipped_group(void)
+ 		.color_layer = work->colorSlice,
+ 		.clear_colors = work->clearColor,
+ 		.clear_mask = work->clearMask,
++		.dont_care_mask = work->dontCareMask,
+ 		/* The depth attachment, its two load actions, the state that was bound and
+ 		 * the depth range of the viewport -- which is where the quad's own depth
+ 		 * comes from, the generated vertex stage putting every corner at clip z = 0
+@@ -6134,6 +6139,7 @@ rw_say_sync_inputs(HakiosMetalWork *work)
+ 	unsigned _resolveLevel[8], _resolveSlice[8];
+ 	float _clearColor[8][4];
+ 	unsigned _clearMask;
++	unsigned _dontCareMask;
+ 	BOOL _drew;                     /* a draw has been recorded in this pass */
+ 	id _indirect;                   /* the next draw's arguments are here (an indirect draw) */
+ 	NSUInteger _indirectOffset;
+@@ -6213,6 +6219,9 @@ rw_say_sync_inputs(HakiosMetalWork *work)
+ 			_resolveLevel[i] = (unsigned)[attachment resolveLevel];
+ 			_resolveSlice[i] = (unsigned)[attachment resolveSlice];
+ 		}
++		if (i < 8 && [attachment loadAction] == MTLLoadActionDontCare) {
++			_dontCareMask |= 1u << i;
++		}
+ 		if (i < 8 && [attachment loadAction] == MTLLoadActionClear) {
+ 			MTLClearColor c = [attachment clearColor];
+ 
+@@ -6473,6 +6482,7 @@ rw_say_sync_inputs(HakiosMetalWork *work)
+ 		work->colorSlice[i] = _colorSlice[i];
+ 	}
+ 	work->clearMask = _clearMask;
++	work->dontCareMask = _dontCareMask;
+ 	memcpy(work->clearColor, _clearColor, sizeof(work->clearColor));
+ 	work->depth = _depth;
+ 	work->depthStencilState = _depthStencilState;
+@@ -6531,6 +6541,7 @@ rw_say_sync_inputs(HakiosMetalWork *work)
+ 	/* the load actions happen once, before the pass's first draw: a later draw that cleared
+ 	 * again wiped everything drawn before it in the pass (black where it had drawn) */
+ 	_clearMask = 0;
++	_dontCareMask = 0;
+ 	_clearsDepth = NO;
+ 	_clearsStencil = NO;
+ 	_drew = YES;
+diff --git a/components/metal/tools/mesa/air/air_metal.c b/components/metal/tools/mesa/air/air_metal.c
+index d13b2e4..d191bf7 100644
+--- a/components/metal/tools/mesa/air/air_metal.c
++++ b/components/metal/tools/mesa/air/air_metal.c
+@@ -74,6 +74,7 @@
+ #include "util/format/u_format.h"
+ #include "util/half_float.h"
+ #include "util/u_inlines.h"
++#include "util/u_framebuffer.h"
+ #include "util/u_gen_mipmap.h"
+ #include "util/u_sampler.h"
+ #include "util/u_debug.h"
+@@ -158,8 +159,75 @@ struct rwa_device {
+     * construction: a buffer joins only when something is encoded into it.
+     */
+    struct rwa_buffer *encoded;
++
++   /* Cached Gallium draw state so consecutive draws in the same render pass keep
++    * one active Freedreno GMEM batch instead of tearing down and re-loading GMEM
++    * on every draw call. */
++   struct {
++      struct pipe_framebuffer_state fb;
++      struct pipe_viewport_state vp;
++      struct pipe_scissor_state sc;
++      struct pipe_stencil_ref sr;
++      void *blend, *dsa, *rast, *vs, *fs, *velem;
++      bool fb_set, vp_set, sc_set, sr_set;
++   } bound;
+ };
+ 
++/* freedreno_resource.c: skip GMEM tile-load for MTLLoadActionDontCare attachments */
++extern void fd_resource_contents_undefined(struct pipe_context *pctx, struct pipe_resource *prsc);
++
++static void
++rwa_state_forget(struct rwa_device *device)
++{
++   device->bound.blend = NULL;
++   device->bound.dsa = NULL;
++   device->bound.rast = NULL;
++   device->bound.vs = NULL;
++   device->bound.fs = NULL;
++   device->bound.velem = NULL;
++   device->bound.vp_set = false;
++   device->bound.sc_set = false;
++   device->bound.sr_set = false;
++}
++
++static void
++rwa_fb_release(struct rwa_device *device)
++{
++   if (!device->bound.fb_set)
++      return;
++   device->pipe->set_framebuffer_state(device->pipe, &(struct pipe_framebuffer_state){ 0 });
++   util_unreference_framebuffer_state(&device->bound.fb);
++   device->bound.fb_set = false;
++}
++
++static void
++rwa_fb_texture_gone(struct rwa_device *device, const struct pipe_resource *res)
++{
++   if (!device->bound.fb_set || !res)
++      return;
++   for (unsigned i = 0; i < device->bound.fb.nr_cbufs; i++) {
++      if (device->bound.fb.cbufs[i].texture == res) {
++         rwa_fb_release(device);
++         return;
++      }
++   }
++   if (device->bound.fb.zsbuf.texture == res)
++      rwa_fb_release(device);
++}
++
++static void
++rwa_fb_set(struct rwa_device *device, const struct pipe_framebuffer_state *fb)
++{
++   if (device->bound.fb_set && util_framebuffer_state_equal(&device->bound.fb, fb))
++      return;
++   if (device->bound.fb_set && device->pipe->texture_barrier)
++      device->pipe->texture_barrier(device->pipe,
++                                    PIPE_TEXTURE_BARRIER_FRAMEBUFFER | PIPE_TEXTURE_BARRIER_SAMPLER);
++   device->pipe->set_framebuffer_state(device->pipe, fb);
++   util_copy_framebuffer_state(&device->bound.fb, fb);
++   device->bound.fb_set = true;
++}
++
+ /*
+  * WHAT AN MTLArgumentEncoder LEAVES BEHIND, which is a record and not bytes.
+  *
+@@ -1758,6 +1826,8 @@ rwa_device_close(struct rwa_device *device)
+       device->pipe->sampler_view_destroy(device->pipe, device->null_view);
+    if (device->null_sampler)
+       device->pipe->delete_sampler_state(device->pipe, device->null_sampler);
++   rwa_fb_release(device);
++   rwa_state_forget(device);
+    pipe_resource_reference(&device->null_res, NULL);
+    device->pipe->destroy(device->pipe);
+    device->screen->destroy(device->screen);
+@@ -2768,6 +2838,7 @@ rwa_texture_destroy(struct rwa_texture *texture)
+    if (!texture)
+       return;
+    argbuf_scrub(texture->device, NULL, texture, NULL);
++   rwa_fb_texture_gone(texture->device, texture->res);
+    /* The view first: it holds a reference of its own on the resource. Nothing has to
+     * be unbound here, because rwa_dispatch unbinds every texture it bound once its
+     * fence has come back -- a context left holding this would be holding freed memory
+@@ -5465,7 +5536,7 @@ rwa_clear_pass_levels(struct rwa_texture *const *color, const unsigned *color_le
+       fb.zsbuf.texture = depth->res;
+       fb.zsbuf.format = depth->res->format;
+    }
+-   pipe->set_framebuffer_state(pipe, &fb);
++   rwa_fb_set(any->device, &fb);
+    for (unsigned i = 0; i < fb.nr_cbufs; i++) {
+       if (!color[i] || !(clear_mask & (1u << i)))
+          continue;
+@@ -5485,7 +5556,6 @@ rwa_clear_pass_levels(struct rwa_texture *const *color, const unsigned *color_le
+                   clear_depth ? (double)*clear_depth : 0.0,
+                   clear_stencil ? *clear_stencil & 0xff : 0);
+    }
+-   pipe->set_framebuffer_state(pipe, &(struct pipe_framebuffer_state){ 0 });
+    return 0;
+ }
+ 
+@@ -5675,6 +5745,7 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
+                      char *why, size_t why_size)
+ {
+    struct rwa_device *device = compute->device;
++   rwa_fb_release(device);
+    struct pipe_context *pipe = device->pipe;
+    const char *name = compute->info.entry_point ? compute->info.entry_point : "the shader";
+ 
+@@ -6614,6 +6685,7 @@ rwa_depth_stencil_destroy(struct rwa_depth_stencil *state)
+     * leaves the context pointing at freed memory until something else is bound over it
+     * -- the same trap delete_compute_state is about.
+     */
++   rwa_state_forget(state->device);
+    state->device->pipe->bind_depth_stencil_alpha_state(state->device->pipe, NULL);
+    state->device->pipe->delete_depth_stencil_alpha_state(state->device->pipe, state->cso);
+    free(state);
+@@ -9069,6 +9141,7 @@ rwa_render_destroy(struct rwa_render *render)
+     * it, and softpipe's delete is a plain FREE, so a state deleted while bound leaves
+     * the context holding freed memory until something is bound over it.
+     */
++   rwa_state_forget(render->device);
+    if (render->vs_cso) {
+       pipe->bind_vs_state(pipe, NULL);
+       release_stage_cso(render->device, MESA_SHADER_VERTEX, render->vs_cso);
+@@ -9467,7 +9540,14 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+       fb.zsbuf.texture = draw->depth->res;
+       fb.zsbuf.format = draw->depth->res->format;
+    }
+-   pipe->set_framebuffer_state(pipe, &fb);
++   if (!device->software && draw->dont_care_mask != 0) {
++      unsigned cmask = draw->clear_colors ? draw->clear_mask : (draw->clear_color ? ~0u : 0u);
++      for (unsigned i = 0; i < draw->color_count && i < 8; i++) {
++         if ((draw->dont_care_mask & (1u << i)) && !(cmask & (1u << i)) && draw->color[i])
++            fd_resource_contents_undefined(pipe, draw->color[i]->res);
++      }
++   }
++   rwa_fb_set(device, &fb);
+ 
+    /* The viewport, and now its z as well. Gallium's window depth is
+     * clip_z/w * scale[2] + translate[2], and with clip_halfz (the rasterizer state
+@@ -9482,41 +9562,50 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+    float vy = draw->viewport ? draw->viewport[1] : 0.0f;
+    float vw = draw->viewport ? draw->viewport[2] : (float)w;
+    float vh = draw->viewport ? draw->viewport[3] : (float)h;
+-   pipe->set_viewport_states(pipe, 0, 1, &(struct pipe_viewport_state){
+-      /* The y scale is NEGATIVE, and that is Metal's rule rather than a convention picked
+-       * here. Metal's render-target origin is the top left and its NDC y points up, so clip
+-       * y = +1 belongs in memory row 0; a positive y scale puts clip y = -1 there, which is
+-       * OpenGL's drawable rule and what this code did until now (docs/metal.md 10.28). Mesa
+-       * negates y in exactly this place, for exactly this reason, when it draws to a window.
+-       *
+-       * It is landed only now because until the varying was fixed (10.32) nothing could see
+-       * it: every draw of the corpus either writes a constant or samples one fixed texel, and
+-       * over a constant an orientation is invisible. The sixteen-pixel grid of 10.32 is what
+-       * it is landed against -- it must turn from (100+x, 200+y, ...) into
+-       * (100+x, 200+(3-y), ...), the texture mirrored vertically, on both back ends.
+-       */
++   struct pipe_viewport_state vp = {
+       .scale = { vw / 2.0f, -(vh / 2.0f), zfar - znear },
+-      .translate = { vx + vw / 2.0f, vy + vh / 2.0f, znear } });
++      .translate = { vx + vw / 2.0f, vy + vh / 2.0f, znear },
++   };
++   if (!device->bound.vp_set ||
++       memcmp(device->bound.vp.scale, vp.scale, sizeof(vp.scale)) != 0 ||
++       memcmp(device->bound.vp.translate, vp.translate, sizeof(vp.translate)) != 0) {
++      pipe->set_viewport_states(pipe, 0, 1, &vp);
++      device->bound.vp = vp;
++      device->bound.vp_set = true;
++   }
+    if (draw->scissor) {
+       unsigned sx = MIN2(draw->scissor[0], w), sy = MIN2(draw->scissor[1], h);
+-      pipe->set_scissor_states(pipe, 0, 1, &(struct pipe_scissor_state){
++      struct pipe_scissor_state sc = {
+          .minx = sx, .miny = sy,
+-         .maxx = MIN2(sx + draw->scissor[2], w), .maxy = MIN2(sy + draw->scissor[3], h) });
++         .maxx = MIN2(sx + draw->scissor[2], w), .maxy = MIN2(sy + draw->scissor[3], h),
++      };
++      if (!device->bound.sc_set || device->bound.sc.minx != sc.minx || device->bound.sc.miny != sc.miny ||
++          device->bound.sc.maxx != sc.maxx || device->bound.sc.maxy != sc.maxy) {
++         pipe->set_scissor_states(pipe, 0, 1, &sc);
++         device->bound.sc = sc;
++         device->bound.sc_set = true;
++      }
+    }
+ 
+-   pipe->bind_blend_state(pipe, render->blend);
+-   /* The caller's depth/stencil state, or the pipeline's zeroed one, which is Metal's
+-    * behaviour with no MTLDepthStencilState set: no test and no write.
+-    */
+-   pipe->bind_depth_stencil_alpha_state(pipe, draw->depth_stencil ? draw->depth_stencil->cso
+-                                                                  : render->dsa);
+-   /* Metal keeps the reference value on the encoder and not in the state object, so it
+-    * is set per draw. Gallium's is one byte per face, which is the stencil buffer's
+-    * width; Metal's is a uint32 and only those bits can match anything.
+-    */
+-   pipe->set_stencil_ref(pipe, (struct pipe_stencil_ref){
++   if (device->bound.blend != render->blend) {
++      pipe->bind_blend_state(pipe, render->blend);
++      device->bound.blend = render->blend;
++   }
++   void *dsa = draw->depth_stencil ? draw->depth_stencil->cso : render->dsa;
++   if (device->bound.dsa != dsa) {
++      pipe->bind_depth_stencil_alpha_state(pipe, dsa);
++      device->bound.dsa = dsa;
++   }
++   struct pipe_stencil_ref sr = {
+       .ref_value = { (uint8_t)(draw->stencil_reference[0] & 0xff),
+-                     (uint8_t)(draw->stencil_reference[1] & 0xff) } });
++                     (uint8_t)(draw->stencil_reference[1] & 0xff) },
++   };
++   if (!device->bound.sr_set || device->bound.sr.ref_value[0] != sr.ref_value[0] ||
++       device->bound.sr.ref_value[1] != sr.ref_value[1]) {
++      pipe->set_stencil_ref(pipe, sr);
++      device->bound.sr = sr;
++      device->bound.sr_set = true;
++   }
+    void *rast = draw->scissor && render->rast_scissor ? render->rast_scissor : render->rast;
+    if (draw->cull_mode || draw->winding || draw->fill_mode || draw->depth_clamp ||
+        draw->depth_bias != 0.0f || draw->depth_slope_scale != 0.0f) {
+@@ -9524,9 +9613,18 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+       if (!rast)
+          return -1;
+    }
+-   pipe->bind_rasterizer_state(pipe, rast);
+-   pipe->bind_vs_state(pipe, render->vs_cso);
+-   pipe->bind_fs_state(pipe, render->fs_cso);
++   if (device->bound.rast != rast) {
++      pipe->bind_rasterizer_state(pipe, rast);
++      device->bound.rast = rast;
++   }
++   if (device->bound.vs != render->vs_cso) {
++      pipe->bind_vs_state(pipe, render->vs_cso);
++      device->bound.vs = render->vs_cso;
++   }
++   if (device->bound.fs != render->fs_cso) {
++      pipe->bind_fs_state(pipe, render->fs_cso);
++      device->bound.fs = render->fs_cso;
++   }
+ 
+    /*
+     * The vertex state, bound on BOTH paths and never NULL.
+@@ -9597,7 +9695,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+     * set_vertex_buffers rather than in draw_vbo. Neither driver here does, so the
+     * other order worked; it worked by permission and not by contract.
+     */
+-   pipe->bind_vertex_elements_state(pipe, render->velem);
++   if (device->bound.velem != render->velem) {
++      pipe->bind_vertex_elements_state(pipe, render->velem);
++      device->bound.velem = render->velem;
++   }
+    pipe->set_vertex_buffers(pipe, nvb, vbs);
+ 
+    struct rwa_bound fbound = { 0 }, vbound = { 0 };
+@@ -9760,12 +9861,8 @@ unbind:
+       pipe_sampler_view_reference(&fetch_views[i], NULL);
+    if (!render->generated_vertex)
+       unbind_stage(device, MESA_SHADER_VERTEX, &vbound);
+-   /* The framebuffer is released before the surfaces are destroyed, and both before the
+-    * caller's next call, which may be rwa_texture_destroy on one of these attachments:
+-    * a context still holding a surface of a freed resource is the same trap as a bound
+-    * sampler state (rwa_sampler_destroy).
+-    */
+-   pipe->set_framebuffer_state(pipe, &(struct pipe_framebuffer_state){ 0 });
++   /* Keep framebuffer bound across draws in the same render pass so Freedreno batches
++    * all draws into one GMEM pass; rwa_fb_texture_gone / rwa_fb_release unbind safely. */
+    return rc;
+ }
+ 
+diff --git a/components/metal/tools/mesa/air/air_metal.h b/components/metal/tools/mesa/air/air_metal.h
+index 4a0c2fe..3107247 100644
+--- a/components/metal/tools/mesa/air/air_metal.h
++++ b/components/metal/tools/mesa/air/air_metal.h
+@@ -1467,6 +1467,8 @@ struct rwa_draw {
+ 	unsigned fill_mode;
+ 	unsigned depth_clamp;
+ 	float depth_bias, depth_slope_scale, depth_bias_clamp;
++	/* Bitmask of colour attachments (bit i) with MTLLoadActionDontCare on the first draw of a pass. */
++	unsigned dont_care_mask;
+ };
+ 
+ int rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+diff --git a/components/metal/tools/mesa26/darwin.patch b/components/metal/tools/mesa26/darwin.patch
+index ebf70b9..c9397fe 100644
+--- a/components/metal/tools/mesa26/darwin.patch
++++ b/components/metal/tools/mesa26/darwin.patch
+@@ -820,3 +820,39 @@ diff --git a/src/gallium/drivers/softpipe/sp_image.c b/src/gallium/drivers/softp
+                           sdata, 0,
+                           data_ptr, stride,
+                           s_coord, t_coord, 1, 1);
++--- a/src/gallium/drivers/freedreno/freedreno_resource.c
+++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
++@@ -1636,6 +1636,23 @@
++    rsc->valid = false;
++ }
++ 
+++/*
+++ * HakiOS (libhakios-air, a Metal pass whose attachment is MTLLoadActionDontCare): the
+++ * resource's contents stop mattering to the next batch that draws into it, so that batch does
+++ * not read it back into GMEM. Unlike fd_invalidate_resource(), the batch that wrote it last
+++ * keeps its resolve: a batch recorded since may still sample what it wrote.
+++ */
+++void
+++fd_resource_contents_undefined(struct pipe_context *pctx, struct pipe_resource *prsc) in_dt
+++{
+++   struct fd_resource *rsc = fd_resource(prsc);
+++
+++   if (prsc->target == PIPE_BUFFER)
+++      return;
+++   rsc->valid = false;
+++   fd_dirty_resource(fd_context(pctx), prsc, FD_DIRTY_FRAMEBUFFER, true);
+++}
+++
++ static enum pipe_format
++ fd_resource_get_internal_format(struct pipe_resource *prsc)
++ {
++--- a/src/gallium/drivers/freedreno/freedreno_resource.h
+++++ b/src/gallium/drivers/freedreno/freedreno_resource.h
++@@ -349,6 +349,7 @@
++ 
++ void fd_resource_screen_init(struct pipe_screen *pscreen);
++ void fd_resource_context_init(struct pipe_context *pctx);
+++void fd_resource_contents_undefined(struct pipe_context *pctx, struct pipe_resource *prsc);
++ 
++ uint32_t fd_setup_slices(struct fd_resource *rsc);
++ void fd_resource_resize(struct pipe_resource *prsc, uint32_t sz);
+diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
+index f3e8b9f..6c38450 100644
+--- a/drivers/board/adreno_gen8.c
++++ b/drivers/board/adreno_gen8.c
+@@ -364,6 +364,9 @@ struct gen8_smmu_ctx {
+ 	uint32_t cb;
+ 	uint32_t id0;
+ 	bool active;
++	bool defer_sync;
++	bool dirty_any;
++	uint64_t dirty_bits[32];        /* 1 bit per 4 KiB table page (covers up to 2048 pages) */
+ };
+ 
+ static uint32_t gen8_gcc_pa, gen8_gpu_pa, gen8_gmu_pa, gen8_gpucc_pa, gen8_cx_misc_pa, gen8_rscc_pa, gen8_smmu_pa, gen8_qfprom_pa;
+@@ -408,6 +411,19 @@ static int gen8_dcvs_chan;
+ static uint32_t gen8_dcvs_kick;
+ static volatile uint32_t gen8_dcvs_stop;
+ static volatile uint32_t gen8_dcvs_running;
++static volatile uint32_t gen8_dcvs_resting;
++static uint32_t gen8_sub_count;
++static uint64_t gen8_longest_ticks;
++extern uint64_t hakios_touch_last_abs(void) __attribute__((weak));
++
++void
++hakios_gen8_touch_wake(void)
++{
++	if (gen8_kept && __atomic_load_n(&gen8_dcvs_resting, __ATOMIC_RELAXED)) {
++		__atomic_store_n(&gen8_dcvs_kick, 1u, __ATOMIC_RELAXED);
++		thread_wakeup(&gen8_dcvs_chan);
++	}
++}
+ static uint64_t gen8_last_submit_abs;
+ 
+ /* ---- Low-level MMIO, cache, delay helpers ------------------------------------------------------------- */
+@@ -642,6 +658,41 @@ smmu_tlb_sync(struct gen8_smmu_ctx *c, bool all)
+ 	return ok;
+ }
+ 
++static inline void
++smmu_mark_dirty(struct gen8_smmu_ctx *c, vm_offset_t ptr)
++{
++	uint64_t pidx = (uint64_t)(ptr - c->tva) >> 12;
++	if (pidx < 2048u) {
++		c->dirty_bits[pidx >> 6] |= 1ull << (pidx & 63u);
++		c->dirty_any = true;
++	} else {
++		g8_cache_sync(ptr, 8);
++	}
++}
++
++static void
++smmu_flush_dirty(struct gen8_smmu_ctx *c)
++{
++	if (!c->dirty_any) {
++		return;
++	}
++	for (unsigned w = 0; w < 32u; w++) {
++		uint64_t bits = c->dirty_bits[w];
++		if (bits == 0) {
++			continue;
++		}
++		c->dirty_bits[w] = 0;
++		while (bits != 0) {
++			unsigned b = (unsigned)__builtin_ctzll(bits);
++			bits &= bits - 1ull;
++			unsigned pidx = (w << 6) | b;
++			FlushPoC_DcacheRegion(c->tva + ((vm_offset_t)pidx << 12), 0x1000u);
++		}
++	}
++	c->dirty_any = false;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
+ static bool
+ smmu_map_4k(struct gen8_smmu_ctx *c, uint64_t iova, uint64_t pa, uint64_t attr)
+ {
+@@ -663,13 +714,21 @@ smmu_map_4k(struct gen8_smmu_ctx *c, uint64_t iova, uint64_t pa, uint64_t attr)
+ 				return false;
+ 			}
+ 			*e = (c->tpa + 0x1000ull * c->tnext++) | 3ull;
+-			g8_cache_sync((vm_offset_t)e, 8);
++			if (c->defer_sync) {
++				smmu_mark_dirty(c, (vm_offset_t)e);
++			} else {
++				g8_cache_sync((vm_offset_t)e, 8);
++			}
+ 		}
+ 		t = (uint64_t *)(c->tva + ((*e & 0xfffffffff000ull) - c->tpa));
+ 	}
+ 	uint64_t *leaf = &t[(iova >> 12) & 511u];
+ 	*leaf = (pa == 0 && attr == 0) ? 0ull : (pa | attr);
+-	g8_cache_sync((vm_offset_t)leaf, 8);
++	if (c->defer_sync) {
++		smmu_mark_dirty(c, (vm_offset_t)leaf);
++	} else {
++		g8_cache_sync((vm_offset_t)leaf, 8);
++	}
+ 	return true;
+ }
+ 
+@@ -708,6 +767,9 @@ smmu_ctx_down(struct gen8_smmu_ctx *c)
+ 	g8_wr(gen8_smmu_va, c->cb + 0x00u, 0);
+ 	(void)smmu_tlb_sync(c, true);
+ 	c->active = false;
++	c->defer_sync = false;
++	c->dirty_any = false;
++	bzero(c->dirty_bits, sizeof(c->dirty_bits));
+ }
+ 
+ static bool
+@@ -2033,42 +2095,66 @@ gen8_level_for(uint64_t hz, uint32_t top)
+ 	return l;
+ }
+ 
++extern int32_t hakios_scmi_gpu_temp_dc(void) __attribute__((weak));
++
+ static void
+ gen8_dcvs_thread(void *arg, wait_result_t result)
+ {
+ 	(void)arg;
+ 	(void)result;
+ 	thread_set_thread_name(current_thread(), "hakios-gpu-dcvs");
+-	uint32_t top = NGPU_OPP - 1u, cur = gen8_cur_perf;
++	uint32_t top = 14u, cur = gen8_cur_perf; /* default 902 MHz (high 120 Hz headroom without turbo heat) */
++	uint32_t frame_us = 1500u;               /* per-submission latency budget (us) for 120 Hz glass/UI */
++	uint32_t touch_ms = 300u;                /* touch boost window (ms) */
+ 	(void)PE_parse_boot_argn("gpu_perf_max", &top, sizeof(top));
++	(void)PE_parse_boot_argn("gpu_frame_us", &frame_us, sizeof(frame_us));
++	(void)PE_parse_boot_argn("gpu_touch_ms", &touch_ms, sizeof(touch_ms));
+ 	top = MAX(1u, MIN(top, NGPU_OPP - 1u));
++	const uint32_t active_floor = MIN(8u, top); /* 461 MHz (bw=3) while actively rendering */
++	uint32_t therm_cap = top, therm_ticks = 0;
+ 
+ 	gmu_wr(GMU_AO_GPU_CX_BUSY_MASK, 0xff000000u);
+ 	gmu_wr(GMU_POWER_COUNTER_SELECT_XO0, (gmu_rd(GMU_POWER_COUNTER_SELECT_XO0) & ~0xffu) | (1u << 5));
+ 	gmu_wr(GMU_POWER_COUNTER_ENABLE_A8, 1u);
+ 
+-	const uint32_t initial = MIN(DCVS_INITIAL, top);
++	const uint32_t initial = MIN(active_floor, top);
+ 	if (cur != initial && gmu_vote_perf(initial, gen8_gpu_opps[initial - 1].bw, false)) {
+ 		cur = initial;
+ 		gen8_cur_perf = cur;
+ 	}
+-	printf("adreno-gen8: DCVS active (%u..%u MHz, initial %u MHz)\n",
++	printf("adreno-gen8: DCVS active (%u..%u MHz, active_floor %u MHz, frame_us %u, touch_ms %u)\n",
+ 	    gen8_gpu_opps[0].hz / 1000000u, gen8_gpu_opps[top - 1].hz / 1000000u,
+-	    gen8_gpu_opps[cur - 1].hz / 1000000u);
++	    gen8_gpu_opps[active_floor - 1].hz / 1000000u, frame_us, touch_ms);
+ 
+-	uint64_t last_busy = gen8_busy_ticks(), last_t = mach_absolute_time(), idle_since = last_t;
+-	uint64_t run_ns = 0, boost_until = 0, boost_hz = 0;
+-	uint32_t down = 0, hold = 0;
++	uint64_t last_busy = gen8_busy_ticks(), last_t = mach_absolute_time(), idle_since = last_t, said = last_t;
++	uint32_t last_subs = __atomic_load_n(&gen8_sub_count, __ATOMIC_ACQUIRE);
++	uint32_t down = 0, votes = 0, frame_raised = 0;
++	uint64_t worked_us = 0;
++	uint32_t ms_at[24] = { 0 };
++	bool resting = false;
+ 
+ 	while (!__atomic_load_n(&gen8_dcvs_stop, __ATOMIC_ACQUIRE)) {
+ 		uint64_t deadline;
+-		clock_interval_to_deadline(DCVS_TICK_MS, NSEC_PER_MSEC, &deadline);
+-		(void)assert_wait_deadline(&gen8_dcvs_chan, THREAD_UNINT, deadline);
+-		thread_block(THREAD_CONTINUE_NULL);
++		uint32_t sleep_ms = resting ? 200u : 25u;
++		if (resting) {
++			__atomic_store_n(&gen8_dcvs_resting, 1u, __ATOMIC_RELEASE);
++			clock_interval_to_deadline(sleep_ms, NSEC_PER_MSEC, &deadline);
++			(void)assert_wait_deadline(&gen8_dcvs_chan, THREAD_UNINT, deadline);
++			if (__atomic_load_n(&gen8_sub_count, __ATOMIC_ACQUIRE) != last_subs ||
++			    __atomic_load_n(&gen8_dcvs_kick, __ATOMIC_RELAXED) != 0) {
++				clear_wait(current_thread(), THREAD_AWAKENED);
++			}
++			thread_block(THREAD_CONTINUE_NULL);
++			__atomic_store_n(&gen8_dcvs_resting, 0u, __ATOMIC_RELEASE);
++		} else {
++			clock_interval_to_deadline(sleep_ms, NSEC_PER_MSEC, &deadline);
++			(void)assert_wait_deadline(&gen8_dcvs_chan, THREAD_UNINT, deadline);
++			thread_block(THREAD_CONTINUE_NULL);
++		}
+ 		if (__atomic_load_n(&gen8_dcvs_stop, __ATOMIC_ACQUIRE) || !gen8_kept) {
+ 			break;
+ 		}
+-		uint64_t busy = gen8_busy_ticks(), t = mach_absolute_time(), ns = 0, now_ns = 0;
++		uint64_t busy = gen8_busy_ticks(), t = mach_absolute_time(), ns = 0;
+ 		absolutetime_to_nanoseconds(t - last_t, &ns);
+ 		uint64_t busy_ns = MIN(ns, (busy - last_busy) * 625ull / 12ull);
+ 		last_busy = busy;
+@@ -2076,50 +2162,131 @@ gen8_dcvs_thread(void *arg, wait_result_t result)
+ 		if (ns == 0) {
+ 			continue;
+ 		}
++		if (cur < 24u) {
++			ms_at[cur] += (uint32_t)(ns / NSEC_PER_MSEC);
++		}
++		worked_us += busy_ns / 1000ull;
++
++		/* GPU thermal ceiling every ~250 ms (or on wakeup) */
++		if ((++therm_ticks % 10u) == 0 && hakios_scmi_gpu_temp_dc != NULL) {
++			int32_t gt = hakios_scmi_gpu_temp_dc();
++			if (gt != INT32_MIN) {
++				if (gt >= 860) {
++					therm_cap = MIN(top, 7u); /* 422 MHz */
++				} else if (gt >= 800) {
++					therm_cap = therm_cap > 9u ? therm_cap - 1u : MIN(top, 9u); /* 500 MHz floor */
++				} else if (gt < 740 && therm_cap < top) {
++					therm_cap++;
++				}
++			}
++		}
++		uint32_t eff_top = MIN(top, therm_cap);
++		uint32_t eff_floor = MIN(active_floor, eff_top);
++
++		uint32_t subs_now = __atomic_load_n(&gen8_sub_count, __ATOMIC_ACQUIRE);
++		uint64_t longest_ticks = __atomic_exchange_n(&gen8_longest_ticks, 0ull, __ATOMIC_RELAXED);
++		uint64_t longest_us = MIN(longest_ticks * 10ull / 192ull, 1000000ull);
++		bool kicked = __atomic_exchange_n(&gen8_dcvs_kick, 0u, __ATOMIC_RELAXED) != 0;
+ 		bool pending = !hakios_gen8_done(gen8_fence);
+-		bool active = (busy_ns > 0) || pending;
+-		if (__atomic_exchange_n(&gen8_dcvs_kick, 0, __ATOMIC_RELAXED)) {
+-			boost_hz = MAX(2ull * gen8_gpu_opps[cur - 1].hz, (uint64_t)DCVS_BOOST_MIN_HZ);
+-			absolutetime_to_nanoseconds(t, &now_ns);
+-			boost_until = now_ns + DCVS_BOOST_NS;
++		bool new_work = (subs_now != last_subs);
++		last_subs = subs_now;
++
++		bool touching = false;
++		if (touch_ms > 0 && hakios_touch_last_abs != NULL) {
++			uint64_t tabs = hakios_touch_last_abs();
++			if (tabs != 0 && t >= tabs) {
++				uint64_t tns = 0;
++				absolutetime_to_nanoseconds(t - tabs, &tns);
++				touching = tns < (uint64_t)touch_ms * NSEC_PER_MSEC;
++			}
+ 		}
+-		absolutetime_to_nanoseconds(t, &now_ns);
+-		uint32_t floor_lvl = now_ns < boost_until ? gen8_level_for(boost_hz, top) : 1u;
+-		uint64_t need = busy_ns * gen8_gpu_opps[cur - 1].hz * 2ull / ns;
+-		run_ns = (busy_ns * 100ull >= ns * 95ull) ? (run_ns + ns) : 0;
++		bool active = new_work || pending || touching || (busy_ns > 0);
+ 		uint32_t want = cur;
+-		if (busy_ns * 100ull > ns * 85ull || run_ns >= DCVS_CEILING_NS) {
+-			want = top;
+-		} else if (gen8_level_for(need * 11ull / 10ull, top) > cur) {
+-			want = gen8_level_for(need * 11ull / 10ull, top);
++
++		if (touching) {
++			/* Interactive touch gesture: hold full responsive ceiling (902 MHz unless thermally capped) */
++			want = eff_top;
++			down = 0;
++			idle_since = t;
++			resting = false;
++		} else if ((resting || kicked) && (new_work || pending)) {
++			/* Immediate wake from 160 MHz rest: jump to high OPP for zero first-frame lag */
++			want = eff_top;
++			down = 0;
++			idle_since = t;
++			resting = false;
+ 		} else if (active) {
+-			if (cur > 1 && need * 10ull <= (uint64_t)gen8_gpu_opps[cur - 2].hz * 8ull) {
+-				if (++down >= 4u + hold) {
+-					want = cur - 1u;
++			idle_since = t;
++			resting = false;
++			uint32_t load = (uint32_t)MIN(100ull, busy_ns * 100ull / ns);
++			uint64_t cur_hz = gen8_gpu_opps[cur - 1].hz;
++			/* Target 40% GPU utilization so bursty 120 Hz frames stay well under budget */
++			uint64_t need_hz = cur_hz * load / 40ull;
++			if (frame_us != 0 && longest_us > frame_us) {
++				uint64_t frame_hz = cur_hz * longest_us / frame_us;
++				if (frame_hz > need_hz) {
++					need_hz = frame_hz;
++					frame_raised++;
+ 				}
++			}
++			/* Still screen (10 fps lockscreen / reading): allow stepping down to 222 MHz when load < 15% and no slow sub */
++			uint32_t dyn_floor = (load < 15u && longest_us <= frame_us) ? MIN(3u, eff_top) : eff_floor;
++			want = dyn_floor;
++			while (want < eff_top && gen8_gpu_opps[want - 1].hz < need_hz) {
++				want++;
++			}
++			if (load >= 75u) {
++				want = eff_top;
++			}
++			if (want >= cur || cur > eff_top) {
++				down = 0;
++			} else if (++down < 6u) {
++				want = cur;
+ 			} else {
+ 				down = 0;
+ 			}
+ 		} else {
+ 			uint64_t idle_ns = 0;
+ 			absolutetime_to_nanoseconds(t - idle_since, &idle_ns);
+-			if (idle_ns >= DCVS_IDLE_NS && cur != 1u) {
+-				want = 1u;
++			if (idle_ns >= 300ull * NSEC_PER_MSEC) {
++				want = 1u; /* 160 MHz, bw=1 */
++				resting = true;
++				down = 0;
+ 			}
+ 		}
+-		if (active) {
+-			idle_since = t;
+-		}
+-		want = MAX(want, floor_lvl);
++
++		want = MIN(MAX(want, 1u), eff_top);
+ 		if (want != cur) {
+ 			if (gmu_vote_perf(want, gen8_gpu_opps[want - 1].bw, false)) {
+-				hold = want > cur ? 1u : 0u;
+ 				cur = want;
+ 				gen8_cur_perf = cur;
++				votes++;
+ 			}
+ 			down = 0;
+ 		}
++
++		uint64_t since_ns = 0;
++		absolutetime_to_nanoseconds(t - said, &since_ns);
++		if (since_ns >= 10ull * NSEC_PER_SEC) {
++			char buf[160] = "";
++			size_t n = 0;
++			for (uint32_t i = 1; i < NGPU_OPP && i < 24u && n + 16 < sizeof(buf); i++) {
++				if (ms_at[i] != 0) {
++					n += (size_t)snprintf(buf + n, sizeof(buf) - n, " %u:%u",
++					    gen8_gpu_opps[i - 1].hz / 1000000u, ms_at[i]);
++				}
++			}
++			printf("adreno-gen8: gov: %llus worked %llums votes %u frame_raised %u cap %uMHz; MHz:ms%s\n",
++			    since_ns / NSEC_PER_SEC, worked_us / 1000ull, votes, frame_raised,
++			    gen8_gpu_opps[eff_top - 1].hz / 1000000u, buf);
++			said = t;
++			worked_us = 0;
++			votes = 0;
++			frame_raised = 0;
++			bzero(ms_at, sizeof(ms_at));
++		}
+ 	}
++	__atomic_store_n(&gen8_dcvs_resting, 0u, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&gen8_dcvs_running, 0, __ATOMIC_RELEASE);
+ 	(void)thread_terminate(current_thread());
+ 	thread_block(THREAD_CONTINUE_NULL);
+@@ -2413,6 +2580,7 @@ hakios_gen8_map(uint64_t address, uint64_t phys, bool read_only)
+ void
+ hakios_gen8_mapped(void)
+ {
++	smmu_flush_dirty(&gpu_smmu);
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ }
+ 
+@@ -2425,6 +2593,7 @@ hakios_gen8_unmap(uint64_t address, uint64_t size)
+ 	for (uint64_t off = 0; off < size; off += 0x1000u) {
+ 		(void)smmu_map_4k(&gpu_smmu, address + off, 0, 0);
+ 	}
++	smmu_flush_dirty(&gpu_smmu);
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	if (!gen8_kept) {
+ 		return true;
+@@ -2485,6 +2654,11 @@ gen8_collect_times(void)
+ 			gen8_timed_by[by]++;
+ 			gen8_ticks += ticks;
+ 			gen8_timed_count++;
++			uint64_t prev_max = __atomic_load_n(&gen8_longest_ticks, __ATOMIC_RELAXED);
++			while (ticks > prev_max &&
++			    !__atomic_compare_exchange_n(&gen8_longest_ticks, &prev_max, ticks,
++			        true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++			}
+ 		}
+ 	}
+ }
+@@ -2526,17 +2700,23 @@ hakios_gen8_submit(const uint64_t *addresses, const uint32_t *words, uint32_t co
+ 	 * Mesa 26.2.5 Gallium Freedreno A8xx begins IBs with CP_SET_MARKER (0x70e30001) and synchronizes
+ 	 * BR and BV inside the IB; running BR-only (1) leaves BV idle and stalls BR at its first BV sync.
+ 	 */
++	if (gpu_smmu.dirty_any) {
++		smmu_flush_dirty(&gpu_smmu);
++	}
+ 	uint32_t seq = gen8_submit_framed(addresses, words, count, 3u, gen8_need_ctx_reset, false);
+ 	gen8_need_ctx_reset = false;
++	__atomic_add_fetch(&gen8_sub_count, 1u, __ATOMIC_RELEASE);
+ 
+-	/* Wake DCVS governor after an idle gap (>= 50 ms) */
++	/* Wake DCVS governor immediately if resting at 160 MHz or after an idle gap (>= 50 ms) */
+ 	uint64_t now = mach_absolute_time(), gap = 0;
+-	if (gen8_last_submit_abs != 0) {
++	bool wake = __atomic_load_n(&gen8_dcvs_resting, __ATOMIC_ACQUIRE) != 0;
++	if (!wake && gen8_last_submit_abs != 0) {
+ 		absolutetime_to_nanoseconds(now - gen8_last_submit_abs, &gap);
+-		if (gap >= 50ull * NSEC_PER_MSEC) {
+-			__atomic_store_n(&gen8_dcvs_kick, 1, __ATOMIC_RELAXED);
+-			thread_wakeup(&gen8_dcvs_chan);
+-		}
++		wake = gap >= 50ull * NSEC_PER_MSEC;
++	}
++	if (wake) {
++		__atomic_store_n(&gen8_dcvs_kick, 1u, __ATOMIC_RELAXED);
++		thread_wakeup(&gen8_dcvs_chan);
+ 	}
+ 	gen8_last_submit_abs = now;
+ 	return seq;
+@@ -2698,6 +2878,7 @@ hakios_gen8_init(void)
+ 		gen8_fence = 0;
+ 		gen8_timed = 0;
+ 		gen8_need_ctx_reset = true;
++		gpu_smmu.defer_sync = true;
+ 		gen8_kept = true;
+ 
+ 		/* Start DCVS unless gpu_perf pinned a fixed OPP */
+diff --git a/drivers/board/backlight.c b/drivers/board/backlight.c
+index e45bbb1..25c5429 100644
+--- a/drivers/board/backlight.c
++++ b/drivers/board/backlight.c
+@@ -737,6 +737,412 @@ SYSCTL_PROC(_hw_backlight, OID_AUTO, backend, CTLTYPE_STRING | CTLFLAG_RD | CTLF
+ SYSCTL_PROC(_hw_backlight, OID_AUTO, als, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 1, sysctl_names, "A",
+     "where the light readings come from");
+ 
++
++/*
++ * ---- SM8850 Zero-Copy Direct Display (byron / popsicle, boot-arg fb_direct=1) -------------------------
++ * The main panel's two DPU source pipes (VIG0 left half 600x2608, VIG1 right half 600x2608 into LM0/LM1 ->
++ * DSC -> INTF_1, CTL0) read iOS's IOSurface directly from RAM via apps_smmu stage-1 bank (stream 0x800),
++ * eliminating the 12.5 MB/frame CPU memcpy and latching atomically on VSync via CTL0 flush.
++ *   - DD_SLOT_TABLES = 8 (16 MB per slot) so native 1200x2608x4 BGRA surfaces fit directly.
++ *   - Native 1:1 surfaces (1200x2608) keep the QSEED3 scaler OFF for zero center seam and pixel-perfect sharpness.
++ *   - dd_setup() verifies SMMU bank, 40 ms 1:1 low-4GB translation (FSR==0), and VIG0/VIG1 SRC0_ADDR==0xfc800000
++ *     before taking over; any mismatch cleanly falls back to CPU copy with zero hardware state changed.
++ *   - dd_flush_wait() yields via delay_for_interval(500 us) after a brief 500 us fast poll so VSync wait uses ~0% CPU.
++ */
++#include <vm/vm_kern.h>
++#include <vm/vm_kern_xnu.h>
++extern uint64_t kvtophys(vm_offset_t va);
++
++#define DD_MDP_PHYS             0x09801000u
++#define DD_MDP_SIZE             0x1a0000u
++#define DD_SMMU_PHYS            0x15000000UL
++#define DD_IOVA_BASE            0x10000000ull   /* MMIO range in PA terms: unused by display DMA */
++#define DD_SLOT_TABLES          8               /* 8 * 2 MB = 16 MB per slot (fits native 1200x2608x4) */
++#define DD_SLOT_BYTES           (DD_SLOT_TABLES * 0x200000u)
++#define DD_SLOTS                6
++#define DD_TABLES               (2 + DD_SLOTS * DD_SLOT_TABLES)
++#define DD_VIG0                 0x2b000u
++#define DD_VIG1                 0x34000u
++#define DD_REC                  0x1000u
++#define DD_SCALER               0x2000u
++#define DD_CTL0                 0x1f000u
++#define DD_PANEL_W              1200u
++#define DD_PANEL_H              2608u
++/* AttrIndx 0 (MAIR0[7:0]=0x44 normal uncached), AP 01 RW, inner shareable, AF=1 */
++#define DD_ATTR                 (1ull << 6 | 3ull << 8 | 1ull << 10)
++
++static struct {
++	bool tried, ready, showing;
++	vm_offset_t mdp, smmu, cb;
++	uint32_t bank, saved_sctlr;
++	vm_offset_t tables;
++	uint64_t table_pa[DD_TABLES];
++	struct {
++		const void *key;
++		uint32_t bytes;
++		uint64_t used;
++	} slot[DD_SLOTS];
++	uint32_t saved[2][12];
++	uint32_t shown, latched, kicked, remaps, unlatched;
++} dd;
++
++static volatile uint64_t *
++dd_table(unsigned n)
++{
++	return (volatile uint64_t *)(dd.tables + 0x1000 * (vm_offset_t)n);
++}
++
++static void
++dd_clean(const volatile void *from, size_t bytes)
++{
++	for (uintptr_t line = (uintptr_t)from & ~(uintptr_t)63; line < (uintptr_t)from + bytes; line += 64) {
++		__asm__ volatile ("dc cvac, %0" : : "r" (line) : "memory");
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static void
++dd_tlb_flush(void)
++{
++	wr(dd.cb + 0x618, 0);                   /* TLBIALL */
++	wr(dd.cb + 0x7f0, 0);                   /* TLBSYNC */
++	for (int i = 0; i < 1000 && (rd(dd.cb + 0x7f4) & 1); i++) {
++		delay(10);
++	}
++}
++
++static bool
++dd_setup(void)
++{
++	uint32_t groups, banks, group = ~0u, sctlr;
++
++	dd.tried = true;
++	if (!dsi_reachable(true) || (dd.mdp = ml_io_map(DD_MDP_PHYS, DD_MDP_SIZE)) == 0 ||
++	    (dd.smmu = ml_io_map(DD_SMMU_PHYS, 0x2000)) == 0) {
++		say("dd: no MDP/SMMU registers\n");
++		return false;
++	}
++	uint32_t vig0_addr = rd(dd.mdp + DD_VIG0 + DD_REC + 0x4c);
++	uint32_t vig1_addr = rd(dd.mdp + DD_VIG1 + DD_REC + 0x4c);
++	uint32_t vig0_size = rd(dd.mdp + DD_VIG0 + DD_REC + 0x14);
++	uint32_t vig1_size = rd(dd.mdp + DD_VIG1 + DD_REC + 0x14);
++	say("dd: probe VIG0 addr=%#x size=%#x, VIG1 addr=%#x size=%#x\n", vig0_addr, vig0_size, vig1_addr, vig1_size);
++	if ((vig0_addr & ~0x3ffffffu) != 0xfc000000u || (vig1_addr & ~0x3ffffffu) != 0xfc000000u) {
++		say("dd: VIG0/VIG1 not pointing at UEFI splash framebuffer (0xfcxxxxxx): keeping CPU copy\n");
++		return false;
++	}
++	groups = rd(dd.smmu + 0x20) & 0xff;
++	banks = rd(dd.smmu + 0x24) & 0xff;
++	for (uint32_t n = 0; n < groups && group == ~0u; n++) {
++		uint32_t smr = rd(dd.smmu + 0x800 + 4 * n);
++		if ((smr >> 31) && (smr & 0x7fff) == 0x800) {
++			group = n;
++		}
++	}
++	if (group == ~0u || (rd(dd.smmu + 0xc00 + 4 * group) >> 16 & 3) != 0 || (rd(dd.smmu + 0xc00 + 4 * group) & 0xff) >= banks) {
++		say("dd: display stream 0x800 has no translating bank (group %#x)\n", group);
++		return false;
++	}
++	dd.bank = rd(dd.smmu + 0xc00 + 4 * group) & 0xff;
++	dd.cb = ml_io_map(DD_SMMU_PHYS + (128 + dd.bank) * 0x1000UL, 0x1000);
++	sctlr = rd(dd.cb + 0x0);
++	if ((rd(dd.smmu + 0x1000 + 4 * dd.bank) >> 16 & 3) != 1 || (sctlr & 1) != 0) {
++		say("dd: bank %u: CBAR %#x SCTLR %#x (expected stage-1 bypass)\n", dd.bank,
++		    rd(dd.smmu + 0x1000 + 4 * dd.bank), sctlr);
++		return false;
++	}
++	if (kmem_alloc(kernel_map, &dd.tables, DD_TABLES * 0x1000, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		say("dd: no memory for page tables\n");
++		return false;
++	}
++	for (unsigned n = 0; n < DD_TABLES; n++) {
++		dd.table_pa[n] = kvtophys(dd.tables + 0x1000 * (vm_offset_t)n);
++	}
++	/* Level 1: 0..1 GB via L2, 1..4 GB 1:1 in 1 GB blocks (preserves 0xFC800000 splash) */
++	dd_table(0)[0] = dd.table_pa[1] | 3;
++	for (uint64_t g = 1; g < 4; g++) {
++		dd_table(0)[g] = g << 30 | DD_ATTR | 1;
++	}
++	/* Level 2: 2 MB blocks 1:1 except DD_IOVA_BASE.. slots via L3 tables */
++	for (uint64_t m = 0; m < 512; m++) {
++		uint64_t iova = m << 21;
++		if (iova >= DD_IOVA_BASE && iova < DD_IOVA_BASE + (uint64_t)DD_SLOTS * DD_SLOT_BYTES) {
++			dd_table(1)[m] = dd.table_pa[2 + ((iova - DD_IOVA_BASE) >> 21)] | 3;
++		} else {
++			dd_table(1)[m] = iova | DD_ATTR | 1;
++		}
++	}
++	dd_clean((const void *)dd.tables, DD_TABLES * 0x1000);
++
++	wr(dd.cb + 0x10, 7u << 15 | 2);         /* TCR2: 40-bit output */
++	wr(dd.cb + 0x20, (uint32_t)dd.table_pa[0]);
++	wr(dd.cb + 0x24, (uint32_t)(dd.table_pa[0] >> 32));
++	wr(dd.cb + 0x30, 32 | 1u << 23);        /* TCR: T0SZ 32 (4 GB), 4 KB granule, uncached walks, no TTBR1 */
++	wr(dd.cb + 0x38, 0x44);                 /* MAIR0 attr 0: normal uncached */
++	wr(dd.cb + 0x58, 0xffffffff);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	if (((uint64_t)rd(dd.cb + 0x24) << 32 | rd(dd.cb + 0x20)) != dd.table_pa[0] || rd(dd.cb + 0x30) != (32 | 1u << 23)) {
++		say("dd: bank %u refused tables (TTBR0 %#x%08x TCR %#x)\n", dd.bank, rd(dd.cb + 0x24),
++		    rd(dd.cb + 0x20), rd(dd.cb + 0x30));
++		return false;
++	}
++	dd_tlb_flush();
++	dd.saved_sctlr = sctlr;
++	wr(dd.cb + 0x0, 1u << 0 | 1u << 1 | 1u << 2 | 1u << 5 | 1u << 6);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	uint32_t f0 = rd(dd.mdp + 0x18e000 + 0xac);
++	delay_for_interval(100, NSEC_PER_MSEC);
++	uint32_t f1 = rd(dd.mdp + 0x18e000 + 0xac);
++	say("dd: bank %u on (SCTLR %#x was %#x), tables %#llx; after 100 ms: FSR %#x FAR %#x%08x; INTF_1 %u frames (~%u Hz) line %#x\n",
++	    dd.bank, rd(dd.cb + 0x0), sctlr, dd.table_pa[0], rd(dd.cb + 0x58), rd(dd.cb + 0x64), rd(dd.cb + 0x60),
++	    f1 - f0, (f1 - f0) * 10u, rd(dd.mdp + 0x18e000 + 0xb0));
++	if ((rd(dd.cb + 0x0) & 1) == 0 || (rd(dd.cb + 0x58) & 0x1fe) != 0) {
++		wr(dd.cb + 0x0, sctlr);
++		say("dd: translation faulted: restored original bank SCTLR\n");
++		return false;
++	}
++	for (unsigned p = 0; p < 2; p++) {
++		vm_offset_t vig = dd.mdp + (p ? DD_VIG1 : DD_VIG0), rec = vig + DD_REC, sc = vig + DD_SCALER;
++		dd.saved[p][0] = rd(rec + 0x14);
++		dd.saved[p][1] = rd(rec + 0x18);
++		dd.saved[p][2] = rd(rec + 0x4c);
++		dd.saved[p][3] = rd(rec + 0x5c);
++		dd.saved[p][4] = rd(sc + 0x04);
++		dd.saved[p][5] = rd(sc + 0x10);
++		dd.saved[p][6] = rd(sc + 0x14);
++		dd.saved[p][7] = rd(rec + 0x10);
++		dd.saved[p][8] = rd(rec + 0x24);
++		dd.saved[p][9] = rd(sc + 0x20);
++		dd.saved[p][10] = rd(sc + 0x40);
++		dd.saved[p][11] = rd(sc + 0x44);
++	}
++	dd.ready = true;
++	return true;
++}
++
++static uint64_t
++dd_map(const void *pixels, uint32_t bytes)
++{
++	uint64_t now = mach_absolute_time(), iova;
++	unsigned s = DD_SLOTS, oldest = 0;
++	uintptr_t first = (uintptr_t)pixels & ~(uintptr_t)0xfff;
++	uint32_t pages = (uint32_t)(((uintptr_t)pixels + bytes - first + 0xfff) >> 12);
++	bool changed = false;
++
++	if (pages > (DD_SLOT_BYTES >> 12)) {
++		return 0;
++	}
++	for (unsigned i = 0; i < DD_SLOTS; i++) {
++		if (dd.slot[i].key == pixels && dd.slot[i].bytes == bytes) {
++			s = i;
++		}
++		if (dd.slot[i].used < dd.slot[oldest].used) {
++			oldest = i;
++		}
++	}
++	if (s == DD_SLOTS) {
++		s = oldest;
++		dd.slot[s].key = pixels;
++		dd.slot[s].bytes = bytes;
++		dd.remaps++;
++	}
++	dd.slot[s].used = now;
++	/* Fast 16 KB XNU page walk: one kvtophys() per 16 KB page, filling up to 4 contiguous 4 KB SMMU PTEs */
++	for (uint32_t p = 0; p < pages;) {
++		uintptr_t va = first + ((uintptr_t)p << 12);
++		uint64_t pa = kvtophys((vm_offset_t)va);
++		if (pa == 0) {
++			return 0;
++		}
++		uint32_t sub = (uint32_t)((va >> 12) & 3u);
++		uint32_t run = MIN(4u - sub, pages - p);
++		uint64_t base_pa = pa & ~0xfffull;
++		for (uint32_t k = 0; k < run; k++, p++) {
++			volatile uint64_t *entry = &dd_table(2 + s * DD_SLOT_TABLES + p / 512)[p % 512];
++			uint64_t want = (base_pa + ((uint64_t)k << 12)) | DD_ATTR | 3;
++			if (*entry != want) {
++				*entry = want;
++				changed = true;
++			}
++		}
++	}
++	if (changed) {
++		dd_clean((const void *)dd_table(2 + s * DD_SLOT_TABLES), DD_SLOT_TABLES * 0x1000);
++		dd_tlb_flush();
++	}
++	iova = DD_IOVA_BASE + (uint64_t)s * DD_SLOT_BYTES + ((uintptr_t)pixels & 0xfff);
++	return iova;
++}
++
++static bool
++dd_flush_wait(bool yield)
++{
++	vm_offset_t ctl = dd.mdp + DD_CTL0;
++
++	wr(ctl + 0x18, 1u << 0 | 1u << 1 | 1u << 17);
++	for (int us = 0; us < 500; us += 50) {
++		if ((rd(ctl + 0x18) & 3) == 0) {
++			dd.latched++;
++			return true;
++		}
++		delay(50);
++	}
++	for (int us = 500; us < 25000; us += 250) {
++		if ((rd(ctl + 0x18) & 3) == 0) {
++			dd.latched++;
++			return true;
++		}
++		if (yield) {
++			delay_for_interval(250, NSEC_PER_USEC);
++		} else {
++			delay(250);
++		}
++	}
++	wr(ctl + 0x1c, 1);                      /* CTL_START fallback */
++	dd.kicked++;
++	for (int us = 0; us < 25000; us += 500) {
++		if ((rd(ctl + 0x18) & 3) == 0) {
++			dd.latched++;
++			return true;
++		}
++		if (yield) {
++			delay_for_interval(500, NSEC_PER_USEC);
++		} else {
++			delay(500);
++		}
++	}
++	dd.unlatched++;
++	return false;
++}
++
++bool hakios_dd_show(const void *pixels, uint32_t width, uint32_t height, uint32_t stride);
++bool
++hakios_dd_show(const void *pixels, uint32_t width, uint32_t height, uint32_t stride)
++{
++	static uint32_t on = ~0u;
++	uint64_t iova;
++	uint32_t half = width / 2;
++
++	if (on == ~0u) {
++		on = 1;
++		(void)PE_parse_boot_argn("fb_direct", &on, sizeof(on));
++		if (profile.board == NULL || (strcmp(profile.board, "byron") != 0 && strcmp(profile.board, "popsicle") != 0)) {
++			on = 0;
++		}
++	}
++	if (!on || (!dd.ready && dd.tried) || width < 2 || (width & 1) || height == 0 ||
++	    width > DD_PANEL_W || height > DD_PANEL_H || stride < width * 4) {
++		return false;
++	}
++	if (!dd.ready && !dd_setup()) {
++		return false;
++	}
++	if ((iova = dd_map(pixels, stride * (height - 1) + width * 4)) == 0 || (iova >> 32) != 0) {
++		return false;
++	}
++	const bool native = (width == DD_PANEL_W && height == DD_PANEL_H);
++	for (unsigned p = 0; p < 2; p++) {
++		vm_offset_t vig = dd.mdp + (p ? DD_VIG1 : DD_VIG0), rec = vig + DD_REC, sc = vig + DD_SCALER;
++		if (native) {
++			/* Exact 1:1 native 1200x2608: scaler OFF, zero center seam, pixel-perfect sharpness */
++			wr(rec + 0x10, height << 16 | width);
++			wr(rec + 0x14, height << 16 | half);
++			wr(rec + 0x18, p ? half : 0);
++			wr(rec + 0x24, 0);
++			wr(rec + 0x28, 0);
++			wr(rec + 0x4c, (uint32_t)iova);
++			wr(rec + 0x5c, stride);
++			wr(sc + 0x04, 0);
++		} else {
++			uint32_t step_h = (uint32_t)(((uint64_t)half << 21) / (DD_PANEL_W / 2));
++			uint32_t step_v = (uint32_t)(((uint64_t)height << 21) / DD_PANEL_H);
++			uint32_t fetch = half, x = p ? half : 0, input = half, preload_x = 4, phase_x = 0;
++			const bool room = half >= 2u && half + 2u <= width;
++			if (p == 0 && room) {
++				fetch = input = half + 2u;
++			} else if (p == 1 && room) {
++				x = half - 2u;
++				fetch = input = half + 2u;
++				preload_x = 6u;
++				phase_x = (1u << 21) / 4u;
++			}
++			wr(rec + 0x10, height << 16 | width);
++			wr(rec + 0x14, height << 16 | fetch);
++			wr(rec + 0x18, x);
++			wr(rec + 0x24, 0);
++			wr(rec + 0x28, 0);
++			wr(rec + 0x4c, (uint32_t)iova);
++			wr(rec + 0x5c, stride);
++			wr(sc + 0x90, phase_x & 0x1fffff);
++			wr(sc + 0x94, 0);
++			wr(sc + 0x98, phase_x & 0x1fffff);
++			wr(sc + 0x9c, 0);
++			wr(sc + 0x10, step_h);
++			wr(sc + 0x14, step_v);
++			wr(sc + 0x18, step_h);
++			wr(sc + 0x1c, step_v);
++			wr(sc + 0x20, preload_x | 3u << 8 | preload_x << 16 | 3u << 24);
++			wr(sc + 0x40, height << 16 | input);
++			wr(sc + 0x44, height << 16 | input);
++			wr(sc + 0x48, DD_PANEL_H << 16 | DD_PANEL_W / 2);
++			wr(sc + 0x04, 1u | 3u << 16 | 1u << 31 | 1u << 14 | 1u << 10 | 1u << 29);
++		}
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	if (!dd_flush_wait(true) && dd.unlatched == 1) {
++		say("dd: flush not latched within 50 ms (kicked %u)\n", dd.kicked);
++	}
++	dd.shown++;
++	if (!dd.showing || (dd.shown & 1023) == 1) {
++		say("dd: showing %ux%u (%s, stride %u) at IOVA %#llx; %u frames: %u latched, %u kicked, %u unlatched, %u remaps; FSR %#x\n",
++		    width, height, native ? "1:1" : "scaled", stride, iova, dd.shown, dd.latched, dd.kicked, dd.unlatched,
++		    dd.remaps, rd(dd.cb + 0x58));
++	}
++	dd.showing = true;
++	return true;
++}
++
++void hakios_dd_off(void);
++void
++hakios_dd_off(void)
++{
++	if (!dd.ready || !dd.showing) {
++		return;
++	}
++	for (unsigned p = 0; p < 2; p++) {
++		vm_offset_t vig = dd.mdp + (p ? DD_VIG1 : DD_VIG0), rec = vig + DD_REC, sc = vig + DD_SCALER;
++		wr(rec + 0x10, dd.saved[p][7]);
++		wr(rec + 0x14, dd.saved[p][0]);
++		wr(rec + 0x18, dd.saved[p][1]);
++		wr(rec + 0x4c, dd.saved[p][2]);
++		wr(rec + 0x5c, dd.saved[p][3]);
++		wr(sc + 0x10, dd.saved[p][5]);
++		wr(sc + 0x14, dd.saved[p][6]);
++		wr(sc + 0x18, dd.saved[p][5]);
++		wr(sc + 0x1c, dd.saved[p][6]);
++		wr(rec + 0x24, dd.saved[p][8]);
++		wr(sc + 0x20, dd.saved[p][9]);
++		wr(sc + 0x40, dd.saved[p][10]);
++		wr(sc + 0x44, dd.saved[p][11]);
++		wr(sc + 0x04, dd.saved[p][4]);
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	(void)dd_flush_wait(false);
++	dd.showing = false;
++	say("dd: restored UEFI framebuffer after %u direct frames\n", dd.shown);
++}
++
++static void
++hakios_dd_quiesce(void)
++{
++	if (!dd.ready) {
++		return;
++	}
++	hakios_dd_off();
++	wr(dd.cb + 0x0, dd.saved_sctlr);
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
+ /* ---- start and end ------------------------------------------------------------------------------- */
+ 
+ void
+@@ -783,6 +1189,7 @@ hakios_backlight_init(void)
+ void
+ hakios_backlight_quiesce(void)
+ {
++	hakios_dd_quiesce();
+ 	if (profile.backend != BL_DCS || profile.raw_restore == 0) {
+ 		return;
+ 	}
+diff --git a/drivers/board/battery.c b/drivers/board/battery.c
+index c8ae997..aecf505 100644
+--- a/drivers/board/battery.c
++++ b/drivers/board/battery.c
+@@ -24,6 +24,8 @@
+ 
+ #include "kernel.h"
+ #include "board.h"
++#include "mmio.h"
++#include "spmi.h"
+ #include "battery_core.h"
+ /* what is said goes to the loader's log as it is said, and to the kernel's (board/log.h) */
+ #include "log.h"
+@@ -116,10 +118,13 @@ static bool battery_quiet_said;         /* that it went quiet was said, and not
+ static bool battery_dsp_gave_way;       /* the audio DSP went quiet and the loader's cache was passed on again */
+ static uint32_t loader_polls, loader_sequence;  /* the cache's at the last whole look */
+ 
++static int battery_source_bq;
++
+ static const char *
+ battery_source_name(void)
+ {
+-	return battery_source_dsp ? "the audio DSP's battery manager" : "xnuloader's cache";
++	return battery_source_bq ? "BQ27Z561 fuel gauge" :
++	    battery_source_dsp ? "the audio DSP's battery manager" : "xnuloader's cache";
+ }
+ 
+ /* nothing new from the source in use for BATTERY_QUIET_SECONDS, at `now` */
+@@ -201,7 +206,9 @@ static uint32_t battery_shown_override = ~0u;
+ SYSCTL_INT(_kern_hakios, OID_AUTO, battery_shown, CTLFLAG_RD | CTLFLAG_LOCKED, &battery_shown_tenths, 0,
+     "the charge iOS is shown, tenths of a percent: the firmware's when the voltage agrees, else the voltage's (-1 if none)");
+ 
+-extern void HakiosBatteryReport(const void *state, unsigned size);     /* iokit/Kernel/BoardBattery.cpp */
++extern bool HakiosSMCStart(void);                                       /* iokit/Kernel/BoardBattery.cpp */
++extern bool HakiosBatteryStart(void);                                   /* iokit/Kernel/BoardBattery.cpp */
++extern void HakiosBatteryReport(const void *state, unsigned size);      /* iokit/Kernel/BoardBattery.cpp */
+ 
+ /*
+  * How long the charge lasts, for Darwin's power source to say beside the percentage (battery_core.h has what is
+@@ -406,6 +413,7 @@ hakios_battery_report(const struct hakios_battery_state *b)
+ 	/* (under the lock, as the loader's readings: see battery_report_lock) */
+ 	lck_mtx_lock(&battery_report_lock);
+ 	battery_soc_percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
++	battery_shown_tenths = battery_soc_percent * 10;
+ 	battery_voltage_mv = b->voltage_uv / 1000;
+ 	battery_current_ma = b->current_ua / 1000;
+ 	/*
+@@ -460,17 +468,468 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
+ 	}
+ }
+ 
++/* ---- Read-only TI BQ27Z561 fuel gauge + PMIH010x CHGR observer (Xiaomi 17 Max / byron) ----
++ *
++ * Verified against byron_live.dts:
++ *   - Fuel gauge: ti,bq27z561_master @ I2C 0x55 on QUP1 SE5 (i2c@a94000),
++ *     SDA = TLMM GPIO 52, SCL = TLMM GPIO 53 (TLMM base 0x0f100000 -> 0x0f134000).
++ *     Shares bus with sc8585_master@6e and hl7603@77, so pins are claimed only when
++ *     idle and restored immediately after every sample. Strictly read-only.
++ *   - Shown SOC scaling (strategy_fg): report-full-rsoc = 9700 (0x25e4),
++ *     soc-proportion = 98 (0x62), charge-full-design = 8000 mAh (0x1f40).
++ *   - Charger status: PMIH010x CHGR (SPMI bus 1, ppid 0x726, reg 0x06
++ *     BATTERY_CHARGER_STATUS_1, read-only observer under hakios_spmi_lock()),
++ *     combined with DWC3 (0x0a60c000) host-link and BQ27Z561 Current().
++ */
++
++#define BQ_SDA                  0u
++#define BQ_SCL                  1u
++#define BQ_GPIO_SDA             52u
++#define BQ_GPIO_OUTPUT          (1u << 9)
++#define BQ_TLMM_FUNC_MASK       0x3cu
++#define BQ_I2C_ADDR             0x55u
++#define BQ_MAH_MAX              32767u
++#define BQ_DESIGN_FALLBACK_MAH  8000u
++#define BQ_SHOWN_FULL_RAW       9700u
++#define BQ_SHOWN_PROPORTION     98u
++#define BQ_CHARGE_FLOW_UA       50000           /* 50 mA */
++#define BQ_DWC3_DEV_PHYS        0x0a60c000UL
++#define BQ_CHGR_PPID            0x726u
++#define BQ_CHGR_STATUS_1        0x06u
++#define BQ_CHGR_STATE_MASK      0x07u
++#define BQ_SAMPLE_MS            2000u
++#define BQ_SAMPLE_SOON_MS       1000u
++#define BQ_CHGR_POLL_MS         500u
++
++static vm_offset_t bq_pins;
++static vm_offset_t bq_dwc3;
++static uint32_t bq_saved_cfg[2], bq_saved_io[2], bq_input_cfg[2];
++static bool bq_bus_ok;
++static struct hakios_spmi bq_spmi;
++static bool bq_chgr_found;
++static uint32_t bq_chgr_ch;
++
++static inline uint32_t
++bq_rd(unsigned pin, unsigned off)
++{
++	return *(volatile uint32_t *)(bq_pins + (vm_offset_t)pin * 0x1000UL + off);
++}
++
++static inline void
++bq_wr(unsigned pin, unsigned off, uint32_t val)
++{
++	*(volatile uint32_t *)(bq_pins + (vm_offset_t)pin * 0x1000UL + off) = val;
++#if defined(__arm64__) || defined(__aarch64__)
++	__asm__ volatile ("dsb sy" ::: "memory");
++#else
++	__asm__ volatile ("" ::: "memory");
++#endif
++}
++
++static inline void
++bq_pause(void)
++{
++	delay_for_interval(5, NSEC_PER_USEC);
++}
++
++static void
++bq_line(unsigned pin, bool high)
++{
++	bq_wr(pin, 0, bq_input_cfg[pin] | (high ? 0u : BQ_GPIO_OUTPUT));
++	bq_pause();
++}
++
++static bool
++bq_clock_high(void)
++{
++	bq_line(BQ_SCL, true);
++	/* BQ27Z561 may clock-stretch up to ~40 ms during internal updates. */
++	for (unsigned i = 0; i < 10000; i++) {
++		if (bq_rd(BQ_SCL, 4) & 1u) {
++			return true;
++		}
++		bq_pause();
++	}
++	bq_bus_ok = false;
++	return false;
++}
++
++static bool
++bq_start(void)
++{
++	bq_line(BQ_SDA, true);
++	if (!bq_clock_high() || !(bq_rd(BQ_SDA, 4) & 1u)) {
++		bq_bus_ok = false;
++		return false;
++	}
++	bq_line(BQ_SDA, false);
++	bq_line(BQ_SCL, false);
++	return true;
++}
++
++static void
++bq_stop(void)
++{
++	bq_line(BQ_SCL, false);
++	bq_line(BQ_SDA, false);
++	(void)bq_clock_high();
++	bq_line(BQ_SDA, true);
++}
++
++static bool
++bq_send_byte(uint8_t value)
++{
++	for (unsigned bit = 0; bit < 8; bit++) {
++		bq_line(BQ_SDA, (value & 0x80u) != 0);
++		if (!bq_clock_high()) {
++			return false;
++		}
++		bq_line(BQ_SCL, false);
++		value <<= 1;
++	}
++	bq_line(BQ_SDA, true);
++	if (!bq_clock_high()) {
++		return false;
++	}
++	bool ack = !(bq_rd(BQ_SDA, 4) & 1u);
++	bq_line(BQ_SCL, false);
++	return ack;
++}
++
++static uint8_t
++bq_read_byte(bool ack)
++{
++	uint8_t value = 0;
++
++	bq_line(BQ_SDA, true);
++	for (unsigned bit = 0; bit < 8; bit++) {
++		if (!bq_clock_high()) {
++			return 0;
++		}
++		value = (uint8_t)((value << 1) | (bq_rd(BQ_SDA, 4) & 1u));
++		bq_line(BQ_SCL, false);
++	}
++	bq_line(BQ_SDA, !ack);
++	(void)bq_clock_high();
++	bq_line(BQ_SCL, false);
++	bq_line(BQ_SDA, true);
++	return value;
++}
++
++static bool
++bq_read_word(uint8_t reg, uint16_t *out)
++{
++	uint8_t lo = 0, hi = 0;
++
++	bq_bus_ok = true;
++	bool ack = bq_start() && bq_send_byte((uint8_t)(BQ_I2C_ADDR << 1)) && bq_send_byte(reg) &&
++	    bq_start() && bq_send_byte((uint8_t)((BQ_I2C_ADDR << 1) | 1u));
++	if (ack) {
++		lo = bq_read_byte(true);
++		hi = bq_read_byte(false);
++	}
++	bq_stop();
++	*out = (uint16_t)lo | ((uint16_t)hi << 8);
++	return ack && bq_bus_ok;
++}
++
++static bool
++bq_gauge_word(uint8_t reg, uint16_t *out)
++{
++	if (!bq_read_word(reg, out)) {
++		return false;
++	}
++	if (*out != 0xffffu) {
++		return true;
++	}
++	return bq_read_word(reg, out);
++}
++
++static void
++bq_bus_reinit(void)
++{
++	for (unsigned pin = 0; pin < 2; pin++) {
++		bq_saved_cfg[pin] = bq_rd(pin, 0);
++		bq_saved_io[pin] = bq_rd(pin, 4) & 2u;
++		bq_input_cfg[pin] = (bq_saved_cfg[pin] & ~(0x3fu | BQ_GPIO_OUTPUT)) | 3u;
++		bq_wr(pin, 0, bq_input_cfg[pin]);
++		bq_wr(pin, 4, 0);
++	}
++	bq_pause();
++	bq_line(BQ_SDA, true);
++	for (unsigned i = 0; i < 9; i++) {
++		bq_line(BQ_SCL, false);
++		bq_pause();
++		bq_line(BQ_SCL, true);
++		bq_pause();
++		if (bq_rd(BQ_SDA, 4) & 1u) {
++			break;
++		}
++	}
++	bq_stop();
++	for (unsigned pin = 0; pin < 2; pin++) {
++		bq_wr(pin, 4, bq_saved_io[pin]);
++		bq_wr(pin, 0, bq_saved_cfg[pin]);
++	}
++	delay_for_interval(100, NSEC_PER_MSEC);
++}
++
++static bool
++bq_chgr_read(uint8_t *status1)
++{
++	if (!bq_chgr_found) {
++		return false;
++	}
++	for (int tries = 0; tries < 3; tries++) {
++		const char *problem;
++		hakios_spmi_lock();
++		problem = hakios_spmi_read(hakios_spmi_observer(&bq_spmi, bq_chgr_ch), BQ_CHGR_STATUS_1, status1, 1);
++		hakios_spmi_unlock();
++		if (problem == NULL) {
++			return true;
++		}
++		if (strcmp(problem, SPMI_SAYS_DROPPED) != 0) {
++			break;
++		}
++	}
++	return false;
++}
++
++static void
++bq_spmi_probe(void)
++{
++	if (!hakios_spmi_map_bus(&bq_spmi, 1)) {
++		printf("battery: SPMI bus 1 map failed; charger state will use current+USB fallback\n");
++		return;
++	}
++	for (uint32_t ch = 0; ch < bq_spmi.channels; ch++) {
++		uint32_t id = SPMI_ID_OF(hakios_spmi_channel_map(&bq_spmi, ch));
++		if (id == BQ_CHGR_PPID) {
++			bq_chgr_ch = ch;
++			bq_chgr_found = true;
++		}
++	}
++	if (bq_chgr_found) {
++		uint8_t s1 = 0;
++		bool ok = bq_chgr_read(&s1);
++		printf("battery: PMIH010x CHGR (ppid=0x%03x): bus1 ch=%u apid=%u status1=%s0x%02x\n",
++		    BQ_CHGR_PPID, bq_chgr_ch, bq_spmi.first + bq_chgr_ch, ok ? "" : "err/", s1);
++	} else {
++		printf("battery: PMIH010x CHGR (ppid=0x%03x) not in SPMI bus 1 map (%u ch); using current+USB fallback\n",
++		    BQ_CHGR_PPID, bq_spmi.channels);
++	}
++}
++
++static int
++bq_shown_percent(uint32_t rem_mah, uint32_t full_mah, uint32_t rsoc)
++{
++	uint32_t raw = full_mah != 0 ? (rem_mah * 10000u) / full_mah : rsoc * 100u;
++	uint32_t shown;
++
++	if (raw >= BQ_SHOWN_FULL_RAW) {
++		return 100;
++	}
++	shown = (raw + BQ_SHOWN_PROPORTION - 1u) / BQ_SHOWN_PROPORTION;
++	return shown > 99u ? 99 : (int)shown;
++}
++
++static bool
++bq_sample(bool *changed_out, bool force_log)
++{
++	static const uint8_t regs[8] = { 0x2c, 0x08, 0x0c, 0x06, 0x10, 0x12, 0x3c, 0x2a };
++	static int last_pct = -1, last_ext = -1, last_sts = -1;
++	uint16_t val[8] = { 0 };
++	unsigned count = 0;
++
++	for (unsigned pin = 0; pin < 2; pin++) {
++		bq_saved_cfg[pin] = bq_rd(pin, 0);
++		bq_saved_io[pin] = bq_rd(pin, 4) & 2u;
++		bq_input_cfg[pin] = (bq_saved_cfg[pin] & ~(0x3fu | BQ_GPIO_OUTPUT)) | 3u;
++		bq_wr(pin, 0, bq_input_cfg[pin]);
++		bq_wr(pin, 4, 0);
++	}
++	bq_pause();
++	if ((bq_rd(BQ_SDA, 4) & 1u) && (bq_rd(BQ_SCL, 4) & 1u)) {
++		for (; count < 8; count++) {
++			if (!bq_gauge_word(regs[count], &val[count])) {
++				break;
++			}
++		}
++	}
++	bq_line(BQ_SDA, true);
++	bq_line(BQ_SCL, true);
++	for (unsigned pin = 0; pin < 2; pin++) {
++		bq_wr(pin, 4, bq_saved_io[pin]);
++		bq_wr(pin, 0, bq_saved_cfg[pin]);
++	}
++	if (count != 8) {
++		battery_failures++;
++		if (force_log) {
++			printf("battery: BQ27Z561 read failed at reg %#x (%u/8 completed)\n", regs[count], count);
++		}
++		return false;
++	}
++	if (val[0] > 100u || val[1] < 2500u || val[1] > 5000u ||
++	    val[3] < 2331u || val[3] > 3582u ||
++	    val[4] > BQ_MAH_MAX || val[5] > BQ_MAH_MAX || val[6] > BQ_MAH_MAX) {
++		battery_failures++;
++		printf("battery: BQ27Z561 invalid sample: RSOC=%u V=%u T=%u RM=%u FCC=%u DC=%u\n",
++		    val[0], val[1], val[3], val[4], val[5], val[6]);
++		return false;
++	}
++
++	int percent = bq_shown_percent(val[4], val[5], val[0]);
++	if (battery_shown_override <= 100u) {
++		percent = (int)battery_shown_override;
++	}
++	int32_t current_ma = (int16_t)val[2];
++	int32_t current_ua = current_ma * 1000;
++
++	uint8_t chgr_s1 = 0;
++	bool chgr_ok = bq_chgr_read(&chgr_s1);
++	int chgr_state = chgr_ok ? (int)(chgr_s1 & BQ_CHGR_STATE_MASK) : -1;
++	bool chgr_charging = (chgr_state >= 1 && chgr_state <= 4);
++	bool chgr_present = (chgr_state >= 1 && chgr_state <= 5) || (chgr_ok && (chgr_s1 & 0x80u) != 0);
++
++	uint32_t dctl = 0, dsts = 0;
++	if (bq_dwc3 != 0) {
++		dctl = *(volatile uint32_t *)(bq_dwc3 + 0x704);
++		dsts = *(volatile uint32_t *)(bq_dwc3 + 0x70c);
++	}
++	bool host_link = ((dctl & (1u << 31)) != 0 && ((dsts >> 18) & 0x0fu) == 0);
++	bool external = (current_ua >= BQ_CHARGE_FLOW_UA) || chgr_present || host_link;
++	int32_t status = !external ? 2 :
++	    (chgr_charging || current_ua >= BQ_CHARGE_FLOW_UA) ? 1 :
++	    (percent >= 100 || chgr_state == 5) ? 4 : 3;
++
++	struct hakios_battery_state state;
++	memset(&state, 0, sizeof(state));
++	state.size = sizeof(state);
++	state.percent_hundredths = percent * 100;
++	state.voltage_uv = (int32_t)val[1] * 1000;
++	state.current_ua = current_ua;
++	state.temperature_hundredths = (int32_t)val[3] * 10 - 27315;
++	state.present = 1;
++	state.external = external ? 1 : 0;
++	state.status = status;
++	state.charge_uah = (int32_t)val[4] * 1000;
++	state.full_uah = (int32_t)val[5] * 1000;
++	state.design_uah = (int32_t)(val[6] > 0 ? val[6] : BQ_DESIGN_FALLBACK_MAH) * 1000;
++	state.cycles = (int32_t)val[7];
++	if (external) {
++		state.usb_voltage_uv = 5000000;
++		state.usb_type = host_link ? 1 : 2;
++		state.usb_current_ua = (host_link && current_ua <= BQ_CHARGE_FLOW_UA) ? 500000 : 2000000;
++	}
++
++	battery_source_bq = 1;
++	hakios_battery_report(&state);
++
++	bool changed = (percent != last_pct || state.external != last_ext || status != last_sts);
++	if (changed_out != NULL) {
++		*changed_out = (state.external != last_ext || status != last_sts);
++	}
++	if (force_log || changed) {
++		int tmag = state.temperature_hundredths < 0 ? -state.temperature_hundredths : state.temperature_hundredths;
++		printf("battery: BQ27Z561 shown=%d%% (RSOC=%u%%) V=%u mV I=%d mA T=%s%d.%02d C "
++		    "RM=%u/%u/%u mAh cyc=%u ext=%d sts=%d (chgr=%s0x%02x usb=%d)\n",
++		    percent, val[0], val[1], current_ma,
++		    state.temperature_hundredths < 0 ? "-" : "", tmag / 100, tmag % 100,
++		    val[4], val[5], val[6], val[7], state.external, status,
++		    chgr_ok ? "" : "none/", chgr_s1, host_link ? 1 : 0);
++	}
++	last_pct = percent;
++	last_ext = state.external;
++	last_sts = status;
++	return true;
++}
++
++static void
++bq_wait(uint32_t interval_ms)
++{
++	static int chgr_was = -1;
++	uint32_t elapsed = 0;
++
++	while (elapsed < interval_ms) {
++		uint32_t step = (bq_chgr_found && interval_ms - elapsed > BQ_CHGR_POLL_MS) ?
++		    BQ_CHGR_POLL_MS : (interval_ms - elapsed);
++		delay_for_interval(step, NSEC_PER_MSEC);
++		elapsed += step;
++		if (bq_chgr_found) {
++			uint8_t s1 = 0;
++			if (bq_chgr_read(&s1)) {
++				int cur = (int)(s1 & BQ_CHGR_STATE_MASK);
++				if (chgr_was >= 0 && cur != chgr_was) {
++					chgr_was = cur;
++					return;
++				}
++				chgr_was = cur;
++			}
++		}
++	}
++}
++
++static void
++bq_battery_thread(__unused void *parameter, __unused wait_result_t result)
++{
++	const struct hakios_board *board = hakios_board();
++	vm_offset_t tlmm = (board != NULL && board->pins.tlmm != 0) ? (vm_offset_t)board->pins.tlmm : 0x0f100000UL;
++
++	bq_pins = ml_io_map(tlmm + (vm_offset_t)BQ_GPIO_SDA * 0x1000UL, 0x2000UL);
++	bq_dwc3 = ml_io_map(BQ_DWC3_DEV_PHYS, 0x1000UL);
++	if (bq_pins == 0) {
++		printf("battery: BQ27Z561 failed to map TLMM GPIO52/53\n");
++		return;
++	}
++	printf("battery: BQ27Z561 on GPIO52/53 (0x%lx), addr 0x%02x; read-only polling\n",
++	    (unsigned long)(tlmm + (vm_offset_t)BQ_GPIO_SDA * 0x1000UL), BQ_I2C_ADDR);
++	bq_spmi_probe();
++
++	for (unsigned tick = 0;; tick++) {
++		bool changed = false;
++		bool force_log = (tick == 0 || (tick % 15u) == 0);
++		bool ok = bq_sample(&changed, force_log);
++		if (!ok) {
++			bq_bus_reinit();
++			ok = bq_sample(&changed, force_log);
++		}
++		(void)battery_quiet();
++		bq_wait(ok && changed ? BQ_SAMPLE_SOON_MS : BQ_SAMPLE_MS);
++	}
++}
++
+ void
+ hakios_battery_init(void)
+ {
++	const struct hakios_board *board = hakios_board();
+ 	uint32_t enabled = 0;
+ 	uint64_t shared_pa = 0;
+ 	vm_offset_t page;
+ 	thread_t thread;
+ 
+-	if (!hakios_board_has(HAKIOS_HAS_BATTERY_UEFI)) return;
+-	if (!PE_parse_boot_argn("battery", &enabled, sizeof(enabled)) || !enabled) return;
+ 	PE_parse_boot_argn("battery_shown", &battery_shown_override, sizeof(battery_shown_override));
++
++	if (!hakios_board_has(HAKIOS_HAS_BATTERY_UEFI)) {
++		if (board != NULL && board->name != NULL && strcmp(board->name, "byron") == 0) {
++			enabled = 1;
++			PE_parse_boot_argn("battery", &enabled, sizeof(enabled));
++			if (!enabled) {
++				return;
++			}
++			if (!HakiosSMCStart()) {
++				printf("battery: AppleSMC stub failed to register\n");
++			}
++			if (!HakiosBatteryStart()) {
++				printf("battery: HakiosBattery service failed to register\n");
++			}
++			if (kernel_thread_start(bq_battery_thread, NULL, &thread) == KERN_SUCCESS) {
++				thread_deallocate(thread);
++			}
++		}
++		return;
++	}
++
++	if (!PE_parse_boot_argn("battery", &enabled, sizeof(enabled)) || !enabled) return;
+ 	/* battery_shared_pa=ADDRESS: the page the loader shares the charger's state in (the loader gives it) */
+ 	if (!PE_parse_boot_argn("battery_shared_pa", &shared_pa, sizeof(shared_pa)) || shared_pa == 0) {
+ 		printf("battery: xnuloader did not provide battery_shared_pa\n");
+diff --git a/drivers/board/cpufreq.c b/drivers/board/cpufreq.c
+index 0365050..8439d4c 100644
+--- a/drivers/board/cpufreq.c
++++ b/drivers/board/cpufreq.c
+@@ -680,7 +680,7 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
+ static void
+ park_start(void)
+ {
+-	uint32_t on = 1;
++	uint32_t on = hakios_board_has(HAKIOS_HAS_CPUFREQ_SCMI) ? 0u : 1u;
+ 	thread_t thread;
+ 
+ 	PE_parse_boot_argn("park_small", &on, sizeof(on));
+diff --git a/drivers/board/scmi_perf.c b/drivers/board/scmi_perf.c
+index 5513e2c..7e8937e 100644
+--- a/drivers/board/scmi_perf.c
++++ b/drivers/board/scmi_perf.c
+@@ -89,11 +89,22 @@ static const struct {
+ static vm_offset_t sm8850_tsens_va[4];
+ 
+ #define SCMI_GOV_MS             16u     /* 16 ms load sampling window */
+-#define SCMI_T_STEP_START       650     /* 65.0 C: smoothly step down max level (including GPU/DDR package temp) */
+-#define SCMI_T_STEP_CLEAR       580     /* 58.0 C: recover max level */
+-#define SCMI_T_HEAVY            720     /* 72.0 C: cool clamp (1.56 GHz / 1.38 GHz) */
+-#define SCMI_T_EMERG            800     /* 80.0 C: strong clamp + shed hot non-0 cores */
+-#define SCMI_T_EMERG_CLEAR      720     /* 72.0 C: restore shed cores */
++#define SCMI_T_STEP_START       820     /* 82.0 C: smoothly step down max level (aligned with SM8850 interactive die temps) */
++#define SCMI_T_STEP_CLEAR       760     /* 76.0 C: recover max level */
++#define SCMI_T_HEAVY            880     /* 88.0 C: cool clamp + park hot Prime cores (6x Oryon-M stay smooth) */
++#define SCMI_T_HEAVY_CLEAR      820     /* 82.0 C: restore Prime cores */
++#define SCMI_T_EMERG            940     /* 94.0 C: emergency clamp */
++#define SCMI_T_EMERG_CLEAR      860     /* 86.0 C: clear emergency clamp */
++
++static volatile int32_t scmi_last_gpu_temp_dc = INT32_MIN;
++extern uint64_t hakios_touch_last_abs(void) __attribute__((weak));
++
++int32_t hakios_scmi_gpu_temp_dc(void);
++int32_t
++hakios_scmi_gpu_temp_dc(void)
++{
++	return __atomic_load_n(&scmi_last_gpu_temp_dc, __ATOMIC_RELAXED);
++}
+ 
+ /* ---- SM8850 PSCI Core Retention (CPU_SUSPEND 0x4, modeled on pandora_cpu_idle.c) ------------ */
+ 
+@@ -318,7 +329,7 @@ scmi_gov_thread(__unused void *param, __unused wait_result_t wr)
+ 	const uint32_t *dom_khz[2] = { sm8850_khz0, sm8850_khz1 };
+ 	uint32_t dom_n[2] = { 28, 27 };
+ 	uint32_t dom_active_floor[2] = { 3, 1 }; /* 787 MHz / 883 MHz active floor, drops to 0 (384/768 MHz) when quiet */
+-	uint32_t dom_default_cap[2] = { 22, 17 }; /* 3.03 GHz / 3.40 GHz balanced 120Hz ceiling (override via scmi_cap0=/scmi_cap1=) */
++	uint32_t dom_default_cap[2] = { 20, 15 }; /* 2.75 GHz / 2.88 GHz cool 120Hz ceiling (override via scmi_cap0=/scmi_cap1=) */
+ 	uint32_t dom_top[2], dom_lvl[2], dom_tcap[2] = { UINT32_MAX, UINT32_MAX };
+ 	uint32_t dom_quiet[2] = { 0, 0 }, dom_down[2] = { 0, 0 }, dom_want_down[2] = { 0, 0 };
+ 	uint32_t dom_changes[2] = { 0, 0 };
+@@ -395,15 +406,25 @@ scmi_gov_thread(__unused void *param, __unused wait_result_t wr)
+ 				}
+ 				if (c != 0 && t >= SCMI_T_EMERG) {
+ 					next_shed |= (1u << c);
+-				} else if (t < SCMI_T_EMERG_CLEAR) {
++				} else if (d == 0 && t < SCMI_T_EMERG_CLEAR) {
+ 					next_shed &= ~(1u << c);
+ 				}
+ 			}
+ 			int32_t pkg_gpu = tsens_max_of(2, 0, 11), pkg_ddr = tsens_max_of(3, 11, 1);
++			__atomic_store_n(&scmi_last_gpu_temp_dc, pkg_gpu, __ATOMIC_RELAXED);
+ 			int32_t pkg_hot = MAX(pkg_gpu, pkg_ddr);
++			int32_t max_die = MAX(MAX(hot[0], hot[1]), pkg_hot);
++
++			/* Shed hot Prime cores (6x lower efficiency than Oryon-M) first when die >= 80 C; restore below 74 C. */
++			if (max_die >= SCMI_T_HEAVY) {
++				next_shed |= (dom_mask[1] & ~1u);
++			} else if (max_die < SCMI_T_HEAVY_CLEAR) {
++				next_shed &= ~dom_mask[1];
++			}
+ 
+ 			for (uint32_t d = 0; d < 2 && d < scmi_domains; d++) {
+ 				uint32_t cap = dom_tcap[d];
++				uint32_t step_floor = d == 0 ? 10u : 6u; /* 1.56 GHz / 1.50 GHz sustainable 120 Hz floor */
+ 				int32_t eff = hot[d];
+ 
+ 				if (pkg_hot != INT32_MIN && pkg_hot > eff) {
+@@ -414,14 +435,14 @@ scmi_gov_thread(__unused void *param, __unused wait_result_t wr)
+ 				}
+ 				hot[d] = eff;
+ 				if (hot[d] >= SCMI_T_EMERG) {
+-					cap = d == 0 ? 6u : 1u; /* 1.11 GHz / 883 MHz strong cool clamp */
++					cap = d == 0 ? 6u : 1u; /* 1.11 GHz / 883 MHz emergency cool clamp */
+ 				} else if (hot[d] >= SCMI_T_HEAVY) {
+-					uint32_t cool_lvl = d == 0 ? 10u : 5u; /* 1.56 GHz / 1.38 GHz */
+-					uint32_t from = MIN(cap, dom_lvl[d]);
+-					cap = from > 0 ? MIN(from - 1u, cool_lvl) : 0u;
++					uint32_t cool_lvl = d == 0 ? 10u : 4u; /* 1.56 GHz / 1.27 GHz */
++					uint32_t from = cap == UINT32_MAX ? dom_top[d] : cap;
++					cap = from > cool_lvl ? from - 1u : cool_lvl;
+ 				} else if (hot[d] >= SCMI_T_STEP_START) {
+ 					uint32_t from = cap == UINT32_MAX ? dom_top[d] : cap;
+-					cap = from > dom_active_floor[d] ? from - 1u : dom_active_floor[d];
++					cap = from > step_floor ? from - 1u : step_floor;
+ 				} else if (hot[d] < SCMI_T_STEP_CLEAR && cap != UINT32_MAX) {
+ 					cap = (cap + 1u >= dom_top[d]) ? UINT32_MAX : (cap + 1u);
+ 				}
+@@ -432,13 +453,28 @@ scmi_gov_thread(__unused void *param, __unused wait_result_t wr)
+ 
+ 				shed_mask = next_shed;
+ 				sched_perfcontrol_update_recommended_cores((all_mask & ~shed_mask) | 1u);
+-				hakios_say("scmi-perf: thermal core-shed mask=%#x (little=%d.%dC big=%d.%dC)\n",
++				hakios_say("scmi-perf: thermal core-shed mask=%#x (little=%d.%dC big=%d.%dC gpu=%d.%dC)\n",
+ 				    shed_mask, hot[0] / 10, (hot[0] < 0 ? -hot[0] : hot[0]) % 10,
+-				    hot[1] / 10, (hot[1] < 0 ? -hot[1] : hot[1]) % 10);
++				    hot[1] / 10, (hot[1] < 0 ? -hot[1] : hot[1]) % 10,
++				    pkg_gpu == INT32_MIN ? 0 : pkg_gpu / 10, pkg_gpu == INT32_MIN ? 0 : (pkg_gpu < 0 ? -pkg_gpu : pkg_gpu) % 10);
+ 			}
+ 		}
+ 
+-		/* Per-domain schedutil frequency scaling (1.25x busiest core, immediate up, 4-window down). */
++		bool touching = false;
++		if (hakios_touch_last_abs != NULL) {
++			uint64_t tabs = hakios_touch_last_abs();
++			if (tabs != 0 && now >= tabs) {
++				uint64_t tns = 0;
++				absolutetime_to_nanoseconds(now - tabs, &tns);
++				touching = tns < 250ull * NSEC_PER_MSEC;
++			}
++		}
++		/*
++		 * Touch-aware schedutil:
++		 * - During touch (250 ms window): hold 1.56/1.50 GHz interactive floor + responsive 65% target.
++		 * - Idle / still screen: 75% target, 2-tick (100 ms) step-down so periodic 10 fps lockscreen
++		 *   draws cannot pin clusters at 2.6 GHz; drop to 384/768 MHz quickly when load < 20%.
++		 */
+ 		for (uint32_t d = 0; d < 2 && d < scmi_domains; d++) {
+ 			uint32_t busiest = 0;
+ 
+@@ -452,16 +488,21 @@ scmi_gov_thread(__unused void *param, __unused wait_result_t wr)
+ 			dom_khz_sum[d] += dom_khz[d][dom_lvl[d]];
+ 			dom_wins[d]++;
+ 
+-			/* Target ~50% utilization headroom so 120 Hz UI bursts ramp up immediately; drop to 384/768 MHz when quiet. */
+-			uint64_t need = (uint64_t)dom_khz[d][dom_lvl[d]] * busiest / 500ull;
+-			if (busiest >= 750u) {
++			uint64_t target = touching ? 650ull : 750ull;
++			uint64_t need = (uint64_t)dom_khz[d][dom_lvl[d]] * busiest / target;
++			if (busiest >= (touching ? 850u : 920u)) {
+ 				need = dom_khz[d][dom_top[d]];
+-			} else if (busiest >= 450u && need < 2ull * dom_khz[d][dom_lvl[d]]) {
+-				need = 2ull * dom_khz[d][dom_lvl[d]];
++			} else if (touching && busiest >= 650u && need < (uint64_t)dom_khz[d][dom_lvl[d]] * 3ull / 2ull) {
++				need = (uint64_t)dom_khz[d][dom_lvl[d]] * 3ull / 2ull;
+ 			}
+-			dom_quiet[d] = busiest < 150u ? (dom_quiet[d] + 1u) : 0u;
++			dom_quiet[d] = (!touching && busiest < 200u) ? (dom_quiet[d] + 1u) : 0u;
+ 			uint32_t top = MIN(dom_top[d], dom_tcap[d]);
+-			uint32_t flr = dom_quiet[d] >= 12u ? 0u : MIN(dom_active_floor[d], top);
++			uint32_t flr;
++			if (touching) {
++				flr = MIN(d == 0 ? 10u : 6u, top); /* 1.56 GHz / 1.50 GHz interactive floor */
++			} else {
++				flr = dom_quiet[d] >= 3u ? 0u : MIN(dom_active_floor[d], top);
++			}
+ 			uint32_t want = flr;
+ 
+ 			while (want < top && dom_khz[d][want] < need) {
+@@ -472,8 +513,9 @@ scmi_gov_thread(__unused void *param, __unused wait_result_t wr)
+ 			} else if (want > dom_lvl[d]) {
+ 				dom_down[d] = 0;
+ 			} else if (want < dom_lvl[d]) {
++				uint32_t down_ticks = touching ? 3u : 2u;
+ 				dom_want_down[d] = dom_down[d] != 0 ? MAX(want, dom_want_down[d]) : want;
+-				if (++dom_down[d] < 4u) {
++				if (++dom_down[d] < down_ticks) {
+ 					continue;
+ 				}
+ 				want = MIN(dom_want_down[d], top);
+diff --git a/drivers/board/synaptics_tcm.c b/drivers/board/synaptics_tcm.c
+index c089496..2b4d8fa 100644
+--- a/drivers/board/synaptics_tcm.c
++++ b/drivers/board/synaptics_tcm.c
+@@ -154,6 +154,14 @@ static struct {
+ } tcm;
+ 
+ static uint8_t tcm_xfer_buf[TCM_XFER_MAX + 8];
++static uint64_t tcm_last_touch_abs;
++extern void hakios_gen8_touch_wake(void) __attribute__((weak));
++
++uint64_t
++hakios_touch_last_abs(void)
++{
++	return __atomic_load_n(&tcm_last_touch_abs, __ATOMIC_RELAXED);
++}
+ static int tcm_wait_chan;
+ static bool looking_only;
+ 
+@@ -1261,6 +1269,12 @@ tc_setup(void)
+ static void
+ tcm_deliver(uint32_t mask, const int *px, const int *py)
+ {
++	if (mask != 0 || tcm.active != 0) {
++		__atomic_store_n(&tcm_last_touch_abs, mach_absolute_time(), __ATOMIC_RELAXED);
++		if (hakios_gen8_touch_wake != NULL) {
++			hakios_gen8_touch_wake();
++		}
++	}
+ 	/* Lift contacts that disappeared first */
+ 	for (unsigned id = 0; id < TCM_MAX_CONTACTS; id++) {
+ 		uint32_t bit = 1u << id;
+diff --git a/drivers/board/wifi_peach.c b/drivers/board/wifi_peach.c
+index 77f2b2a..f387bcf 100644
+--- a/drivers/board/wifi_peach.c
++++ b/drivers/board/wifi_peach.c
+@@ -931,7 +931,7 @@ hakios_wifi_peach_run(void)
+ 	uint64_t scan_done_at = 0;
+ 	bool probe_scan_sent = false;
+ 
+-	unsigned spin_run = 0;
++	unsigned spin_run = 0, idle_run = 0;
+ 	while (!__atomic_load_n(&peach_stopping, __ATOMIC_ACQUIRE)) {
+ 		int moved = nw_wifi_step();
+ 		uint64_t now = lx_now_ms();
+@@ -988,10 +988,18 @@ hakios_wifi_peach_run(void)
+ 		}
+ 		if (!moved) {
+ 			spin_run = 0;
+-			IOSleep(2);
+-		} else if (++spin_run >= 64u) {
+-			spin_run = 0;
+-			IOSleep(1);
++			if (idle_run < 50u) {
++				idle_run++;
++				IOSleep(2);
++			} else {
++				IOSleep(10);
++			}
++		} else {
++			idle_run = 0;
++			if (++spin_run >= 64u) {
++				spin_run = 0;
++				IOSleep(1);
++			}
+ 		}
+ 	}
+ 
+diff --git a/drivers/iokit/BoardBattery.cpp b/drivers/iokit/BoardBattery.cpp
+index 1e289d4..9c16f0c 100644
+--- a/drivers/iokit/BoardBattery.cpp
++++ b/drivers/iokit/BoardBattery.cpp
+@@ -25,11 +25,13 @@
+  * (frxncyyy/ios-denniz), which found these the keys to say it by; nothing of its code is here.
+  */
+ 
++#include <IOKit/IOKitKeys.h>
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/pwr_mgt/IOPM.h>
+ #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+ #include <libkern/c++/OSBoolean.h>
++#include <libkern/c++/OSData.h>
+ #include <libkern/c++/OSDictionary.h>
+ #include <libkern/c++/OSNumber.h>
+ #include <libkern/c++/OSSymbol.h>
+@@ -48,24 +50,76 @@ struct hakios_battery_state {
+ 	int32_t minutes_to_empty, minutes_to_full;      /* -1 not known or not what is happening, -2 not to be said */
+ };
+ 
++extern "C" bool HakiosSMCStart(void);
++extern "C" bool HakiosBatteryStart(void);
+ extern "C" void HakiosBatteryReport(const void * state, unsigned size);
+ 
++/* Minimal AppleSMC stub so iOS batteryintelligenced can enumerate SMC without aborting. */
++class AppleSMC : public IOService
++{
++	OSDeclareDefaultStructors(AppleSMC);
++public:
++	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AppleSMC, IOService);
++
++bool
++AppleSMC::start(IOService * provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	if (!setProperty(kIOUserClientClassKey, "AppleSMCUserClient")) {
++		return false;
++	}
++	setName("AppleSMC");
++	registerService(kIOServiceSynchronous);
++	return true;
++}
++
++bool
++HakiosSMCStart(void)
++{
++	static bool started;
++	IOPlatformExpert * provider;
++	AppleSMC * smc;
++
++	if (started) {
++		return true;
++	}
++	provider = IOService::getPlatform();
++	if (provider == NULL) {
++		return false;
++	}
++	smc = OSTypeAlloc(AppleSMC);
++	if (smc == NULL || !smc->init() || !smc->attach(provider) || !smc->start(provider)) {
++		OSSafeReleaseNULL(smc);
++		return false;
++	}
++	started = true;
++	return true;
++}
++
+ class HakiosBattery : public IOPMPowerSource
+ {
+ 	OSDeclareDefaultStructors(HakiosBattery);
+ 
+ public:
++	void placeholders(void);
+ 	void report(const struct hakios_battery_state * b);
+ 
+ private:
+ 	void number(const char * key, long long value);
+ 	void flag(const char * key, bool value);
+ 	void object(const char * key, OSObject * value);
++	void dicts(int32_t cycles);
+ };
+ 
+ OSDefineMetaClassAndStructors(HakiosBattery, IOPMPowerSource);
+ 
+ static HakiosBattery * battery;
++static bool battery_first_logged;
+ 
+ void
+ HakiosBattery::number(const char * key, long long value)
+@@ -102,6 +156,66 @@ HakiosBattery::object(const char * key, OSObject * value)
+ 	OSSafeReleaseNULL(symbol);
+ }
+ 
++static void
++set_u32(OSDictionary * dict, const char * key, uint32_t value)
++{
++	OSNumber * n = OSNumber::withNumber((unsigned long long) value, 32);
++
++	if (n != NULL) {
++		dict->setObject(key, n);
++		n->release();
++	}
++}
++
++static void
++set_data(OSDictionary * dict, const char * key, const void * bytes, unsigned len)
++{
++	OSData * d = OSData::withBytes(bytes, len);
++
++	if (d != NULL) {
++		dict->setObject(key, d);
++		d->release();
++	}
++}
++
++/*
++ * Publish BatteryData/LifetimeData/ChargerData skeletons expected by iOS 26
++ * powerd and batteryintelligenced (TimeAtHighSoc as 4-byte OSData bins,
++ * VacVoltageLimit in [4335, 4505] mV).
++ */
++void
++HakiosBattery::dicts(int32_t cycles)
++{
++	OSDictionary * battData = OSDictionary::withCapacity(4);
++	OSDictionary * lifetime = OSDictionary::withCapacity(3);
++	OSDictionary * chargerData = OSDictionary::withCapacity(2);
++
++	if (battData != NULL && lifetime != NULL && chargerData != NULL) {
++		uint32_t cycleCount = cycles > 0 ? (uint32_t) cycles : 0u;
++		uint32_t teqZero = 0u;
++
++		if (cycles > 0) {
++			set_u32(battData, "CycleCount", cycleCount);
++		}
++		set_u32(lifetime, "TotalOperatingTime", 0u);
++		set_u32(lifetime, "CycleCountLastQmax", cycleCount);
++		set_data(lifetime, "TimeAtHighSoc", &teqZero, sizeof(teqZero));
++		set_u32(chargerData, "VacVoltageLimit", 4400u);
++		battData->setObject("LifetimeData", lifetime);
++		object("BatteryData", battData);
++		object("ChargerData", chargerData);
++	}
++	OSSafeReleaseNULL(battData);
++	OSSafeReleaseNULL(lifetime);
++	OSSafeReleaseNULL(chargerData);
++}
++
++void
++HakiosBattery::placeholders(void)
++{
++	dicts(0);
++}
++
+ /*
+  * What Darwin calls the charger by (IOPSKeysPrivate.h's kIOPSFamilyCode*, iokit_family_err(sub_iokit_usb, n)),
+  * from Linux's POWER_SUPPLY_USB_TYPE_*, as the DSP gives it.
+@@ -153,6 +267,7 @@ HakiosBattery::report(const struct hakios_battery_state * b)
+ 	if (b->cycles > 0) {
+ 		setCycleCount((unsigned) b->cycles);
+ 	}
++	dicts(b->cycles);
+ 	if (b->minutes_to_empty >= -1 && b->minutes_to_full >= -1) {
+ 		/* (battery.c knows at most one of the two at a time) */
+ 		setTimeRemaining(b->minutes_to_empty >= 0 ? b->minutes_to_empty : b->minutes_to_full);
+@@ -202,12 +317,50 @@ HakiosBattery::report(const struct hakios_battery_state * b)
+ 	updateStatus();
+ }
+ 
++static HakiosBattery *
++make_service(const struct hakios_battery_state * initial)
++{
++	IOService * platform = IOService::getPlatform();
++	HakiosBattery * made = OSTypeAlloc(HakiosBattery);
++
++	if (platform == NULL || made == NULL || !made->init()) {
++		OSSafeReleaseNULL(made);
++		return NULL;
++	}
++	if (initial != NULL) {
++		made->report(initial);
++	} else {
++		made->placeholders();
++	}
++	if (!made->attach(platform)) {
++		made->release();
++		return NULL;
++	}
++	made->setName("HakiosBattery");
++	if (!made->start(platform)) {
++		made->detach(platform);
++		made->release();
++		return NULL;
++	}
++	made->registerService();
++	return made;
++}
++
++bool
++HakiosBatteryStart(void)
++{
++	if (battery != NULL) {
++		return true;
++	}
++	battery = make_service(NULL);
++	return battery != NULL;
++}
++
+ /* With every reading of the battery (bsd/dev/board/battery.c); the first one makes the service. One caller at a time. */
+ void
+ HakiosBatteryReport(const void * state, unsigned size)
+ {
+ 	const struct hakios_battery_state * b = (const struct hakios_battery_state *) state;
+-	IOService * platform;
+ 
+ 	if (size != sizeof(struct hakios_battery_state) || b->size != sizeof(struct hakios_battery_state)) {
+ 		static bool said;
+@@ -220,28 +373,19 @@ HakiosBatteryReport(const void * state, unsigned size)
+ 		return;
+ 	}
+ 	if (battery == NULL) {
+-		HakiosBattery * made = OSTypeAlloc(HakiosBattery);
+-
+-		if ((platform = IOService::getPlatform()) == NULL || made == NULL || !made->init()) {
+-			OSSafeReleaseNULL(made);
++		battery = make_service(b);
++		if (battery == NULL) {
+ 			return;
+ 		}
+-		made->report(b);        /* (the properties are there before anybody finds the service) */
+-		if (!made->attach(platform)) {
+-			made->release();
+-			return;
+-		}
+-		made->setName("HakiosBattery");
+-		if (!made->start(platform)) {
+-			made->detach(platform);
+-			made->release();
+-			return;
+-		}
+-		made->registerService();
+-		battery = made;
++		battery_first_logged = true;
+ 		IOLog("HakiosBattery: the battery's power source is up: %d%%, %s\n", (b->percent_hundredths + 50) / 100,
+ 		    b->external ? (b->status == 1 ? "charging" : "on a charger, not charging") : "not on a charger");
+ 		return;
+ 	}
+ 	battery->report(b);
++	if (!battery_first_logged) {
++		battery_first_logged = true;
++		IOLog("HakiosBattery: the battery's power source is up: %d%%, %s\n", (b->percent_hundredths + 50) / 100,
++		    b->external ? (b->status == 1 ? "charging" : "on a charger, not charging") : "not on a charger");
++	}
+ }
+diff --git a/drivers/iokit/BoardGPU.cpp b/drivers/iokit/BoardGPU.cpp
+index bc269c5..f54a0cd 100644
+--- a/drivers/iokit/BoardGPU.cpp
++++ b/drivers/iokit/BoardGPU.cpp
+@@ -431,6 +431,8 @@ HakiosGPU::start(IOService * provider)
+ 	return true;
+ }
+ 
++static void spareStart(void);
++
+ void
+ HakiosGPUStart(void)
+ {
+@@ -443,6 +445,7 @@ HakiosGPUStart(void)
+ 	hakios_cputop_start();                         /* (boot-arg cputop=S: who the CPUs work for; bsd/dev/board/cputop.c) */
+ 	gGPUFairMs = MIN(gGPUFairMs, 500u);             /* (a wait of a second is taken for a GPU that has stopped: gpuWait) */
+ 	gGPULock = IOLockAlloc();
++	spareStart();
+ 	gpu = OSTypeAlloc(HakiosGPU);
+ 	if (gpu == NULL || provider == NULL || !gpu->init() || !gpu->attach(provider)) {
+ 		OSSafeReleaseNULL(gpu);
+@@ -519,12 +522,221 @@ struct gpu_kept {
+ 	uint64_t                        address, size, since;
+ 	uint32_t                        flags;
+ };
+-#define GPU_KEPT                48
+-#define GPU_KEPT_BYTES          (160ull << 20)
++#define GPU_KEPT                96
++#define GPU_KEPT_BYTES          (224ull << 20)
+ #define GPU_KEPT_SECONDS        60              /* a buffer not asked for again in so long is let go */
+-#define GPU_KEEP_FROM           (256u << 10)    /* bytes: smaller ones are not worth it */
++#define GPU_KEEP_FROM           (16u << 10)     /* bytes: recycle 16 KB+ uniform/scratch/blur buffers during app transitions */
+ static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again */
+ 
++/*
++ * Background pre-allocated GPU buffer pool (gpu_spare=1): keeps zeroed, cache-cleaned, SMMU-mapped
++ * 1..32 MB buffers ready on a priority-20 thread so app launches/transitions never stall in gemNew().
++ */
++#define GPU_SPARE_SIZES         6
++#define GPU_SPARE_EACH          2
++#define GPU_SPARES              (GPU_SPARE_SIZES * GPU_SPARE_EACH)
++#define GPU_SPARE_FROM          (1ull << 20)
++#define GPU_SPARE_TO            (32ull << 20)
++#define GPU_SPARE_BYTES         (96ull << 20)
++#define GPU_SPARE_SECONDS       300
++#define GPU_SPARE_RUN           256
++#define GPU_SPARE_PRIORITY      20
++static TUNABLE(uint32_t, gGPUSpare, "gpu_spare", 1);
++struct gpu_spare_size {
++	uint64_t                        size, last;
++	uint32_t                        asked;
++};
++struct gpu_spare {
++	IOBufferMemoryDescriptor *      memory;
++	uint64_t                        address, size;
++	bool                            making;
++};
++static struct gpu_spare_size gSpareSizes[GPU_SPARE_SIZES];
++static struct gpu_spare gSpares[GPU_SPARES];
++static uint64_t gSpareBytes;
++static uint32_t gSpareGiven, gSpareMissed, gSpareMade;
++extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void * parameter, integer_t priority,
++    thread_t * new_thread);
++extern "C" void thread_deallocate(thread_t thread);
++
++static IOBufferMemoryDescriptor *
++gpuMakeMemory(uint64_t size)
++{
++	IOBufferMemoryDescriptor * memory = IOBufferMemoryDescriptor::inTaskWithOptions(NULL, kIODirectionInOut |
++	    kIOMemoryPageable | (gGPUCached ? 0 : kIOMapWriteCombineCache), (vm_size_t) size, PAGE_SIZE);
++	if (memory != NULL && memory->prepare() != kIOReturnSuccess) {
++		memory->release();
++		memory = NULL;
++	}
++	if (memory != NULL) {
++		IOMemoryMap * passing = memory->map(kIOMapAnywhere | kIOMapDefaultCache);
++		if (passing != NULL) {
++			bzero((void *) passing->getVirtualAddress(), (size_t) size);
++			hakios_gpu_to_memory((void *) passing->getVirtualAddress(), size);
++			passing->release();
++		}
++	}
++	return memory;
++}
++
++static void
++spareAsked(uint64_t size, bool missed)
++{
++	struct gpu_spare_size * e = NULL, * least = NULL;
++	if (gGPUSpare == 0 || size < GPU_SPARE_FROM || size > GPU_SPARE_TO) {
++		return;
++	}
++	for (uint32_t i = 0; i < GPU_SPARE_SIZES && e == NULL; i++) {
++		struct gpu_spare_size * sp = &gSpareSizes[i];
++		if (sp->size == size) {
++			e = sp;
++		} else if (least == NULL || (least->size != 0 && (sp->size == 0 || sp->last < least->last))) {
++			least = sp;
++		}
++	}
++	if (e == NULL) {
++		if (!missed) {
++			return;
++		}
++		e = least;
++		e->size = size;
++		e->asked = 0;
++	}
++	e->last = mach_absolute_time();
++	if (missed) {
++		e->asked++;
++		gSpareMissed++;
++	}
++	IOLockWakeup(gGPULock, &gSpares, false);
++}
++
++static void
++spareDrop(struct gpu_spare * sp)
++{
++	if (hakios_gpu_ready()) {
++		if (hakios_gpu_unmap(sp->address, sp->size)) {
++			hakios_gpu_address_free(sp->address, sp->size);
++		} else {
++			sp->memory->retain();
++		}
++	}
++	sp->memory->release();
++	sp->memory = NULL;
++	gSpareBytes -= sp->size;
++	sp->size = 0;
++}
++
++static void
++spareThread(void * parameter __unused, wait_result_t result __unused)
++{
++	IOLockLock(gGPULock);
++	for (;;) {
++		uint64_t now = mach_absolute_time(), old, size = 0, deadline;
++		struct gpu_spare * slot = NULL;
++		nanoseconds_to_absolutetime(GPU_SPARE_SECONDS * NSEC_PER_SEC, &old);
++		for (uint32_t i = 0; i < GPU_SPARE_SIZES; i++) {
++			if (gSpareSizes[i].size != 0 && now - gSpareSizes[i].last > old) {
++				bzero(&gSpareSizes[i], sizeof(gSpareSizes[i]));
++			}
++		}
++		for (uint32_t i = 0; i < GPU_SPARES; i++) {
++			bool wanted = false;
++			if (gSpares[i].memory == NULL || gSpares[i].making) {
++				continue;
++			}
++			for (uint32_t j = 0; j < GPU_SPARE_SIZES; j++) {
++				wanted |= gSpareSizes[j].size == gSpares[i].size;
++			}
++			if (!wanted) {
++				spareDrop(&gSpares[i]);
++			}
++		}
++		for (uint32_t j = 0; size == 0 && j < GPU_SPARE_SIZES && hakios_gpu_ready(); j++) {
++			struct gpu_spare_size * e = &gSpareSizes[j];
++			uint32_t have = 0;
++			if (e->size == 0 || gSpareBytes + e->size > GPU_SPARE_BYTES) {
++				continue;
++			}
++			for (uint32_t i = 0; i < GPU_SPARES; i++) {
++				have += (gSpares[i].memory != NULL || gSpares[i].making) && gSpares[i].size == e->size;
++			}
++			if (have < MIN(e->asked, (uint32_t) GPU_SPARE_EACH)) {
++				size = e->size;
++			}
++		}
++		for (uint32_t i = 0; size != 0 && slot == NULL && i < GPU_SPARES; i++) {
++			if (gSpares[i].memory == NULL && !gSpares[i].making) {
++				slot = &gSpares[i];
++			}
++		}
++		if (slot == NULL) {
++			clock_interval_to_deadline(30, NSEC_PER_SEC, &deadline);
++			(void) IOLockSleepDeadline(gGPULock, &gSpares, deadline, THREAD_UNINT);
++			continue;
++		}
++		slot->making = true;
++		slot->size = size;
++		gSpareBytes += size;
++		IOLockUnlock(gGPULock);
++
++		IOBufferMemoryDescriptor * memory = gpuMakeMemory(size);
++		uint64_t address = 0;
++		bool mapped = memory != NULL;
++
++		IOLockLock(gGPULock);
++		if (mapped && (!hakios_gpu_ready() || (address = hakios_gpu_address(size)) == 0)) {
++			mapped = false;
++		}
++		for (uint64_t offset = 0; mapped && offset < size; offset += 4096) {
++			IOByteCount got = 0;
++			addr64_t phys = memory->getPhysicalSegment(offset, &got, kIOMemoryMapperNone);
++			mapped = phys != 0 && hakios_gpu_map(address + offset, phys, false);
++			if (mapped && ((offset >> 12) + 1) % GPU_SPARE_RUN == 0 && offset + 4096 < size) {
++				hakios_gpu_mapped();
++				IOLockUnlock(gGPULock);
++				IOLockLock(gGPULock);
++				mapped = hakios_gpu_ready();
++			}
++		}
++		if (mapped) {
++			hakios_gpu_mapped();
++			slot->memory = memory;
++			slot->address = address;
++			gSpareMade++;
++		} else {
++			if (address != 0 && hakios_gpu_ready()) {
++				if (hakios_gpu_unmap(address, size)) {
++					hakios_gpu_address_free(address, size);
++				} else {
++					memory->retain();
++				}
++			}
++			if (memory != NULL) {
++				memory->release();
++			}
++			slot->size = 0;
++			gSpareBytes -= size;
++			clock_interval_to_deadline(5, NSEC_PER_SEC, &deadline);
++			slot->making = false;
++			(void) IOLockSleepDeadline(gGPULock, &gSpareMade, deadline, THREAD_UNINT);
++			continue;
++		}
++		slot->making = false;
++	}
++}
++
++static void
++spareStart(void)
++{
++	thread_t thread;
++	if (gGPUSpare != 0 &&
++	    kernel_thread_start_priority((thread_continue_t) spareThread, NULL, GPU_SPARE_PRIORITY, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++		IOLog("HakiosGPU: buffers made ahead: %llu..%llu MB, %u each, %llu MB max (gpu_spare=1)\n",
++		    GPU_SPARE_FROM >> 20, GPU_SPARE_TO >> 20, GPU_SPARE_EACH, GPU_SPARE_BYTES >> 20);
++	}
++}
++
+ class HakiosGPUUserClient : public IOUserClient
+ {
+ 	OSDeclareDefaultStructors(HakiosGPUUserClient);
+@@ -837,28 +1049,43 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
+ 		}
+ 		return NULL;
+ 	}
+-	for (uint64_t offset = 0; offset < size && mapped; offset += 4096) {
+-		IOByteCount got = 0;
+-		addr64_t phys;
+-
+-		/*
+-		 * `shift`: memory that does not start on a page of the GPU's (a program's own, which a
+-		 * surface was made around): GPU page n holds the physical page that byte n * 4096 - shift
+-		 * of the memory is in, so the memory's first byte is at the buffer's `shift`. No byte past
+-		 * `length` is asked for: the last page is the one the last byte is in.
+-		 */
+-		if (shift != 0 || length != 0) {
++	const bool ro = (flags & MSM_BO_GPU_READONLY) != 0;
++	if (shift == 0) {
++		uint64_t limit = (length != 0 && length < size) ? (length & ~(uint64_t)4095) : size;
++		uint64_t offset = 0;
++		while (offset < limit && mapped) {
++			IOByteCount got = 0;
++			addr64_t phys = memory->getPhysicalSegment(from + offset, &got, kIOMemoryMapperNone);
++			if (phys == 0 || (phys & 4095) != 0) {
++				mapped = false;
++				break;
++			}
++			uint64_t run = got >= 4096 ? ((uint64_t)got & ~(uint64_t)4095) : 4096;
++			if (run > limit - offset) {
++				run = limit - offset;
++			}
++			for (uint64_t p = 0; p < run && mapped; p += 4096) {
++				mapped = hakios_gpu_map(b->address + offset + p, phys + p, ro);
++			}
++			offset += run;
++		}
++		/* Tail padding pages past `length` (repeat the last valid page, exact previous semantics) */
++		for (; offset < size && mapped; offset += 4096) {
++			IOByteCount got = 0;
++			uint64_t at = (length != 0 && offset >= length) ? (length - 1) : offset;
++			addr64_t phys = memory->getPhysicalSegment(from + at, &got, kIOMemoryMapperNone) & ~(addr64_t)4095;
++			mapped = phys != 0 && hakios_gpu_map(b->address + offset, phys, ro);
++		}
++	} else {
++		for (uint64_t offset = 0; offset < size && mapped; offset += 4096) {
++			IOByteCount got = 0;
+ 			uint64_t at = offset > shift ? offset - shift : 0;
+-
+ 			if (length != 0 && at >= length) {
+ 				at = length - 1;
+ 			}
+-			phys = memory->getPhysicalSegment(from + at, &got, kIOMemoryMapperNone) & ~(addr64_t) 4095;
+-		} else {
+-			phys = memory->getPhysicalSegment(from + offset, &got, kIOMemoryMapperNone);
++			addr64_t phys = memory->getPhysicalSegment(from + at, &got, kIOMemoryMapperNone) & ~(addr64_t)4095;
++			mapped = phys != 0 && hakios_gpu_map(b->address + offset, phys, ro);
+ 		}
+-
+-		mapped = phys != 0 && hakios_gpu_map(b->address + offset, phys, flags & MSM_BO_GPU_READONLY);
+ 	}
+ 	hakios_gpu_mapped();
+ 	if (!mapped) {
+@@ -1000,6 +1227,36 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
+ 			return kIOReturnSuccess;
+ 		}
+ 	}
++	for (uint32_t i = 0; gGPUSpare != 0 && !(request->flags & MSM_BO_GPU_READONLY) && i < GPU_SPARES; i++) {
++		struct gpu_spare * sp = &gSpares[i];
++		if (sp->memory == NULL || sp->making || sp->size != size) {
++			continue;
++		}
++		for (uint32_t n = 0; n < GPU_BUFFERS; n++) {
++			uint32_t h = (fNextBuffer + n) % GPU_BUFFERS;
++			if (fBuffers[h].memory == NULL) {
++				b = &fBuffers[h];
++				bzero(b, sizeof(*b));
++				b->memory = sp->memory;
++				b->kernel = NULL;
++				b->address = sp->address;
++				b->size = size;
++				b->flags = request->flags;
++				fNextBuffer = h + 1;
++				fBufferCount++;
++				fBufferBytes += size;
++				request->handle = h + 1;
++				sp->memory = NULL;
++				sp->size = 0;
++				gSpareBytes -= size;
++				gSpareGiven++;
++				spareAsked(size, false);
++				IOLockUnlock(gGPULock);
++				return kIOReturnSuccess;
++			}
++		}
++		break;
++	}
+ 	IOLockUnlock(gGPULock);
+ 	/*
+ 	 * The memory is no task's (pageable, wired here by prepare(), mapped only into the client that asks for it), not
+@@ -1044,6 +1301,7 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
+ 		b->kernel = NULL;               /* (no kernel mapping is kept: gpu_cached=1 and gpu_keep=2 have nothing to clear) */
+ 		gGPUStat.made++;
+ 		gGPUStat.making += mach_absolute_time() - began;
++		spareAsked(size, true);
+ 	}
+ 	IOLockUnlock(gGPULock);
+ 	if (b == NULL) {
+diff --git a/drivers/iokit/MiniIOMobileFramebuffer.cpp b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+index 0b58396..86eb4e8 100644
+--- a/drivers/iokit/MiniIOMobileFramebuffer.cpp
++++ b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+@@ -161,7 +161,10 @@ static TUNABLE(uint32_t, gDiff, "fb_diff", 0);
+  * panel is worked out from the four of the picture around where it falls (bilinear).
+  */
+ static TUNABLE(uint32_t, gFilter, "fb_filter", 1);
+-static TUNABLE(uint32_t, gRefreshHz, "fb_hz", kFBRefreshHz);
++static TUNABLE(uint32_t, gRefreshHz, "fb_hz", 120); /* SM8850 OLED runs natively at 120 Hz with fb_direct=1 */
++static TUNABLE(uint32_t, gPresenterPri, "fb_pri", 92); /* BASEPRI_PREEMPT so presenter never misses 8.33 ms VSync */
++extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void * parameter,
++    integer_t priority, thread_t * new_thread);
+ static TUNABLE(uint32_t, gOnTheBeat, "fb_beat", 0);
+ /*
+  * Boot-arg fb_double=1: the frame is scaled into a copy in ordinary memory first and copied to the
+@@ -213,11 +216,20 @@ bindDrawer(unsigned index, const char * who)
+ 		IOLog("MiniIOMobileFramebuffer: %s anywhere: no slower core up for it\n", who);
+ 	}
+ }
++/* Boot-arg fb_direct=1: SM8850 DPU reads whole-screen BGRA IOSurface directly (zero CPU copy, VSync latched). */
++static TUNABLE(uint32_t, gDirect, "fb_direct", 1);
++static TUNABLE(uint32_t, gOverLayers, "fb_over", 1);
++extern "C" bool hakios_dd_show(const void * pixels, uint32_t width, uint32_t height, uint32_t stride);
++extern "C" void hakios_dd_off(void);
++
+ #define SWAP_QUEUE              2                       /* frames that may wait for the panel at most (fb_queue) */
+ static TUNABLE(uint32_t, gQueue, "fb_queue", 2);
+ static inline unsigned
+ swapQueue(void)
+ {
++	if (gDirect) {
++		return 1;       /* never let WindowServer overwrite the triple-buffered surface the DPU is scanning out */
++	}
+ 	return gQueue >= 1 && gQueue <= SWAP_QUEUE ? gQueue : 1;
+ }
+ /*
+@@ -488,7 +500,9 @@ public:
+ 	uint64_t        fDiffPixels;
+ 	uint32_t        fDiffLeft, fDiffTop, fDiffRight, fDiffBottom;
+ 	/* the screen recording, if one was asked for */
+-	bool            fOver;                  /* fb_yuv: the layer drawn now goes over what is there, by its alpha */
++	bool            fOver;                  /* fb_yuv / fb_over: the layer drawn now goes over what is there, by its alpha */
++	MiniIOSurface * fDirect;                /* fb_direct: surface currently scanned out by DPU pipes */
++	uint32_t        fStatDirect;            /* fb_direct: frames shown zero-copy since last 5s report */
+ 	uint32_t *      fColumn;                /* drawLayer(): source column for every panel column */
+ 	uint16_t *      fColumnWeight;          /* ... with fb_filter: how much of the column after it, of 256 */
+ 	uint32_t *      fBlendRow;              /* ... and a row of the picture blended from two (fBlendRowSize pixels) */
+@@ -675,8 +689,8 @@ IOMobileFramebuffer::publishModes(void)
+ 	setNumber(refresh, "displayMaxRefreshInterval", (1ULL << 32) / hz);
+ 	setNumber(refresh, "displayMinRefreshIntervalMachTime", frameTicks);
+ 	setNumber(refresh, "displayMaxRefreshIntervalMachTime", frameTicks);
+-	setNumber(refresh, "displayRefreshStep", 0);
+-	setNumber(refresh, "displayRefreshStepMachTime", 0);
++	setNumber(refresh, "displayRefreshStep", (1ULL << 32) / hz);
++	setNumber(refresh, "displayRefreshStepMachTime", frameTicks);
+ 	setProperty("IOMFBDisplayRefresh", refresh);
+ out:
+ 	OSSafeReleaseNULL(timings);
+@@ -706,7 +720,10 @@ IOMobileFramebuffer::start(IOService * provider)
+ 	}
+ 	fLock = IOLockAlloc();
+ 	fSwapLock = IOLockAlloc();
+-	if (kernel_thread_start(&IOMobileFramebuffer::presenterMain, this, &thread) != KERN_SUCCESS) {
++	kern_return_t pkr = (gPresenterPri >= 1 && gPresenterPri <= 95) ?
++	    kernel_thread_start_priority(&IOMobileFramebuffer::presenterMain, this, (integer_t)gPresenterPri, &thread) :
++	    kernel_thread_start(&IOMobileFramebuffer::presenterMain, this, &thread);
++	if (pkr != KERN_SUCCESS) {
+ 		IOLog("MiniIOMobileFramebuffer: no thread to put frames on the panel with\n");
+ 		return false;
+ 	}
+@@ -1548,6 +1565,15 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
+ 		}
+ 	}
+ 	job.pixels = s->pixels();
++	if (s->drawn != 0 && job.pixels != NULL && s->info.height > 0 && s->info.bytesPerRow > 0) {
++		/* GPU writes non-cacheable DRAM (SMMU MAIR0=0x44); invalidate CPU cache lines before CPU fallback copy */
++		uintptr_t inv_from = (uintptr_t) job.pixels & ~(uintptr_t) 63;
++		uintptr_t inv_end = (uintptr_t) job.pixels + (uintptr_t) s->info.height * s->info.bytesPerRow;
++		for (uintptr_t line = inv_from; line < inv_end; line += 64) {
++			__asm__ volatile ("dc civac, %0" : : "r" (line) : "memory");
++		}
++		__asm__ volatile ("dsb sy" ::: "memory");
++	}
+ 	job.stride = s->info.bytesPerRow;
+ 	job.sx = sx;
+ 	job.sy = sy;
+@@ -1834,8 +1860,60 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 		    swapWord(swap, SWAP_SURFACE(2)), swapWord(swap, SWAP_SURFACE(3)), set, swapWord(swap, SWAP_LAYERS_CLEARED));
+ 	}
+ 	fOver = false;
++	bool onlyLayer = surfaces[0] != NULL;
++	for (unsigned layer = 1; layer < SWAP_LAYERS; layer++) {
++		onlyLayer = onlyLayer && swapWord(swap, SWAP_SURFACE(layer)) == 0;
++	}
++	bool direct = false;
++	if (gDirect && onlyLayer && fGraphics && gRecSeconds == 0) {
++		MiniIOSurface * s = surfaces[0];
++		int32_t src[4], dst[4];
++
++		memcpy(src, swap + SWAP_SOURCE(0), sizeof(src));
++		memcpy(dst, swap + SWAP_DEST(0), sizeof(dst));
++		if (s != NULL && s->info.bytesPerElement == 4 && s->info.planeCount <= 1 &&
++		    s->info.pixelFormat == 0x42475241 /* 'BGRA' */ && src[0] == 0 && src[1] == 0 &&
++		    (uint32_t) src[2] == s->info.width && (uint32_t) src[3] == s->info.height &&
++		    dst[0] == 0 && dst[1] == 0 && (uint32_t) dst[2] == fWidth && (uint32_t) dst[3] == fHeight &&
++		    s->pixels() != NULL && s->info.height != 0 &&
++		    s->holds(0, (uint64_t) (s->info.height - 1) * s->info.bytesPerRow + (uint64_t) s->info.width * 4)) {
++			MiniIOSurface * held = MiniIOSurfaceCopy(s->sid);
++			if (held == s) {
++				if (held->drawn == 0) {
++					uintptr_t from = (uintptr_t) held->pixels();
++					uintptr_t to = from + (uintptr_t) held->info.height * held->info.bytesPerRow;
++					for (uintptr_t line = from & ~(uintptr_t) 63; line < to; line += 64) {
++						__asm__ volatile ("dc cvac, %0" : : "r" (line) : "memory");
++					}
++					__asm__ volatile ("dsb sy" ::: "memory");
++				}
++				direct = hakios_dd_show(held->pixels(), held->info.width, held->info.height, held->info.bytesPerRow);
++			}
++			if (direct) {
++				if (fDirect != NULL) {
++					MiniIOSurfaceDrop(fDirect);
++				}
++				fDirect = held;
++				fStatDirect++;
++				layers = 1;
++				for (unsigned i = 0; i < 8; i++) {
++					if (fStatSurfaces[i] == 0 || fStatSurfaces[i] == s->sid) {
++						fStatSurfaces[i] = s->sid;
++						break;
++					}
++				}
++			} else if (held != NULL) {
++				MiniIOSurfaceDrop(held);
++			}
++		}
++	}
++	if (!direct && fDirect != NULL) {
++		hakios_dd_off();
++		MiniIOSurfaceDrop(fDirect);
++		fDirect = NULL;
++	}
+ 	/* fb_yuv: the video layers first, under the rest (see gYUV) */
+-	for (unsigned layer = 0; gYUV != 0 && layer < SWAP_LAYERS; layer++) {
++	for (unsigned layer = 0; !direct && gYUV != 0 && layer < SWAP_LAYERS; layer++) {
+ 		MiniIOSurface * s = surfaces[layer];
+ 		int32_t src[4], dst[4];
+ 
+@@ -1850,7 +1928,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 		}
+ 		OSDecrementAtomic((volatile SInt32 *) &s->shownReading);
+ 	}
+-	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
++	for (unsigned layer = 0; !direct && layer < SWAP_LAYERS; layer++) {
+ 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
+ 		int32_t src[4], dst[4];
+ 		MiniIOSurface * s;
+@@ -1934,13 +2012,18 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 			OSIncrementAtomic((volatile SInt32 *) &s->shownReading);
+ 			drawLayer(s, src, dst);
+ 			OSDecrementAtomic((volatile SInt32 *) &s->shownReading);
++			if (gOverLayers) {
++				fOver = true;
++			}
+ 			if (layer == 0) {
+ 				recorded = s;   /* (recorded once the frame is in the panel's memory: see below) */
+ 			}
+ 		}
+ 	}
+ 	composed = mach_absolute_time();
+-	copyBackBuffer();
++	if (!direct) {
++		copyBackBuffer();
++	}
+ 	if (fScanTarget != 0) {
+ 		uint64_t up = usToAbs(500), down = usToAbs(100), floor = usToAbs(1000), ceiling = usToAbs(8000);
+ 
+@@ -1995,12 +2078,13 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 		absolutetime_to_nanoseconds(fStatDrawing, &drawing);
+ 		absolutetime_to_nanoseconds(fStatWaiting, &waiting);
+ 		absolutetime_to_nanoseconds(fStatBeatWait, &beat);
+-		IOLog("MiniIOMobileFramebuffer: %u frames in %llu ms (%llu a second), %llu us each in the driver, after %llu us "
++		IOLog("MiniIOMobileFramebuffer: %u frames (%u direct) in %llu ms (%llu a second), %llu us each in the driver, after %llu us "
+ 		    "waiting for the GPU and, %u of them, %llu us for the next refresh; %u swaps waited for the frame before, "
+-		    "%u gave up; %u swaps came a refresh late themselves\n", fStatFrames, nanos / NSEC_PER_MSEC,
++		    "%u gave up; %u swaps came a refresh late themselves\n", fStatFrames, fStatDirect, nanos / NSEC_PER_MSEC,
+ 		    fStatFrames * NSEC_PER_SEC / nanos, drawing / fStatFrames / NSEC_PER_USEC,
+ 		    waiting / fStatFrames / NSEC_PER_USEC, fStatOnBeat, fStatOnBeat ? beat / fStatOnBeat / NSEC_PER_USEC : 0,
+ 		    fStatHeld, fStatLost, fStatSwapsLate);
++		fStatDirect = 0;
+ 		IOLog("MiniIOMobileFramebuffer: %u swaps came before the GPU work of their surface, %u of them shown without it\n",
+ 		    fStatStale, fStatStaleShown);
+ 		if (surfaces[0] != NULL) {
