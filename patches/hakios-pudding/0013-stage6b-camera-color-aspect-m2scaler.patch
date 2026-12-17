@@ -1,0 +1,2317 @@
+diff --git a/arch/arm64/boot/src/run.c b/arch/arm64/boot/src/run.c
+index c854020..dce361d 100644
+--- a/arch/arm64/boot/src/run.c
++++ b/arch/arm64/boot/src/run.c
+@@ -658,6 +658,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	if (camera_requested) {
+ 		dt_begin(&w, "isp");
+ 		dt_prop_u32(&w, "camera-rear", 1);
++		dt_prop_u32(&w, "camera-front", 1);
+ 		dt_end(&w);
+ 	}
+ 	dt_begin(&w, "gic");
+diff --git a/components/camera/src/camera_device.c b/components/camera/src/camera_device.c
+index f6c74ba..260d0c0 100644
+--- a/components/camera/src/camera_device.c
++++ b/components/camera/src/camera_device.c
+@@ -1998,23 +1998,10 @@ device_request_streams(CMBaseObjectRef o, CFArrayRef streams, CFDictionaryRef op
+ 		}
+ 	}
+ 	/*
+-	 * Requesting a stream is this device's cue to begin producing: mediaserverd's capture graph
+-	 * configures the stream (it installs the PrimaryScaler PixelBufferHandler) and then reserves the
+-	 * streams through here, but it never calls the FigCaptureStream start method, so start the stream's
+-	 * frame worker from the reservation. stream_start is idempotent (it no-ops when already running),
+-	 * and relinquish does not stop the worker, so the reservation thrash does not tear it down.
++	 * Control alone starts no frames on iOS 26: building the camera list, CMCapture takes control of
++	 * every stream in turn ([Back, Front]) to read its properties. Starting workers here left the front
++	 * camera running at boot and raced with Back Camera startup; iOS 26 always calls stream_start().
+ 	 */
+-	if (streams != NULL) {
+-		CFIndex n = CFArrayGetCount(streams);
+-
+-		for (CFIndex i = 0; i < n; i++) {
+-			CMBaseObjectRef st = (CMBaseObjectRef)CFArrayGetValueAtIndex(streams, i);
+-
+-			if (st != NULL) {
+-				(void)stream_begin(st, false);
+-			}
+-		}
+-	}
+ 	return 0;
+ }
+ 
+@@ -2028,6 +2015,17 @@ device_relinquish_streams(CMBaseObjectRef o, CFArrayRef streams, CFDictionaryRef
+ 	} else if (relinquishes % 1000 == 0) {
+ 		say("device: streams given back %u times", relinquishes);
+ 	}
++	if (streams != NULL) {
++		CFIndex n = CFArrayGetCount(streams);
++
++		for (CFIndex i = 0; i < n; i++) {
++			CMBaseObjectRef st = (CMBaseObjectRef)CFArrayGetValueAtIndex(streams, i);
++
++			if (st != NULL) {
++				(void)stream_stop(st);
++			}
++		}
++	}
+ 	return 0;
+ }
+ 
+diff --git a/components/camera/src/inject_capture.c b/components/camera/src/inject_capture.c
+index 495e2ba..da69124 100644
+--- a/components/camera/src/inject_capture.c
++++ b/components/camera/src/inject_capture.c
+@@ -37,6 +37,7 @@
+  */
+ #include <CoreFoundation/CoreFoundation.h>
+ #include <CoreMedia/CoreMedia.h>
++#include <CoreVideo/CoreVideo.h>
+ #include <dlfcn.h>
+ #include <fcntl.h>
+ #include <mach-o/dyld.h>
+@@ -307,6 +308,20 @@ vendor_factory(Class self, SEL selector, void *create)
+ 	return original_factory(self, selector, create);
+ }
+ 
++typedef id (*shared_vendor_fn)(Class, SEL);
++static shared_vendor_fn original_shared_vendor;
++
++/* +[BWFigCaptureDeviceVendor sharedCaptureDeviceVendor]: route through our factory when camera is present */
++static id
++shared_vendor(Class self, SEL selector)
++{
++	if (camera && original_factory != NULL) {
++		return vendor_factory(self, sel_registerName("sharedCaptureDeviceVendorWithDefaultDeviceCreateFunction:"),
++		    (void *)hakios_camera_device_create);
++	}
++	return original_shared_vendor(self, selector);
++}
++
+ /*
+  * Video stabilization, of which this hardware has none: the capture graph's VIS pipeline needs the ISP's
+  * processing session, and without it the graph is torn down -- the preview too. 0 is "none", in the
+@@ -383,6 +398,95 @@ fusion_scheme(id self, SEL selector)
+ 	return asked > 2 ? 2 : asked;
+ }
+ 
++typedef void (*int_setter)(id, SEL, int);
++static int_getter original_sink_scheme, original_deferred_scheme;
++static int_setter original_set_sink_scheme, original_set_deferred_scheme;
++
++static int
++cap_scheme(int asked)
++{
++	static bool said;
++
++	if (asked > 2 && !said) {
++		said = true;
++		say("hakios: cameracaptured: iOS 26 noise reduction and fusion scheme %d capped to 2 (GNR)\n", asked);
++	}
++	return asked > 2 ? 2 : asked;
++}
++
++static int
++sink_fusion_scheme(id self, SEL selector)
++{
++	return cap_scheme(original_sink_scheme(self, selector));
++}
++
++static void
++set_sink_fusion_scheme(id self, SEL selector, int scheme)
++{
++	original_set_sink_scheme(self, selector, cap_scheme(scheme));
++}
++
++static int
++deferred_fusion_scheme(id self, SEL selector)
++{
++	return cap_scheme(original_deferred_scheme(self, selector));
++}
++
++static void
++set_deferred_fusion_scheme(id self, SEL selector, int scheme)
++{
++	original_set_deferred_scheme(self, selector, cap_scheme(scheme));
++}
++
++/*
++ * Align CMCapture platform compression capability flags when CoreVideo lacks Apple compressed
++ * pixel formats ('&xf2'), so BWPixelBufferPool negotiates uncompressed formats instead of -6680.
++ */
++static int
++clear_cmcapture_compression_flag(const char *sym)
++{
++	typedef uint8_t (*cap_fn_t)(void);
++	void *raw = dlsym(RTLD_DEFAULT, sym);
++	if (raw == NULL) {
++		return -1;
++	}
++	cap_fn_t fn = (cap_fn_t)raw;
++	if (fn() == 0) {
++		return 0;
++	}
++	uintptr_t pc = ((uintptr_t)raw & 0x0000ffffffffffffULL) + 0x10u;
++	const uint32_t *insns = (const uint32_t *)pc;
++	uint32_t i_adrp = insns[0], i_ldrb = insns[1], i_ret = insns[2];
++	if ((i_adrp & 0x9f00001fu) != 0x90000008u ||
++	    (i_ldrb & 0xffc003ffu) != 0x39400100u ||
++	    i_ret != 0xd65f03c0u) {
++		return -2;
++	}
++	int64_t imm21 = (int64_t)((((i_adrp >> 5) & 0x7ffffu) << 2) | ((i_adrp >> 29) & 0x3u));
++	imm21 = (imm21 << 43) >> 43;
++	uint32_t imm12 = (i_ldrb >> 10) & 0xfffu;
++	uintptr_t addr = (pc & ~(uintptr_t)0xfffu) + (uintptr_t)((uint64_t)imm21 << 12) + imm12;
++	*(volatile uint8_t *)addr = 0;
++	return fn() == 0 ? 1 : -3;
++}
++
++static void
++align_cmcapture_compression_caps(void)
++{
++	CFDictionaryRef d10 = CVPixelFormatDescriptionCreateWithPixelFormatType(
++	    kCFAllocatorDefault, 0x26786632u /* '&xf2' */);
++	if (d10 != NULL) {
++		CFRelease(d10);
++		return;
++	}
++	int r_univ = clear_cmcapture_compression_flag("FigCapturePlatformSupportsUniversalCompression");
++	int r_lossy = clear_cmcapture_compression_flag("FigCapturePlatformSupportsUniversalLossyCompression");
++	int r_h16 = clear_cmcapture_compression_flag("FigCapturePlatformSupportsHTPC16x8Compression");
++	int r_h32 = clear_cmcapture_compression_flag("FigCapturePlatformSupportsHTPC32x4Compression");
++	say("hakios: cameracaptured: compression caps aligned (univ=%d lossy=%d htpc16=%d htpc32=%d)\n",
++	    r_univ, r_lossy, r_h16, r_h32);
++}
++
+ /*
+  * N104's formats give their photographs as packed 10-bit buffers ('pf20', "UsesPacked10BitFirmwareStillImage
+  * OutputPixelFormat"), which the camera's ISP here does not write (camera_device.c: 420f, 420v, BGRA): the
+@@ -508,6 +612,9 @@ camera_init(void)
+ 		return;
+ 	}
+ 	original_factory = (factory_fn)was;
++	if (replace_class_method("BWFigCaptureDeviceVendor", "sharedCaptureDeviceVendor", "@@:", (IMP)shared_vendor, &was)) {
++		original_shared_vendor = (shared_vendor_fn)was;
++	}
+ 	replace("FigVideoCaptureConnectionConfiguration", "videoStabilizationMethod", "i@:", (IMP)no_stabilization, NULL);
+ 	replace("FigVideoCaptureConnectionConfiguration", "videoStabilizationType", "i@:", (IMP)no_stabilization, NULL);
+ 	if (replace("BWAudioSourceNode", "start:", "B@:^@", (IMP)audio_source_start, &was)) {
+@@ -516,9 +623,26 @@ camera_init(void)
+ 	if (replace("FigCaptureStillImageSettings", "qualityPrioritization", "i@:", (IMP)quality_prioritization, &was)) {
+ 		original_quality = (int_getter)was;
+ 	}
+-	if (replace("FigCaptureSourceAttributes", "stillImageNoiseReductionAndFusionScheme", "i@:", (IMP)fusion_scheme, &was)) {
++	if (objc_getClass("FigCaptureSourceAttributes") != NULL &&
++	    replace("FigCaptureSourceAttributes", "stillImageNoiseReductionAndFusionScheme", "i@:", (IMP)fusion_scheme, &was)) {
+ 		original_scheme = (int_getter)was;
+ 	}
++	if (replace("FigCaptureBaseStillImageSinkPipelineConfiguration", "noiseReductionAndFusionScheme", "i@:",
++	    (IMP)sink_fusion_scheme, &was)) {
++		original_sink_scheme = (int_getter)was;
++	}
++	if (replace("FigCaptureBaseStillImageSinkPipelineConfiguration", "setNoiseReductionAndFusionScheme:", "v@:i",
++	    (IMP)set_sink_fusion_scheme, &was)) {
++		original_set_sink_scheme = (int_setter)was;
++	}
++	if (replace("BWDeferredPipelineParameters", "noiseReductionAndFusionScheme", "i@:",
++	    (IMP)deferred_fusion_scheme, &was)) {
++		original_deferred_scheme = (int_getter)was;
++	}
++	if (replace("BWDeferredPipelineParameters", "setNoiseReductionAndFusionScheme:", "v@:i",
++	    (IMP)set_deferred_fusion_scheme, &was)) {
++		original_set_deferred_scheme = (int_setter)was;
++	}
+ 	replace("FigCaptureSourceVideoFormat", "usesPacked10BitFirmwareStillImageOutputPixelFormat", "B@:",
+ 	    (IMP)no_packed_stills, NULL);
+ 	replace("FigCaptureSourceVideoFormat", "isHDRSupported", "B@:", (IMP)no_hdr, NULL);
+@@ -568,16 +692,217 @@ stitcher_set_rotation(id self, SEL sel, int degrees)
+ 	original_stitcher_rotation(self, sel, degrees);
+ }
+ 
++typedef void (*ptn_render_fn)(id, SEL, void *, id);
++static ptn_render_fn original_ptn_render;
++static id preview_scalers[32];
++static unsigned preview_scaler_next;
++
++static void
++track_preview_scaler(id node)
++{
++	for (unsigned i = 0; i < 32; i++) {
++		if (preview_scalers[i] == node) {
++			return;
++		}
++	}
++	preview_scalers[preview_scaler_next++ & 31u] = node;
++}
++
++static bool
++is_preview_scaler(id node)
++{
++	for (unsigned i = 0; i < 32; i++) {
++		if (preview_scalers[i] == node) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static CFMutableDictionaryRef
++make_rect_dict(double x, double y, double w, double h)
++{
++	CFMutableDictionaryRef d = CFDictionaryCreateMutable(NULL, 4, &kCFTypeDictionaryKeyCallBacks,
++	    &kCFTypeDictionaryValueCallBacks);
++	CFNumberRef nx = CFNumberCreate(NULL, kCFNumberDoubleType, &x);
++	CFNumberRef ny = CFNumberCreate(NULL, kCFNumberDoubleType, &y);
++	CFNumberRef nw = CFNumberCreate(NULL, kCFNumberDoubleType, &w);
++	CFNumberRef nh = CFNumberCreate(NULL, kCFNumberDoubleType, &h);
++
++	if (d && nx && ny && nw && nh) {
++		CFDictionarySetValue(d, CFSTR("X"), nx);
++		CFDictionarySetValue(d, CFSTR("Y"), ny);
++		CFDictionarySetValue(d, CFSTR("Width"), nw);
++		CFDictionarySetValue(d, CFSTR("Height"), nh);
++	}
++	if (nx) CFRelease(nx);
++	if (ny) CFRelease(ny);
++	if (nw) CFRelease(nw);
++	if (nh) CFRelease(nh);
++	return d;
++}
++
++static void
++set_final_crop_on_dict_holder(void *sample_buffer, CVImageBufferRef img, CFStringRef md_key, CFMutableDictionaryRef rect)
++{
++	CFTypeRef existing = CMGetAttachment((CMSampleBufferRef)sample_buffer, md_key, NULL);
++	CFMutableDictionaryRef md = NULL;
++
++	if (existing != NULL && CFGetTypeID(existing) == CFDictionaryGetTypeID()) {
++		md = CFDictionaryCreateMutableCopy(NULL, 0, (CFDictionaryRef)existing);
++	} else {
++		md = CFDictionaryCreateMutable(NULL, 2, &kCFTypeDictionaryKeyCallBacks,
++		    &kCFTypeDictionaryValueCallBacks);
++	}
++	if (md != NULL) {
++		CFDictionarySetValue(md, CFSTR("FinalCropRect"), rect);
++		CMSetAttachment((CMSampleBufferRef)sample_buffer, md_key, md, kCMAttachmentMode_ShouldPropagate);
++		CFRelease(md);
++	}
++	if (img != NULL) {
++		CFTypeRef pb_existing = CVBufferGetAttachment(img, md_key, NULL);
++		CFMutableDictionaryRef pmd = NULL;
++		if (pb_existing != NULL && CFGetTypeID(pb_existing) == CFDictionaryGetTypeID()) {
++			pmd = CFDictionaryCreateMutableCopy(NULL, 0, (CFDictionaryRef)pb_existing);
++		} else {
++			pmd = CFDictionaryCreateMutable(NULL, 2, &kCFTypeDictionaryKeyCallBacks,
++			    &kCFTypeDictionaryValueCallBacks);
++		}
++		if (pmd != NULL) {
++			CFDictionarySetValue(pmd, CFSTR("FinalCropRect"), rect);
++			CVBufferSetAttachment(img, md_key, pmd, kCVAttachmentMode_ShouldPropagate);
++			CFRelease(pmd);
++		}
++	}
++}
++
++static void
++ptn_render(id self, SEL sel, void *sample_buffer, id input)
++{
++	if (sample_buffer != NULL && is_preview_scaler(self)) {
++		static CFStringRef md_key;
++		static bool md_key_looked;
++		if (!md_key_looked) {
++			CFStringRef *sym = dlsym(RTLD_DEFAULT, "kFigCaptureSampleBufferAttachmentKey_MetadataDictionary");
++			md_key = sym != NULL ? *sym : NULL;
++			md_key_looked = true;
++		}
++		CVImageBufferRef img = CMSampleBufferGetImageBuffer((CMSampleBufferRef)sample_buffer);
++		if (md_key != NULL && img != NULL) {
++			size_t inW = CVPixelBufferGetWidth(img);
++			size_t inH = CVPixelBufferGetHeight(img);
++			unsigned long outW = ((unsigned long (*)(id, SEL))objc_msgSend)(self, sel_registerName("outputWidth"));
++			unsigned long outH = ((unsigned long (*)(id, SEL))objc_msgSend)(self, sel_registerName("outputHeight"));
++			const char *dim_src = "node";
++			if (outW == 0 || outH == 0 || outW > 16384 || outH > 16384) {
++				outW = 0; outH = 0; dim_src = "none";
++				id out = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("output"));
++				if (out != nil) {
++					static const char *const fmt_sels[] = { "liveFormat", "videoFormat", "format" };
++					for (unsigned fi = 0; fi < 3 && outW == 0; fi++) {
++						SEL fs = sel_registerName(fmt_sels[fi]);
++						if (class_respondsToSelector(object_getClass(out), fs)) {
++							id fmt = ((id (*)(id, SEL))objc_msgSend)(out, fs);
++							if (fmt != nil &&
++							    class_respondsToSelector(object_getClass(fmt), sel_registerName("width")) &&
++							    class_respondsToSelector(object_getClass(fmt), sel_registerName("height"))) {
++								unsigned long fw = ((unsigned long (*)(id, SEL))objc_msgSend)(fmt, sel_registerName("width"));
++								unsigned long fh = ((unsigned long (*)(id, SEL))objc_msgSend)(fmt, sel_registerName("height"));
++								if (fw > 0 && fh > 0 && fw <= 16384 && fh <= 16384) {
++									outW = fw; outH = fh; dim_src = fmt_sels[fi];
++								}
++							}
++						}
++					}
++					if (outW == 0 && class_respondsToSelector(object_getClass(out), sel_registerName("primaryMediaProperties"))) {
++						id mp = ((id (*)(id, SEL))objc_msgSend)(out, sel_registerName("primaryMediaProperties"));
++						if (mp != nil && class_respondsToSelector(object_getClass(mp), sel_registerName("resolvedVideoFormat"))) {
++							id fmt = ((id (*)(id, SEL))objc_msgSend)(mp, sel_registerName("resolvedVideoFormat"));
++							if (fmt != nil &&
++							    class_respondsToSelector(object_getClass(fmt), sel_registerName("width")) &&
++							    class_respondsToSelector(object_getClass(fmt), sel_registerName("height"))) {
++								unsigned long fw = ((unsigned long (*)(id, SEL))objc_msgSend)(fmt, sel_registerName("width"));
++								unsigned long fh = ((unsigned long (*)(id, SEL))objc_msgSend)(fmt, sel_registerName("height"));
++								if (fw > 0 && fh > 0 && fw <= 16384 && fh <= 16384) {
++									outW = fw; outH = fh; dim_src = "resolvedVideoFormat";
++								}
++							}
++						}
++					}
++				}
++			}
++			int rot = ((int (*)(id, SEL))objc_msgSend)(self, sel_registerName("rotationDegrees"));
++			double cx = 0.0, cy = 0.0, cw = 1.0, ch = 1.0;
++
++			if (inW > 0 && inH > 0 && outW > 0 && outH > 0 && outW <= 16384 && outH <= 16384) {
++				bool rot90 = (rot == 90 || rot == 270 || rot == -90);
++				uint64_t effW = rot90 ? (uint64_t)inH : (uint64_t)inW;
++				uint64_t effH = rot90 ? (uint64_t)inW : (uint64_t)inH;
++				uint64_t lhs = effW * (uint64_t)outH;
++				uint64_t rhs = (uint64_t)outW * effH;
++
++				if (lhs > rhs) {
++					double frac = (double)rhs / (double)lhs;
++					if (rot90) {
++						ch = frac;
++						cy = (1.0 - frac) * 0.5;
++					} else {
++						cw = frac;
++						cx = (1.0 - frac) * 0.5;
++					}
++				} else if (lhs < rhs) {
++					double frac = (double)lhs / (double)rhs;
++					if (rot90) {
++						cw = frac;
++						cx = (1.0 - frac) * 0.5;
++					} else {
++						ch = frac;
++						cy = (1.0 - frac) * 0.5;
++					}
++				}
++			}
++
++			static size_t last_inW, last_inH;
++			static unsigned long last_outW, last_outH;
++			static int last_rot = -1;
++			if (inW != last_inW || inH != last_inH || outW != last_outW || outH != last_outH || rot != last_rot) {
++				last_inW = inW; last_inH = inH; last_outW = outW; last_outH = outH; last_rot = rot;
++				say("hakios: cameracaptured: Preview Scaler %zux%zu -> %lux%lu [%s] (rot=%d) FinalCropRect=(%.3f,%.3f %.3fx%.3f)\n",
++				    inW, inH, outW, outH, dim_src, rot, cx, cy, cw, ch);
++			}
++
++			CFMutableDictionaryRef rect = make_rect_dict(cx, cy, cw, ch);
++			if (rect != NULL) {
++				set_final_crop_on_dict_holder(sample_buffer, img, md_key, rect);
++				CFRelease(rect);
++			}
++		}
++	}
++	original_ptn_render(self, sel, sample_buffer, input);
++}
++
+ static void
+ set_crop_mode(id self, SEL sel, int mode)
+ {
+ 	static int told;
++	int effective_mode = mode;
+ 
+-	if (mode == 1 && !told) {
+-		told = 1;
+-		say("hakios: cameracaptured: a pixel transfer's crop mode 1 (the buffer's FinalCropRect) taken as 0\n");
++	if (mode == 1) {
++		if (original_ptn_render != NULL) {
++			track_preview_scaler(self);
++			if (!told) {
++				told = 1;
++				say("hakios: cameracaptured: Preview Scaler keeps cropMode 1 with aspect-preserving FinalCropRect\n");
++			}
++		} else {
++			effective_mode = 0;
++			if (!told) {
++				told = 1;
++				say("hakios: cameracaptured: a pixel transfer's crop mode 1 taken as 0 (render hook absent)\n");
++			}
++		}
+ 	}
+-	original_set_crop_mode(self, sel, mode == 1 ? 0 : mode);
++	original_set_crop_mode(self, sel, effective_mode);
+ 	if (mode == 1) {
+ 		SEL rotate = sel_registerName("setRotationDegrees:");
+ 		int degrees = stitcher_rotation >= 0 ? stitcher_rotation : 90;
+@@ -595,7 +920,7 @@ set_crop_mode(id self, SEL sel, int mode)
+ static void
+ preview_path(void)
+ {
+-	IMP crop, rotation;
++	IMP crop, rotation, render;
+ 
+ 	if (replace("BWPreviewStitcherNode", "setRotationDegrees:", "v@:i", (IMP)stitcher_set_rotation, &rotation)) {
+ 		original_stitcher_rotation = (rotation_fn)rotation;
+@@ -604,22 +929,24 @@ preview_path(void)
+ 	if (replace("BWPixelTransferNode", "setCropMode:", "v@:i", (IMP)set_crop_mode, &crop)) {
+ 		original_set_crop_mode = (crop_mode_fn)crop;
+ 	}
++
++	if (replace("BWPixelTransferNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)ptn_render, &render)) {
++		original_ptn_render = (ptn_render_fn)render;
++	}
+ }
+ 
+-/* CMCapture may come after this library: the methods are replaced once its classes are there */
++/* CMCapture may come after this library: hook flashlight and camera independently (iOS 26.6.2 lacks FigFlashlightLocal) */
+ static void
+ image_added(__unused const struct mach_header *header, __unused intptr_t slide)
+ {
+-	static bool done;
++	static bool flashlight_done, camera_done;
+ 
+-	if (done || objc_getClass("FigFlashlightLocal") == NULL || objc_getClass("BWFigCaptureDeviceVendor") == NULL) {
+-		return;
+-	}
+-	done = true;
+-	if (torch >= 0) {
++	if (!flashlight_done && torch >= 0 && objc_getClass("FigFlashlightLocal") != NULL) {
++		flashlight_done = true;
+ 		flashlight_init();
+ 	}
+-	if (camera) {
++	if (!camera_done && camera && objc_getClass("BWFigCaptureDeviceVendor") != NULL) {
++		camera_done = true;
+ 		camera_init();
+ 	}
+ }
+@@ -632,5 +959,17 @@ capture_init(void)
+ 	if (torch < 0 && !camera) {
+ 		return;                 /* neither a flashlight (torch=3) nor a camera (cam=5) in the kernel: Apple's code */
+ 	}
++	if (camera) {
++		unlink("/private/var/mobile/Library/Preferences/com.apple.cameracapture.volatile.plist");
++		unlink("/private/var/root/Library/Preferences/com.apple.cameracapture.volatile.plist");
++		unlink("/private/var/preferences/com.apple.cameracapture.volatile.plist");
++		CFPreferencesSetValue(CFSTR("CaptureSourceInfo"), NULL, CFSTR("com.apple.cameracapture.volatile"),
++		    kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
++		CFPreferencesSynchronize(CFSTR("com.apple.cameracapture.volatile"),
++		    kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
++		(void)dlopen("/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture", RTLD_LAZY | RTLD_GLOBAL);
++		align_cmcapture_compression_caps();
++	}
++	image_added(NULL, 0);
+ 	_dyld_register_func_for_add_image(image_added);
+ }
+diff --git a/components/camera/tools/camsensor.py b/components/camera/tools/camsensor.py
+index 429e48c..14c3418 100755
+--- a/components/camera/tools/camsensor.py
++++ b/components/camera/tools/camsensor.py
+@@ -113,7 +113,7 @@ def parse_v6(data):
+         res_sid = mw[39]
+         modes.append((width, height, x, y, lanes, cphy, settle, opclk, llp, fll, int(round(fps * 1000)), dt))
+         mode_tables.append((f'res{k}', parse_regs(res_sid)))
+-        cfa.append(CFA.get(mw[7], str(mw[7])))
++        cfa.append(CFA.get(mw[1], str(mw[1])))
+ 
+     _, isid = struct.unpack_from('<2I', drv, 632)
+     iw = struct.unpack_from('<6I', sym(isid), 0)
+diff --git a/components/camera/tools/camtuning.py b/components/camera/tools/camtuning.py
+index 1571328..cf496b4 100755
+--- a/components/camera/tools/camtuning.py
++++ b/components/camera/tools/camtuning.py
+@@ -86,16 +86,110 @@ def references(syms):
+     return [(rg, bg, cct) for (rg, bg), cct in zip(points, REFERENCE_CCTS)]
+ 
+ 
++
++
++def v6_tables(data):
++    """(colour matrix tree, lens shading tree, reference lights) of a Chromatix V6.1.4 (SM8850) tuning file.
++
++    V6.1.4 sections:
++      0: hashed module headers (32 bytes: hash_lo, hash_hi, ..., pool_ref=w[5], size=w[6], id=w[7])
++      1: data pool
++      3: numbered values (12 bytes: pool_ref, size, flags), indexed directly by sid
++    Tree nodes are 28 bytes (<I2f4I: struct_size=24, from, to, child_count, child_sid, has_leaf, leaf_sid).
++    cc14_ipe_v2 (hash 0xf7e06a69/0x8aa6bd9e): 44-byte leaf with 9 CCM floats at offset +8.
++    lsc502_tfe_v2 (hash 0x3764c159/0xb26889e0): 4612-byte leaf with 4x 17x13 float grids at offsets 8, 896, 1784, 2672.
++    """
++    words = lambda at, n: struct.unpack_from('<%dI' % n, data, at)
++    sections = {kind: (at, size) for kind, at, size in (words(0xa8 + 12 * i, 3) for i in range(words(0xa4, 1)[0]))}
++    pool = sections[1][0]
++    o0, s0 = sections[0]
++    o3, s3 = sections[3]
++    num = [struct.unpack_from('<3I', data, o3 + 12 * i) for i in range(s3 // 12)]
++
++    def val(sid):
++        if sid >= len(num):
++            return b''
++        r, l, _ = num[sid]
++        return data[pool + r:pool + r + l]
++
++    def children(node):
++        b = val(node[4])
++        return [struct.unpack_from('<I2f4I', b, 28 * i) for i in range(node[3])]
++
++    def depth(node):
++        return 0 if node[3] == 0 else 1 + depth(children(node)[0])
++
++    def extract_tree(h0, h1, leaf_sz, parse_leaf, require_non_identity=False):
++        for i in range(s0 // 32):
++            w = struct.unpack_from('<8I', data, o0 + 32 * i)
++            if w[0] != h0 or w[1] != h1 or w[6] < 8 or w[5] + w[6] > len(data) - pool:
++                continue
++            hdr = data[pool + w[5]:pool + w[5] + w[6]]
++            root_sid = struct.unpack_from('<I', hdr, len(hdr) - 4)[0]
++            rb = val(root_sid)
++            if len(rb) != 28:
++                continue
++            node = struct.unpack('<I2f4I', rb)
++            if node[0] != 24:
++                continue
++            # Descend levels above (lux, cct): prefer range holding 1, else 0 (flash off), else first
++            while depth(node) > 2:
++                nodes = children(node)
++                node = next((n for n in nodes if n[1] <= 1 <= n[2]),
++                            next((n for n in nodes if n[1] <= 0 <= n[2]), nodes[0]))
++            out = []
++            ok = True
++            for lux in children(node):
++                ccts = []
++                for c in children(lux):
++                    lb = val(c[6])
++                    if len(lb) != leaf_sz:
++                        ok = False
++                        break
++                    ccts.append((c[1], c[2], parse_leaf(lb)))
++                if not ok or not ccts:
++                    ok = False
++                    break
++                out.append((lux[1], lux[2], ccts))
++            if not ok or not out:
++                continue
++            if require_non_identity:
++                if not any(abs(m[0] - 1.0) > 0.05 or abs(m[4] - 1.0) > 0.05 for _, _, rs in out for _, _, m in rs):
++                    continue
++            return out
++        sys.exit('camtuning.py: V6 module %#x/%#x not found' % (h0, h1))
++
++    ccm = extract_tree(0xf7e06a69, 0x8aa6bd9e, 44, lambda b: struct.unpack_from('<9f', b, 8), require_non_identity=True)
++    lsc = extract_tree(
++        0x3764c159, 0xb26889e0, 4612,
++        lambda b: tuple(v for off in (8, 896, 1784, 2672) for v in struct.unpack_from('<221f', b, off)),
++    )
++    for _, _, ranges in ccm:
++        for _, _, m in ranges:
++            if any(abs(sum(m[3 * r:3 * r + 3]) - 1) > 0.03 for r in range(3)):
++                sys.exit('camtuning.py: V6 CCM rows do not sum to 1')
++    for _, _, ranges in lsc:
++        for _, _, grids in ranges:
++            if any(not 0.9 <= grids[c * GRID + GRID // 2] <= 1.1 for c in range(4)):
++                sys.exit('camtuning.py: V6 LSC grid without ~1 in center')
++    return ccm, lsc, []
++
++
+ def main():
+     if len(sys.argv) < 3:
+         sys.exit(__doc__)
+     data = open(sys.argv[1], 'rb').read()
+-    if not data.startswith(b'QTI Chromatix Header') or b'Parameter Parser V3.0.1' not in data[:0x60]:
++    if not data.startswith(b'QTI Chromatix Header'):
++        sys.exit('camtuning.py: not a tuning file of the kind known here')
++    if b'Parameter Parser V6.' in data[:0x60]:
++        ccm, lsc, refs = v6_tables(data)
++    elif b'Parameter Parser V3.0.1' in data[:0x60]:
++        syms = symbols(data)
++        ccm = module(syms, 'cc13', 9)
++        lsc = module(syms, 'lsc34', 4 * GRID)
++        refs = references(syms)
++    else:
+         sys.exit('camtuning.py: not a tuning file of the kind known here')
+-    syms = symbols(data)
+-    ccm = module(syms, 'cc13', 9)
+-    lsc = module(syms, 'lsc34', 4 * GRID)
+-    refs = references(syms)
+ 
+     for what, tree in (('colour matrix', ccm), ('lens shading', lsc)):
+         for lux_from, lux_to, ranges in tree:
+diff --git a/drivers/board/camera_sm8850.c b/drivers/board/camera_sm8850.c
+index 5bb8812..891af3d 100644
+--- a/drivers/board/camera_sm8850.c
++++ b/drivers/board/camera_sm8850.c
+@@ -2780,7 +2780,7 @@ fail_buf:
+ 
+ #define CAM8850_RING_SLOTS          3u
+ #define CAM8850_SLOT_SPARE          65536u
+-#define CAM8850_IDLE_MS             1500u
++#define CAM8850_IDLE_MS             5000u
+ #define CAM8850_FRAME_TIMEOUT_MS    1500u
+ #define CAM8850_EXPOSURE_MARGIN     40u
+ #define CAM8850_GAIN_UNITY          0x100u
+@@ -2849,13 +2849,13 @@ cam8850_tab_for_slot(uint32_t slot, uint32_t *default_mode, uint32_t *bayer_out,
+ {
+ 	if (slot == CAM8850_DARWIN_FRONT_SLOT) {
+ 		if (default_mode) *default_mode = 1u;   /* OV32D40: 3264x2448@30fps full FOV */
+-		if (bayer_out) *bayer_out = 2u;         /* GBRG per vendor sensormodule */
++		if (bayer_out) *bayer_out = 3u;         /* BGGR per V6.1.4 sensormodule mw[1]=0 */
+ 		if (black_out) *black_out = 64u;
+ 		return "camera-ov32d40.tab";
+ 	}
+ 	if (slot == CAM8850_DARWIN_BACK_SLOT) {
+ 		if (default_mode) *default_mode = 1u;   /* OV50M40: 4096x3072@30fps full FOV */
+-		if (bayer_out) *bayer_out = 2u;         /* GBRG per vendor sensormodule */
++		if (bayer_out) *bayer_out = 3u;         /* BGGR per V6.1.4 sensormodule mw[1]=0 */
+ 		if (black_out) *black_out = 64u;
+ 		return "camera-ov50m40.tab";
+ 	}
+@@ -2903,6 +2903,7 @@ cam8850_ov16_exposure_write(const struct cam8850_sensor_desc *s,
+ 		}
+ 	}
+ 	ok = ok &&
++	    sensor_i2c_write8_locked(&b, s->i2c_addr_7b, 0x3840u, (uint8_t)((frame_lines >> 16) & 0xffu)) &&
+ 	    sensor_i2c_write8_locked(&b, s->i2c_addr_7b, 0x380eu, (uint8_t)((frame_lines >> 8) & 0xffu)) &&
+ 	    sensor_i2c_write8_locked(&b, s->i2c_addr_7b, 0x380fu, (uint8_t)(frame_lines & 0xffu)) &&
+ 	    sensor_i2c_write8_locked(&b, s->i2c_addr_7b, 0x3500u, (uint8_t)((lines >> 16) & 0xffu)) &&
+@@ -3066,12 +3067,27 @@ darwin_stop(const char *why)
+ 
+ 	if (!cam8850_broken && darwin_sensor_on && darwin_sensor_desc != NULL && darwin_off_e != NULL) {
+ 		(void)sensor_i2c_apply_table(darwin_sensor_desc, darwin_off_e, darwin_off_n, NULL);
++		/* Wait up to 45 ms for any in-flight frame to finish at frame boundary before halting VFE0 WM17 */
++		if (csid_running && csid_base != 0) {
++			for (unsigned w = 0; w < 45u; w++) {
++				uint32_t bd = rd(csid_base + CAM8850_CSID_BUF_DONE_STATUS);
++				uint32_t rdi = rd(csid_base + CAM8850_CSID_RDI0_IRQ_STATUS);
++				if ((bd & CAM8850_CSID_BUF_DONE_VC0) || (rdi & CAM8850_RDI0_IRQ_EOF)) {
++					wr(csid_base + CAM8850_CSID_BUF_DONE_CLEAR, CAM8850_CSID_BUF_DONE_VC0);
++					wr(csid_base + CAM8850_CSID_RDI0_IRQ_CLEAR, rdi);
++					wr(csid_base + CAM8850_CSID_IRQ_CMD, CAM8850_CSID_IRQ_CMD_CLEAR);
++					break;
++				}
++				cam8850_wait_ms(1u);
++			}
++		}
+ 	}
+ 	darwin_sensor_on = false;
+-	/* Gracefully halt RDI0 + disable VFE0 WM17 with RUP + drain active frame before gating SMMU/clocks */
++	/* Gracefully halt RDI0 + disable VFE0 WM17 with AUP+RUP + drain active frame before gating SMMU/clocks */
+ 	if (vfe_running && vfe_base != 0) {
+ 		wr(vfe_base + CAM8850_VFE0_WM17_CFG, 0u);
+ 		if (csid_base != 0) {
++			wr(csid_base + CAM8850_CSID_AUP_CMD, CAM8850_CSID_RUP_AUP_RDI0);
+ 			wr(csid_base + CAM8850_CSID_RUP_CMD, CAM8850_CSID_RUP_AUP_RDI0);
+ 			wr(csid_base + CAM8850_CSID_RUP_AUP_CMD, 1u);
+ 		}
+@@ -3100,11 +3116,88 @@ darwin_stop(const char *why)
+ 	}
+ 	smmu_ife_down();
+ 	sensor_power_down_rollback();
++	cam8850_wait_ms(10u); /* let shared BOB2/LDO rails settle cleanly before next sensor power-up */
+ 	darwin_ring_free();
+ 	say("cam8850: /dev/hakios-camera stopped (%s): done=%llu given=%llu late=%llu\n",
+ 	    why, darwin_frames_done, darwin_given, darwin_writes_late);
+ }
+ 
++static bool
++darwin_csid_vfe_arm(const struct cam8850_sensor_desc *s, uint32_t frame_incr, uint32_t initial_slot)
++{
++	/* CSID0 reset */
++	wr(csid_base + CAM8850_CSID_TOP_IRQ_CLEAR, 0x9u);
++	wr(csid_base + CAM8850_CSID_TOP_IRQ_MASK, 0x9u);
++	wr(csid_base + CAM8850_CSID_BUF_DONE_CLEAR, CAM8850_CSID_BUF_DONE_VC0);
++	wr(csid_base + CAM8850_CSID_BUF_DONE_MASK, CAM8850_CSID_BUF_DONE_VC0);
++	wr(csid_base + CAM8850_CSID_IRQ_CMD, CAM8850_CSID_IRQ_CMD_CLEAR);
++	wr(csid_base + CAM8850_CSID_RST_CFG, CAM8850_CSID_RST_MODE | CAM8850_CSID_RST_LOCATION);
++	wr(csid_base + CAM8850_CSID_RST_CMD, CAM8850_CSID_SELECT_HW_RST | CAM8850_CSID_SELECT_IRQ_RST);
++	if (!wait_mmio_bits(csid_base, CAM8850_CSID_TOP_IRQ_STATUS, 1u, 1u, 100000u)) {
++		say("cam8850: CSID0 reset timeout (darwin)\n");
++		return false;
++	}
++	wr(csid_base + CAM8850_CSID_TOP_IRQ_CLEAR, 0x9u);
++	wr(csid_base + CAM8850_CSID_IRQ_CMD, CAM8850_CSID_IRQ_CMD_CLEAR);
++
++	/* CSID0 1-based phy_sel (csiphy_idx + 1) + ECC correction + RDI0 */
++	uint32_t rx_cfg0 = (((uint32_t)s->csiphy_idx + 1u) << 20) | ((uint32_t)s->lane_assign << 4) | (s->lanes - 1u);
++	wr(csid_base + CAM8850_CSID_CSI2_RX_CFG0, rx_cfg0);
++	wr(csid_base + CAM8850_CSID_CSI2_RX_CFG1, 0x41u);
++	wr(csid_base + 0x134u, 0x00000000u);
++	wr(csid_base + 0x13cu, 0x27fff000u);
++	wr(csid_base + 0x1b8u, 0xffffffffu);
++	wr(csid_base + 0x1c8u, 0xffffffffu);
++	wr(csid_base + CAM8850_CSID_RDI0_IRQ_CLEAR, 0xffffffffu);
++	wr(csid_base + CAM8850_CSID_BUF_DONE_CLEAR, CAM8850_CSID_BUF_DONE_VC0);
++	wr(csid_base + CAM8850_CSID_IRQ_CMD, CAM8850_CSID_IRQ_CMD_CLEAR);
++	wr(csid_base + 0x1b4u, 0xffffffffu);
++	wr(csid_base + 0x1c4u, 0xffffffffu);
++	wr(csid_base + CAM8850_CSID_RDI0_IRQ_MASK, 0xffffffffu);
++	for (unsigned tries = 0; tries < 50u; tries++) {
++		wr(csid_base + CAM8850_CSID0_RDI0_CFG0, 0x002bf160u);
++		if (rd(csid_base + CAM8850_CSID0_RDI0_CFG0) == 0x002bf160u) {
++			break;
++		}
++		cam8850_wait_ms(1u);
++	}
++	wr(csid_base + CAM8850_CSID0_RDI0_CFG1, 0x8000u);
++	wr(csid_base + CAM8850_CSID0_RDI0_PIX_STORE_CFG0, 0x9u);
++	wr(csid_base + CAM8850_CSID0_RDI0_CTRL, 0u);
++	wr(csid_base + CAM8850_CSID0_RDI0_CFG0, rd(csid_base + CAM8850_CSID0_RDI0_CFG0) | (1u << 31));
++	wr(csid_base + CAM8850_CSID_RUP_CMD, CAM8850_CSID_RUP_AUP_RDI0);
++	wr(csid_base + CAM8850_CSID_RUP_AUP_CMD, 1u);
++	wr(csid_base + CAM8850_CSID0_RDI0_CTRL, 1u);
++	csid_running = true;
++
++	/* VFE0 WM 0x17 -> initial_slot (1 AUP + RUP arms next frame; each SOF issues next AUP + RUP) */
++	uint64_t iova0 = CAM8850_IOVA_BASE + (uint64_t)initial_slot * darwin_slot_bytes;
++	wr(vfe_base + CAM8850_VFE0_BUS_CGC_OVD, 0x7ffffffu);
++	wr(vfe_base + CAM8850_VFE0_BUS_TEST_BUS_CTRL, 0u);
++	wr(vfe_base + CAM8850_VFE0_WM17_FRAME_INCR, frame_incr);
++	wr(vfe_base + CAM8850_VFE0_WM17_IMAGE_CFG0, 0xffffu);
++	wr(vfe_base + CAM8850_VFE0_WM17_IMAGE_CFG2, 0xffffu);
++	wr(vfe_base + CAM8850_VFE0_WM17_PACKER_CFG, 0u);
++	wr(vfe_base + CAM8850_VFE0_WM17_IRQ_SUB_PERIOD, 0u);
++	wr(vfe_base + CAM8850_VFE0_WM17_IRQ_SUB_PATTERN, 1u);
++	wr(vfe_base + CAM8850_VFE0_WM17_FD_PERIOD, 0u);
++	wr(vfe_base + CAM8850_VFE0_WM17_FD_PATTERN, 1u);
++	wr(vfe_base + CAM8850_VFE0_WM17_MMU_PREFETCH_CFG, 1u);
++	wr(vfe_base + CAM8850_VFE0_WM17_MMU_PREFETCH_MAX, 0xffffffffu);
++	wr(vfe_base + CAM8850_VFE0_WM17_IMAGE_ADDR, (uint32_t)(iova0 >> 8));
++	wr(vfe_base + CAM8850_VFE0_WM17_CFG, CAM8850_VFE_WM_CFG_EN | CAM8850_VFE_WM_CFG_MODE_FRAME);
++	wr(csid_base + CAM8850_CSID_AUP_CMD, CAM8850_CSID_RUP_AUP_RDI0);
++	wr(csid_base + CAM8850_CSID_RUP_CMD, CAM8850_CSID_RUP_AUP_RDI0);
++	wr(csid_base + CAM8850_CSID_RUP_AUP_CMD, 1u);
++	vfe_running = true;
++
++	/* Clear any pre-stream status so Frame 1 SOF is never lost */
++	wr(csid_base + CAM8850_CSID_RDI0_IRQ_CLEAR, 0xffffffffu);
++	wr(csid_base + CAM8850_CSID_BUF_DONE_CLEAR, CAM8850_CSID_BUF_DONE_VC0);
++	wr(csid_base + CAM8850_CSID_IRQ_CMD, CAM8850_CSID_IRQ_CMD_CLEAR);
++	return true;
++}
++
+ static bool
+ darwin_start(bool fill_sentinels)
+ {
+@@ -3128,9 +3221,14 @@ darwin_start(bool fill_sentinels)
+ 		return false;
+ 	}
+ 
+-	darwin_frames_done = 0;
+-	darwin_given = 0;
++	/* Keep darwin_frames_done monotonic across restarts so a concurrent reader's darwin_given never skips new frames */
++	lck_mtx_lock(&cam8850_darwin_lock);
++	if (darwin_given > darwin_frames_done) {
++		darwin_frames_done = darwin_given;
++	}
++	darwin_given = darwin_frames_done;
+ 	darwin_writes_late = 0;
++	lck_mtx_unlock(&cam8850_darwin_lock);
+ 	fbytes = darwin_stride_aligned * m->height;
+ 	frame_incr = fbytes >> 8;
+ 
+@@ -3190,80 +3288,14 @@ darwin_start(bool fill_sentinels)
+ 		return false;
+ 	}
+ 
+-	/* CSID0 reset */
+-	wr(csid_base + CAM8850_CSID_TOP_IRQ_CLEAR, 0x9u);
+-	wr(csid_base + CAM8850_CSID_TOP_IRQ_MASK, 0x9u);
+-	wr(csid_base + CAM8850_CSID_BUF_DONE_CLEAR, CAM8850_CSID_BUF_DONE_VC0);
+-	wr(csid_base + CAM8850_CSID_BUF_DONE_MASK, CAM8850_CSID_BUF_DONE_VC0);
+-	wr(csid_base + CAM8850_CSID_IRQ_CMD, CAM8850_CSID_IRQ_CMD_CLEAR);
+-	wr(csid_base + CAM8850_CSID_RST_CFG, CAM8850_CSID_RST_MODE | CAM8850_CSID_RST_LOCATION);
+-	wr(csid_base + CAM8850_CSID_RST_CMD, CAM8850_CSID_SELECT_HW_RST | CAM8850_CSID_SELECT_IRQ_RST);
+-	if (!wait_mmio_bits(csid_base, CAM8850_CSID_TOP_IRQ_STATUS, 1u, 1u, 100000u)) {
+-		say("cam8850: CSID0 reset timeout (darwin)\n");
+-		return false;
+-	}
+-	wr(csid_base + CAM8850_CSID_TOP_IRQ_CLEAR, 0x9u);
+-	wr(csid_base + CAM8850_CSID_IRQ_CMD, CAM8850_CSID_IRQ_CMD_CLEAR);
+-
+-	/* CSID0 1-based phy_sel (csiphy_idx + 1) + ECC correction + RDI0 */
+-	uint32_t rx_cfg0 = (((uint32_t)s->csiphy_idx + 1u) << 20) | ((uint32_t)s->lane_assign << 4) | (s->lanes - 1u);
+-	wr(csid_base + CAM8850_CSID_CSI2_RX_CFG0, rx_cfg0);
+-	wr(csid_base + CAM8850_CSID_CSI2_RX_CFG1, 0x41u);
+-	wr(csid_base + 0x134u, 0x00000000u);
+-	wr(csid_base + 0x13cu, 0x27fff000u);
+-	wr(csid_base + 0x1b8u, 0xffffffffu);
+-	wr(csid_base + 0x1c8u, 0xffffffffu);
+-	wr(csid_base + CAM8850_CSID_RDI0_IRQ_CLEAR, 0xffffffffu);
+-	wr(csid_base + CAM8850_CSID_BUF_DONE_CLEAR, CAM8850_CSID_BUF_DONE_VC0);
+-	wr(csid_base + CAM8850_CSID_IRQ_CMD, CAM8850_CSID_IRQ_CMD_CLEAR);
+-	wr(csid_base + 0x1b4u, 0xffffffffu);
+-	wr(csid_base + 0x1c4u, 0xffffffffu);
+-	wr(csid_base + CAM8850_CSID_RDI0_IRQ_MASK, 0xffffffffu);
+-	for (unsigned tries = 0; tries < 50u; tries++) {
+-		wr(csid_base + CAM8850_CSID0_RDI0_CFG0, 0x002bf160u);
+-		if (rd(csid_base + CAM8850_CSID0_RDI0_CFG0) == 0x002bf160u) {
+-			break;
+-		}
+-		cam8850_wait_ms(1u);
+-	}
+-	wr(csid_base + CAM8850_CSID0_RDI0_CFG1, 0x8000u);
+-	wr(csid_base + CAM8850_CSID0_RDI0_PIX_STORE_CFG0, 0x9u);
+-	wr(csid_base + CAM8850_CSID0_RDI0_CTRL, 0u);
+-	wr(csid_base + CAM8850_CSID0_RDI0_CFG0, rd(csid_base + CAM8850_CSID0_RDI0_CFG0) | (1u << 31));
+-	wr(csid_base + CAM8850_CSID_RUP_CMD, CAM8850_CSID_RUP_AUP_RDI0);
+-	wr(csid_base + CAM8850_CSID_RUP_AUP_CMD, 1u);
+-	wr(csid_base + CAM8850_CSID0_RDI0_CTRL, 1u);
+-	csid_running = true;
+-
+-	/* VFE0 WM 0x17 -> slot 0 (1 AUP + RUP arms Frame 1 -> slot 0; each SOF issues next AUP + RUP) */
+-	wr(vfe_base + CAM8850_VFE0_BUS_CGC_OVD, 0x7ffffffu);
+-	wr(vfe_base + CAM8850_VFE0_BUS_TEST_BUS_CTRL, 0u);
+-	wr(vfe_base + CAM8850_VFE0_WM17_FRAME_INCR, frame_incr);
+-	wr(vfe_base + CAM8850_VFE0_WM17_IMAGE_CFG0, 0xffffu);
+-	wr(vfe_base + CAM8850_VFE0_WM17_IMAGE_CFG2, 0xffffu);
+-	wr(vfe_base + CAM8850_VFE0_WM17_PACKER_CFG, 0u);
+-	wr(vfe_base + CAM8850_VFE0_WM17_IRQ_SUB_PERIOD, 0u);
+-	wr(vfe_base + CAM8850_VFE0_WM17_IRQ_SUB_PATTERN, 1u);
+-	wr(vfe_base + CAM8850_VFE0_WM17_FD_PERIOD, 0u);
+-	wr(vfe_base + CAM8850_VFE0_WM17_FD_PATTERN, 1u);
+-	wr(vfe_base + CAM8850_VFE0_WM17_MMU_PREFETCH_CFG, 1u);
+-	wr(vfe_base + CAM8850_VFE0_WM17_MMU_PREFETCH_MAX, 0xffffffffu);
+-	wr(vfe_base + CAM8850_VFE0_WM17_IMAGE_ADDR, (uint32_t)(CAM8850_IOVA_BASE >> 8));
+-	wr(vfe_base + CAM8850_VFE0_WM17_CFG, CAM8850_VFE_WM_CFG_EN | CAM8850_VFE_WM_CFG_MODE_FRAME);
+-	wr(csid_base + CAM8850_CSID_AUP_CMD, CAM8850_CSID_RUP_AUP_RDI0);
+-	wr(csid_base + CAM8850_CSID_RUP_CMD, CAM8850_CSID_RUP_AUP_RDI0);
+-	wr(csid_base + CAM8850_CSID_RUP_AUP_CMD, 1u);
+-	vfe_running = true;
+-
++	/* Bring up CSIPHY BEFORE CSID0/VFE0 so PHY power-up/auto-skew bursts cannot latch a pre-Frame-1 CSID0 fault */
+ 	bool auto_skew = ((uint64_t)m->pixel_clock * 10ULL) > (1500000000ULL * (uint64_t)s->lanes);
+ 	if (!csiphy_dphy4_up(s->csiphy_idx, m->settle, auto_skew)) {
+ 		return false;
+ 	}
+-
+-	/* Clear any pre-stream status right before streamOn so Frame 1 SOF is never lost */
+-	wr(csid_base + CAM8850_CSID_RDI0_IRQ_CLEAR, 0xffffffffu);
+-	wr(csid_base + CAM8850_CSID_BUF_DONE_CLEAR, CAM8850_CSID_BUF_DONE_VC0);
+-	wr(csid_base + CAM8850_CSID_IRQ_CMD, CAM8850_CSID_IRQ_CMD_CLEAR);
++	if (!darwin_csid_vfe_arm(s, frame_incr, 0u)) {
++		return false;
++	}
+ 
+ 	darwin_sensor_on = true;
+ 	(void)sensor_i2c_apply_table(s, on_e, on_n, &nacks);
+@@ -3285,46 +3317,80 @@ darwin_start(bool fill_sentinels)
+ static bool
+ darwin_session(void)
+ {
+-	int writing = 0, next = 0;
+-	uint64_t last_frame;
++	for (unsigned attempt = 0; attempt < 3u; attempt++) {
++		int writing = 0, next = 0;
++		uint64_t last_frame;
++		uint32_t fast_rearms = 0;
++		bool timed_out = false;
+ 
+-	if (!darwin_start(false)) {
+-		darwin_stop("start failed");
+-		return cam8850_broken;
+-	}
+-	darwin_started = true;
+-	darwin_started_slot = darwin_sensor_slot;
+-	darwin_started_mode = darwin_mode_idx;
+-	last_frame = cam8850_now_ms();
++		if (!darwin_start(false)) {
++			darwin_stop("start failed");
++			return cam8850_broken;
++		}
++		darwin_started = true;
++		darwin_started_slot = darwin_sensor_slot;
++		darwin_started_mode = darwin_mode_idx;
++		last_frame = cam8850_now_ms();
+ 
+-	lck_mtx_lock(&cam8850_darwin_lock);
+-	darwin_streaming = true;
+-	darwin_last_read = last_frame;
+-	lck_mtx_unlock(&cam8850_darwin_lock);
++		lck_mtx_lock(&cam8850_darwin_lock);
++		darwin_streaming = true;
++		darwin_last_read = last_frame;
++		lck_mtx_unlock(&cam8850_darwin_lock);
+ 
+-	while (!cam8850_broken && !__atomic_load_n(&cam8850_leaving, __ATOMIC_ACQUIRE) &&
+-	    darwin_open && darwin_switch_to == 0u) {
+-		uint32_t bd, rdi;
+-		uint64_t now;
++		while (!cam8850_broken && !__atomic_load_n(&cam8850_leaving, __ATOMIC_ACQUIRE) &&
++		    darwin_open && darwin_switch_to == 0u) {
++			uint32_t bd, rdi;
++			uint64_t now;
+ 
+-		cam8850_wait_ms(1u);
+-		now = cam8850_now_ms();
+-		bd = rd(csid_base + CAM8850_CSID_BUF_DONE_STATUS);
+-		rdi = rd(csid_base + CAM8850_CSID_RDI0_IRQ_STATUS);
+-		if (!(bd & CAM8850_CSID_BUF_DONE_VC0) && !(rdi & CAM8850_RDI0_IRQ_SOF)) {
+-			uint64_t max_ms = (2ULL * (uint64_t)darwin_longest_lines * (uint64_t)darwin_line_ns) / 1000000ULL;
+-			if (max_ms < CAM8850_FRAME_TIMEOUT_MS) max_ms = CAM8850_FRAME_TIMEOUT_MS;
+-			if (now - last_frame > max_ms) {
+-				say("cam8850: frame timeout (rx_err=%#x rdi=%#x bd=%#x)\n",
+-				    rd(csid_base + 0x1c0u), rdi, bd);
+-				give_up("no frame in its time");
+-				break;
+-			}
+-			if (now - darwin_last_read > CAM8850_IDLE_MS) {
+-				break;
++			cam8850_wait_ms(1u);
++			now = cam8850_now_ms();
++			bd = rd(csid_base + CAM8850_CSID_BUF_DONE_STATUS);
++			rdi = rd(csid_base + CAM8850_CSID_RDI0_IRQ_STATUS);
++			if (!(bd & CAM8850_CSID_BUF_DONE_VC0) && !(rdi & CAM8850_RDI0_IRQ_SOF)) {
++				uint64_t frame_ms = ((uint64_t)darwin_longest_lines * (uint64_t)darwin_line_ns) / 1000000ULL;
++				uint64_t rearm_ms = (3ULL * frame_ms > 180ULL) ? (3ULL * frame_ms) : 180ULL;
++				if ((rdi & 0x600u) != 0u && fast_rearms < 5u && now - last_frame > rearm_ms) {
++					/* Sensor is still sending MIPI frames (INFO_INPUT_SOF/EOF active) while RDI0 stalled (e.g. 0x91e04):
++					 * soft-reset CSID0 + re-arm VFE0 WM17 in ~2ms without powering off or reloading 5076 I2C regs! */
++					int s0 = 0;
++					fast_rearms++;
++					say("cam8850: CSID0 fast re-arm #%u (rx_err=%#x rdi=%#x done=%llu)\n",
++					    fast_rearms, rd(csid_base + 0x1c0u), rdi, darwin_frames_done);
++					wr(vfe_base + CAM8850_VFE0_WM17_CFG, 0u);
++					wr(csid_base + CAM8850_CSID0_RDI0_CTRL, 2u);
++					lck_mtx_lock(&cam8850_darwin_lock);
++					for (unsigned si = 0; si < CAM8850_RING_SLOTS; si++) {
++						if (darwin_slots[si].state != CAM8850_SLOT_READING) {
++							darwin_slots[si].state = CAM8850_SLOT_FREE;
++						}
++					}
++					for (int si = 0; si < (int)CAM8850_RING_SLOTS; si++) {
++						if (darwin_slots[si].state != CAM8850_SLOT_READING) {
++							s0 = si;
++							break;
++						}
++					}
++					darwin_slots[s0].state = CAM8850_SLOT_WRITING;
++					lck_mtx_unlock(&cam8850_darwin_lock);
++					writing = s0;
++					next = s0;
++					(void)darwin_csid_vfe_arm(darwin_sensor_desc, darwin_frame_bytes >> 8, (uint32_t)s0);
++					last_frame = cam8850_now_ms();
++					continue;
++				}
++				uint64_t max_ms = (2ULL * (uint64_t)darwin_longest_lines * (uint64_t)darwin_line_ns) / 1000000ULL;
++				if (max_ms < CAM8850_FRAME_TIMEOUT_MS) max_ms = CAM8850_FRAME_TIMEOUT_MS;
++				if (now - last_frame > max_ms) {
++					say("cam8850: frame timeout attempt %u/3 (rx_err=%#x rdi=%#x bd=%#x done=%llu)\n",
++					    attempt + 1u, rd(csid_base + 0x1c0u), rdi, bd, darwin_frames_done);
++					timed_out = true;
++					break;
++				}
++				if (now - darwin_last_read > CAM8850_IDLE_MS) {
++					break;
++				}
++				continue;
+ 			}
+-			continue;
+-		}
+ 		if (bd & CAM8850_CSID_BUF_DONE_VC0) {
+ 			wr(csid_base + CAM8850_CSID_BUF_DONE_CLEAR, CAM8850_CSID_BUF_DONE_VC0);
+ 		}
+@@ -3336,6 +3402,7 @@ darwin_session(void)
+ 		lck_mtx_lock(&cam8850_darwin_lock);
+ 		if (bd & CAM8850_CSID_BUF_DONE_VC0) {
+ 			last_frame = now;
++			fast_rearms = 0;
+ 			darwin_frames_done++;
+ 			if (darwin_next.from != 0u && darwin_frames_done >= darwin_next.from) {
+ 				darwin_now = darwin_next;
+@@ -3354,7 +3421,7 @@ darwin_session(void)
+ 				wr(csid_base + CAM8850_CSID_RUP_AUP_CMD, 1u);
+ 			}
+ 		}
+-		bool ask = (bd & CAM8850_CSID_BUF_DONE_VC0) != 0u && darwin_ask.pending;
++		bool ask = (bd & CAM8850_CSID_BUF_DONE_VC0) != 0u && (rdi & CAM8850_RDI0_IRQ_SOF) == 0u && darwin_ask.pending;
+ 		uint32_t lines = darwin_ask.lines, gain = darwin_ask.gain, fl = darwin_ask.frame_lines;
+ 		if (ask) {
+ 			darwin_ask.pending = false;
+@@ -3389,8 +3456,15 @@ darwin_session(void)
+ 			}
+ 		}
+ 	}
+-	darwin_stop(cam8850_broken ? "fault" : !darwin_open ? "closed" :
+-	    darwin_switch_to != 0u ? "sensor switch" : "idle");
++		darwin_stop(cam8850_broken ? "fault" : timed_out ? "timeout-retry" : !darwin_open ? "closed" :
++		    darwin_switch_to != 0u ? "sensor switch" : "idle");
++		if (timed_out && !cam8850_broken && !__atomic_load_n(&cam8850_leaving, __ATOMIC_ACQUIRE) &&
++		    darwin_open && darwin_switch_to == 0u && attempt + 1u < 3u) {
++			cam8850_wait_ms(25u);
++			continue;
++		}
++		return true;
++	}
+ 	return true;
+ }
+ 
+diff --git a/drivers/iokit/GenericARMPE.cpp b/drivers/iokit/GenericARMPE.cpp
+index 0cfae36..16498db 100644
+--- a/drivers/iokit/GenericARMPE.cpp
++++ b/drivers/iokit/GenericARMPE.cpp
+@@ -371,6 +371,7 @@ GenericARMPE::start(IOService * provider)
+ 
+ 	/* Stand-ins for the closed graphics drivers that the Darwin window server talks to. */
+ 	MiniIOSurfaceStart(this);
++	MiniM2ScalerStart(this);
+ 	MiniIOMobileFramebufferStart(this);
+ 	MiniAppleKeyStoreStart();
+ 	MiniIONetworkStackStart();
+diff --git a/drivers/iokit/MiniDrivers.h b/drivers/iokit/MiniDrivers.h
+index bd64f73..4bdb9c2 100644
+--- a/drivers/iokit/MiniDrivers.h
++++ b/drivers/iokit/MiniDrivers.h
+@@ -14,6 +14,7 @@
+ #include <IOKit/IOService.h>
+ 
+ void MiniIOSurfaceStart(IOService * provider);
++void MiniM2ScalerStart(IOService * provider);
+ void MiniIOMobileFramebufferStart(IOService * provider);
+ void MiniAppleKeyStoreStart(void);
+ void MiniIONetworkStackStart(void);
+diff --git a/drivers/iokit/MiniM2Scaler.cpp b/drivers/iokit/MiniM2Scaler.cpp
+new file mode 100644
+index 0000000..f329d50
+--- /dev/null
++++ b/drivers/iokit/MiniM2Scaler.cpp
+@@ -0,0 +1,1209 @@
++/*
++ * MiniM2Scaler: stand-in for AppleM2ScalerCSCDriver (IOSurfaceAccelerator.framework).
++ *
++ * Camera (BWPhotonicEngineNode / NRFV4 PyramidStage_NRF / CMIPost), AppleJPEG, CMPhoto and
++ * VideoToolbox open AppleM2ScalerCSCDriver to crop, scale, rotate and colour-convert IOSurfaces
++ * synchronously or with IONotificationPort async completion and IOSurfaceSharedEvent fences.
++ * All arithmetic uses integer fixed-point so it compiles cleanly under -mgeneral-regs-only.
++ */
++
++#include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSNumber.h>
++#include <sys/systm.h>
++#include <pexpert/pexpert.h>
++
++#include "MiniDrivers.h"
++#include "MiniIOSurface.h"
++
++/* Shared-event fences are not yet implemented in MiniIOSurface; sync transfers proceed directly. */
++static inline void
++MiniIOSurfaceWaitSharedEvent(task_t task, uint32_t port, uint64_t val, uint64_t timeout_ms)
++{
++	(void)task; (void)port; (void)val; (void)timeout_ms;
++}
++
++static inline void
++MiniIOSurfaceSignalSharedEvent(task_t task, uint32_t port, uint64_t val)
++{
++	(void)task; (void)port; (void)val;
++}
++
++#define FOURCC(a, b, c, d) \
++	((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (uint32_t)(d))
++
++enum {
++	kM2MethodCaptureSurface         = 0,
++	kM2MethodTransformSurface       = 1,
++	kM2MethodAbortTransfers         = 2,
++	kM2MethodAbortCaptures          = 3,
++	kM2MethodSetCustomFilter        = 4,
++	kM2MethodKernelTests            = 6,
++	kM2MethodGetHistogram           = 7,
++	kM2MethodGetTransformEstimation = 9,
++	kM2MethodSetProperty            = 10,
++};
++
++enum {
++	kM2FlagFlipH             = 1ULL << 0,
++	kM2FlagFlipV             = 1ULL << 1,
++	kM2FlagRotate90          = 1ULL << 2, /* kIOSurfaceAcceleratorSymmetricTransformKey: CW 90° */
++	kM2FlagNearestFilter     = 1ULL << 7,
++	kM2FlagSkipAsyncCallback = 1ULL << 10,
++	kM2FlagAlphaOverride     = 1ULL << 18,
++	kM2FlagZeroFill          = 1ULL << 30,
++	kM2FlagWriteOnly         = 1ULL << 49,
++};
++
++struct m2scaler_req {
++	uint32_t srcSurfaceID;      /* 0x00 */
++	uint32_t dstSurfaceID;      /* 0x04 */
++	uint64_t callback;          /* 0x08 */
++	uint64_t refcon1;           /* 0x10 */
++	uint64_t refcon2;           /* 0x18 */
++	uint64_t flags;             /* 0x20 */
++	uint64_t srcXFixed16;       /* 0x28 */
++	uint64_t srcYFixed16;       /* 0x30 */
++	uint64_t srcWFixed16;       /* 0x38 */
++	uint64_t srcHFixed16;       /* 0x40 */
++	uint32_t fullSrcW;          /* 0x48 */
++	uint32_t fullSrcH;          /* 0x4c */
++	uint64_t reserved50;        /* 0x50 */
++	uint64_t reserved58;        /* 0x58 */
++	uint32_t dstX;              /* 0x60 */
++	uint32_t dstY;              /* 0x64 */
++	uint32_t dstW;              /* 0x68 */
++	uint32_t dstH;              /* 0x6c */
++	uint32_t fullDstW;          /* 0x70 */
++	uint32_t fullDstH;          /* 0x74 */
++	uint32_t srcEventPort;      /* 0x78 */
++	uint32_t pad7c;             /* 0x7c */
++	uint64_t srcEventWait;      /* 0x80 */
++	uint64_t srcEventSignal;    /* 0x88 */
++	uint32_t dstEventPort;      /* 0x90 */
++	uint32_t pad94;             /* 0x94 */
++	uint64_t dstEventWait;      /* 0x98 */
++	uint64_t dstEventSignal;    /* 0xa0 */
++	uint32_t alphaOverride;     /* 0xa8 */
++	uint8_t  reservedAC[0x30];  /* 0xac..0xdb */
++	uint32_t histBinMode;       /* 0xdc */
++	uint32_t histOffsetX;       /* 0xe0 */
++	uint32_t histOffsetY;       /* 0xe4 */
++	uint32_t histWidth;         /* 0xe8 */
++	uint32_t histHeight;        /* 0xec */
++};
++
++static_assert(offsetof(struct m2scaler_req, dstX) == 0x60, "m2scaler dstX offset");
++static_assert(offsetof(struct m2scaler_req, srcEventPort) == 0x78, "m2scaler srcEvent offset");
++static_assert(offsetof(struct m2scaler_req, alphaOverride) == 0xa8, "m2scaler alpha offset");
++static_assert(offsetof(struct m2scaler_req, histBinMode) == 0xdc, "m2scaler histBinMode offset");
++static_assert(offsetof(struct m2scaler_req, histHeight) == 0xec, "m2scaler histHeight offset");
++
++static inline int32_t
++clampS32(int32_t v, int32_t lo, int32_t hi)
++{
++	return v < lo ? lo : (v > hi ? hi : v);
++}
++
++static inline bool
++m2IsBiplanarYUV(uint32_t fmt, uint32_t * hsub, uint32_t * vsub, bool * wide, bool * full)
++{
++	switch (fmt) {
++	case FOURCC('4', '2', '0', 'v'):
++		*hsub = 2; *vsub = 2; *wide = false; *full = false; return true;
++	case FOURCC('4', '2', '0', 'f'):
++		*hsub = 2; *vsub = 2; *wide = false; *full = true; return true;
++	case FOURCC('4', '2', '2', 'v'):
++		*hsub = 2; *vsub = 1; *wide = false; *full = false; return true;
++	case FOURCC('4', '2', '2', 'f'):
++		*hsub = 2; *vsub = 1; *wide = false; *full = true; return true;
++	case FOURCC('x', '4', '2', '0'):
++		*hsub = 2; *vsub = 2; *wide = true; *full = false; return true;
++	case FOURCC('x', 'f', '2', '0'):
++		*hsub = 2; *vsub = 2; *wide = true; *full = true; return true;
++	case FOURCC('x', '4', '2', '2'):
++		*hsub = 2; *vsub = 1; *wide = true; *full = false; return true;
++	case FOURCC('x', 'f', '2', '2'):
++		*hsub = 2; *vsub = 1; *wide = true; *full = true; return true;
++	case FOURCC('4', '4', '4', 'v'):
++		*hsub = 1; *vsub = 1; *wide = false; *full = false; return true;
++	case FOURCC('4', '4', '4', 'f'):
++		*hsub = 1; *vsub = 1; *wide = false; *full = true; return true;
++	case FOURCC('x', '4', '4', '4'):
++		*hsub = 1; *vsub = 1; *wide = true; *full = false; return true;
++	case FOURCC('x', 'f', '4', '4'):
++		*hsub = 1; *vsub = 1; *wide = true; *full = true; return true;
++	default:
++		return false;
++	}
++}
++
++/* The formats whose texels m2SampleRGBA16 reads and m2StoreSinglePlaneRGBA16 writes. */
++static bool
++m2HasTexelAccess(uint32_t fmt)
++{
++	uint32_t hsub, vsub;
++	bool wide, full;
++
++	switch (fmt) {
++	case FOURCC('B', 'G', 'R', 'A'):
++	case FOURCC('R', 'G', 'B', 'A'):
++	case FOURCC('L', '0', '0', '8'):
++	case FOURCC('A', '0', '0', '8'):
++	case 0x00000008:
++	case FOURCC('L', 'A', '0', '8'):
++	case FOURCC('L', '0', '1', '6'):
++	case FOURCC('L', '0', '0', 'h'):
++	case FOURCC('1', 'C', '0', 'h'):
++	case FOURCC('R', 'G', 'h', 'A'):
++		return true;
++	default:
++		return m2IsBiplanarYUV(fmt, &hsub, &vsub, &wide, &full);
++	}
++}
++
++static uint8_t *
++m2PlaneBase(MiniIOSurface * s, uint32_t p, uint32_t * outW, uint32_t * outH,
++    uint32_t * outBPR, uint32_t * outBPE)
++{
++	if (s == NULL || s->kpixels == NULL || p >= MINISURF_MAX_PLANES) {
++		return NULL;
++	}
++	uint32_t pcount = s->info.planeCount ? s->info.planeCount : 1;
++	if (p >= pcount) {
++		return NULL;
++	}
++	const struct minisurf_plane * pl = &s->planes[p];
++	uint32_t w = pl->width ? pl->width : s->info.width;
++	uint32_t h = pl->height ? pl->height : s->info.height;
++	uint32_t bpe = pl->bytesPerElement ? pl->bytesPerElement : s->info.bytesPerElement;
++	uint32_t bpr = pl->bytesPerRow ? pl->bytesPerRow : s->info.bytesPerRow;
++	uint32_t off = (s->info.planeCount == 0 ? s->info.offset : 0) + pl->offset;
++
++	if (w == 0 || h == 0 || bpe == 0 || bpr < w * bpe) {
++		return NULL;
++	}
++	uint64_t end = (uint64_t) off + (uint64_t) (h - 1) * bpr + (uint64_t) w * bpe;
++	if (end > s->info.allocSize) {
++		return NULL;
++	}
++	*outW = w;
++	*outH = h;
++	*outBPR = bpr;
++	*outBPE = bpe;
++	return s->kpixels + off;
++}
++
++/* Pure-integer IEEE-754 binary16 <-> [0..65535] unorm helpers for L00h/1C0h/RGhA surfaces. */
++static inline uint16_t
++halfToUnorm16(uint16_t h)
++{
++	if ((h & 0x8000u) != 0 || (h & 0x7fffu) == 0) {
++		return 0;
++	}
++	uint32_t exp = (h >> 10) & 0x1fu;
++	uint32_t mant = h & 0x3ffu;
++	if (exp >= 15u) {
++		return 65535u;
++	}
++	uint32_t sig = (exp == 0) ? (mant << 1) : (0x400u | mant);
++	uint32_t shift = 15u - (exp == 0 ? 1u : exp);
++	uint32_t v = ((sig * 65535u) + (1u << (9u + shift))) >> (10u + shift);
++	return (uint16_t) (v > 65535u ? 65535u : v);
++}
++
++static inline uint16_t
++unorm16ToHalf(uint16_t u)
++{
++	if (u == 0) {
++		return 0;
++	}
++	if (u >= 65535u) {
++		return 0x3c00u;
++	}
++	uint32_t v = ((uint32_t) u << 16) / 65535u;
++	uint32_t exp = 14u;
++	while ((v & 0x8000u) == 0 && exp > 0) {
++		v <<= 1;
++		exp--;
++	}
++	uint32_t mant = (v >> 5) & 0x3ffu;
++	if ((v & 0x10u) != 0) {
++		mant++;
++		if (mant == 0x400u) {
++			mant = 0;
++			exp++;
++		}
++	}
++	return (uint16_t) ((exp << 10) | mant);
++}
++
++static inline bool
++m2Aborted(const volatile uint32_t * abortGen, uint32_t startGen)
++{
++	return abortGen != NULL && __atomic_load_n(abortGen, __ATOMIC_ACQUIRE) != startGen;
++}
++
++extern "C" void proc_selfname(char * buf, int size);
++
++/*
++ * Boot-arg m2_log=1: one line for each kind of transfer a process asks for (flags, formats and sizes),
++ * the first time it asks, to tell which rotation and flips a picture went through.
++ */
++static void
++m2LogTransfer(const struct m2scaler_req * req, uint32_t sfmt, uint32_t sw, uint32_t sh, uint32_t dfmt,
++    uint32_t dw0, uint32_t dh0, uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh)
++{
++	static int enabled = -1;
++	static uint64_t seen[64];
++	static uint32_t nseen;
++	char name[32] = "";
++	uint64_t key;
++
++	if (enabled < 0) {
++		uint32_t on = 0;
++
++		enabled = PE_parse_boot_argn("m2_log", &on, sizeof(on)) && on != 0;
++	}
++	if (!enabled) {
++		return;
++	}
++	proc_selfname(name, sizeof(name));
++	key = ((req->flags & 0xffffULL) << 48) ^ ((uint64_t) sfmt << 16) ^ dfmt ^ ((uint64_t) sw << 32) ^
++	    ((uint64_t) dw << 20) ^ name[0] ^ ((uint64_t) name[1] << 8);
++	for (uint32_t i = 0; i < nseen; i++) {
++		if (seen[i] == key) {
++			return;
++		}
++	}
++	if (nseen < sizeof(seen) / sizeof(seen[0])) {
++		seen[nseen++] = key;
++	}
++	IOLog("MiniM2Scaler: %s: flags 0x%llx (h %u v %u rot90 %u) src %c%c%c%c %ux%u [%llu,%llu %llux%llu] -> "
++	    "dst %c%c%c%c %ux%u [%u,%u %ux%u]\n", name, req->flags, (unsigned) (req->flags & 1),
++	    (unsigned) ((req->flags >> 1) & 1), (unsigned) ((req->flags >> 2) & 1),
++	    (char) (sfmt >> 24), (char) (sfmt >> 16), (char) (sfmt >> 8), (char) sfmt, sw, sh,
++	    req->srcXFixed16 >> 16, req->srcYFixed16 >> 16, req->srcWFixed16 >> 16, req->srcHFixed16 >> 16,
++	    (char) (dfmt >> 24), (char) (dfmt >> 16), (char) (dfmt >> 8), (char) dfmt, dw0, dh0, dx, dy, dw, dh);
++}
++
++static inline uint8_t
++m2RoundedByte(uint32_t sample)
++{
++	uint32_t rounded = (sample + 128u) >> 8;
++	return (uint8_t) (rounded > 255u ? 255u : rounded);
++}
++
++/* The 8-bit path combines the original 16-bit interpolation and byte rounding:
++ * ((sum + 128) / 256 + 128) / 256 is (sum + 32896) / 65536. */
++template <unsigned Components>
++static void
++m2ScaleByteRow(const uint8_t *top, const uint8_t *bottom, uint8_t *dst, uint32_t width,
++    uint32_t srcWidth, uint64_t sx16, uint64_t stepX, uint32_t wy)
++{
++	for (uint32_t x = 0; x < width; x++) {
++		uint64_t fx = sx16 + x * stepX;
++		uint32_t left = (uint32_t)(fx >> 16);
++		if (left >= srcWidth) {
++			left = srcWidth - 1;
++		}
++		uint32_t right = left + 1 < srcWidth ? left + 1 : left;
++		int wx = (int)((fx >> 8) & 0xffu);
++		for (unsigned c = 0; c < Components; c++) {
++			int topLeft = top[left * Components + c], topRight = top[right * Components + c];
++			int bottomLeft = bottom[left * Components + c], bottomRight = bottom[right * Components + c];
++			uint32_t upper = topLeft * 256 + (topRight - topLeft) * wx;
++			uint32_t lower = bottomLeft * 256 + (bottomRight - bottomLeft) * wx;
++			dst[x * Components + c] = (uint8_t)((upper * (256u - wy) + lower * wy + 32896u) >> 16);
++		}
++	}
++}
++
++/* Fast integer bilinear/nearest plane resampler for 1- or 2-component 8/16-bit YUV planes. */
++static bool
++m2ScalePlane(const uint8_t * srcBase, uint32_t srcW, uint32_t srcH, uint32_t srcBPR, bool srcWide,
++    uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t dstBPR, bool dstWide,
++    uint32_t channels, uint64_t sx16, uint64_t sy16, uint64_t sw16, uint64_t sh16,
++    uint32_t dx0, uint32_t dy0, uint32_t dw, uint32_t dh, bool nearest, uint32_t xform,
++    const volatile uint32_t * abortGen, uint32_t startGen)
++{
++	if (dw == 0 || dh == 0 || srcW == 0 || srcH == 0 || dx0 >= dstW || dy0 >= dstH) {
++		return true;
++	}
++	if (dw > dstW - dx0) {
++		dw = dstW - dx0;
++	}
++	if (dh > dstH - dy0) {
++		dh = dstH - dy0;
++	}
++
++	bool rot90 = (xform & kM2FlagRotate90) != 0;
++	bool flipH = (xform & kM2FlagFlipH) != 0;
++	bool flipV = (xform & kM2FlagFlipV) != 0;
++	uint32_t denomX = rot90 ? dh : dw;
++	uint32_t denomY = rot90 ? dw : dh;
++
++	/* Fast 1:1 rotated/flipped plane copy without per-pixel division or RGB round-trip. */
++	if (xform != 0 && srcWide == dstWide &&
++	    (sx16 & 0xffffu) == 0 && (sy16 & 0xffffu) == 0 &&
++	    (sw16 & 0xffffu) == 0 && (sh16 & 0xffffu) == 0 &&
++	    (sw16 >> 16) == denomX && (sh16 >> 16) == denomY) {
++		uint32_t sx0 = (uint32_t) (sx16 >> 16);
++		uint32_t sy0 = (uint32_t) (sy16 >> 16);
++		if (sx0 + denomX <= srcW && sy0 + denomY <= srcH) {
++			uint32_t elemBytes = channels * (srcWide ? 2u : 1u);
++			for (uint32_t y = 0; y < dh; y++) {
++				if (m2Aborted(abortGen, startGen)) {
++					return false;
++				}
++				uint32_t uy = flipV ? (dh - 1 - y) : y;
++				uint8_t * drow = dstBase + (size_t) (dy0 + y) * dstBPR + (size_t) dx0 * elemBytes;
++				if (!rot90) {
++					const uint8_t * srow = srcBase + (size_t) (sy0 + uy) * srcBPR;
++					if (!flipH) {
++						bcopy(srow + (size_t) sx0 * elemBytes, drow, (size_t) dw * elemBytes);
++					} else if (elemBytes == 1u) {
++						const uint8_t * s = srow + sx0 + dw - 1;
++						for (uint32_t x = 0; x < dw; x++) drow[x] = s[-(intptr_t) x];
++					} else if (elemBytes == 2u) {
++						const uint16_t * s = (const uint16_t *) (srow + (size_t) (sx0 + dw - 1) * 2u);
++						uint16_t * d = (uint16_t *) drow;
++						for (uint32_t x = 0; x < dw; x++) d[x] = s[-(intptr_t) x];
++					} else {
++						const uint32_t * s = (const uint32_t *) (srow + (size_t) (sx0 + dw - 1) * 4u);
++						uint32_t * d = (uint32_t *) drow;
++						for (uint32_t x = 0; x < dw; x++) d[x] = s[-(intptr_t) x];
++					}
++				} else {
++					/* CW 90° maps dst(x,y) -> src(uy, dw-1-ux); flipH reverses ux. */
++					const uint8_t * scol = srcBase + (size_t) (sx0 + uy) * elemBytes;
++					bool revY = !flipH;
++					intptr_t step = revY ? -(intptr_t) srcBPR : (intptr_t) srcBPR;
++					const uint8_t * sp = scol + (size_t) (sy0 + (revY ? (dw - 1) : 0)) * srcBPR;
++					if (elemBytes == 1u) {
++						for (uint32_t x = 0; x < dw; x++, sp += step) drow[x] = *sp;
++					} else if (elemBytes == 2u) {
++						uint16_t * d = (uint16_t *) drow;
++						for (uint32_t x = 0; x < dw; x++, sp += step) d[x] = *(const uint16_t *) sp;
++					} else {
++						uint32_t * d = (uint32_t *) drow;
++						for (uint32_t x = 0; x < dw; x++, sp += step) d[x] = *(const uint32_t *) sp;
++					}
++				}
++			}
++			return true;
++		}
++	}
++
++	uint64_t stepX = sw16 / denomX;
++	uint64_t stepY = sh16 / denomY;
++
++	if (xform != 0) {
++		for (uint32_t y = 0; y < dh; y++) {
++			if (m2Aborted(abortGen, startGen)) {
++				return false;
++			}
++			uint32_t uy = flipV ? (dh - 1 - y) : y;
++			uint8_t * drow = dstBase + (size_t) (dy0 + y) * dstBPR;
++			for (uint32_t x = 0; x < dw; x++) {
++				uint32_t ux = flipH ? (dw - 1 - x) : x;
++				uint32_t tx = rot90 ? uy : ux;
++				uint32_t ty = rot90 ? (dw - 1 - ux) : uy;
++				uint32_t ix = (uint32_t) ((sx16 + tx * stepX) >> 16);
++				uint32_t iy = (uint32_t) ((sy16 + ty * stepY) >> 16);
++				if (ix >= srcW) ix = srcW - 1;
++				if (iy >= srcH) iy = srcH - 1;
++				const uint8_t * srow = srcBase + (size_t) iy * srcBPR;
++				for (uint32_t c = 0; c < channels; c++) {
++					uint32_t val16 = srcWide ?
++					    ((const uint16_t *) srow)[ix * channels + c] :
++					    ((uint32_t) srow[ix * channels + c] << 8);
++					if (dstWide) {
++						((uint16_t *) drow)[(dx0 + x) * channels + c] = (uint16_t) val16;
++					} else {
++						drow[(dx0 + x) * channels + c] = (uint8_t) (val16 >> 8);
++					}
++				}
++			}
++		}
++		return true;
++	}
++
++	for (uint32_t y = 0; y < dh; y++) {
++		if (m2Aborted(abortGen, startGen)) {
++			return false;
++		}
++		uint64_t fy = sy16 + (nearest ? (y * stepY + (stepY >> 1)) : (y * stepY));
++		uint32_t y0 = (uint32_t) (fy >> 16);
++		if (y0 >= srcH) {
++			y0 = srcH - 1;
++		}
++		uint32_t y1 = (!nearest && y0 + 1 < srcH) ? (y0 + 1) : y0;
++		uint32_t wy = nearest ? 0 : (uint32_t) ((fy >> 8) & 0xffu);
++		const uint8_t * srow0 = srcBase + (size_t) y0 * srcBPR;
++		const uint8_t * srow1 = srcBase + (size_t) y1 * srcBPR;
++		uint8_t * drow = dstBase + (size_t) (dy0 + y) * dstBPR;
++
++		if (!srcWide && !dstWide && !nearest) {
++			if (channels == 1) {
++				m2ScaleByteRow<1>(srow0, srow1, drow + dx0, dw, srcW, sx16, stepX, wy);
++			} else {
++				m2ScaleByteRow<2>(srow0, srow1, drow + (size_t)dx0 * 2, dw, srcW, sx16, stepX, wy);
++			}
++			continue;
++		}
++
++		for (uint32_t x = 0; x < dw; x++) {
++			uint64_t fx = sx16 + (nearest ? (x * stepX + (stepX >> 1)) : (x * stepX));
++			uint32_t x0 = (uint32_t) (fx >> 16);
++			if (x0 >= srcW) {
++				x0 = srcW - 1;
++			}
++			uint32_t x1 = (!nearest && x0 + 1 < srcW) ? (x0 + 1) : x0;
++			uint32_t wx = nearest ? 0 : (uint32_t) ((fx >> 8) & 0xffu);
++
++			for (uint32_t c = 0; c < channels; c++) {
++				uint32_t v00, v10, v01, v11;
++				if (srcWide) {
++					v00 = ((const uint16_t *) srow0)[x0 * channels + c];
++					v10 = ((const uint16_t *) srow0)[x1 * channels + c];
++					v01 = ((const uint16_t *) srow1)[x0 * channels + c];
++					v11 = ((const uint16_t *) srow1)[x1 * channels + c];
++				} else {
++					v00 = (uint32_t) srow0[x0 * channels + c] << 8;
++					v10 = (uint32_t) srow0[x1 * channels + c] << 8;
++					v01 = (uint32_t) srow1[x0 * channels + c] << 8;
++					v11 = (uint32_t) srow1[x1 * channels + c] << 8;
++				}
++				/* Each horizontal sum is at most 65535 * 256; vertical weights total 256. */
++				uint32_t upper = (int32_t)(v00 << 8) + ((int32_t)v10 - (int32_t)v00) * (int32_t)wx;
++				uint32_t lower = (int32_t)(v01 << 8) + ((int32_t)v11 - (int32_t)v01) * (int32_t)wx;
++				uint32_t val16 = (upper * (256u - wy) + lower * wy + 32768u) >> 16;
++				if (dstWide) {
++					((uint16_t *) drow)[(dx0 + x) * channels + c] = (uint16_t) val16;
++				} else {
++					drow[(dx0 + x) * channels + c] = m2RoundedByte(val16);
++				}
++			}
++		}
++	}
++	return true;
++}
++
++/* Read one RGBA16 [0..65535] pixel from any supported single-plane or biplanar IOSurface. */
++static void
++m2SampleRGBA16(uint32_t fmt, const uint8_t * p0, uint32_t w0, uint32_t h0, uint32_t bpr0,
++    const uint8_t * p1, uint32_t w1, uint32_t h1, uint32_t bpr1,
++    uint32_t x, uint32_t y, uint16_t out[4])
++{
++	if (x >= w0) x = w0 - 1;
++	if (y >= h0) y = h0 - 1;
++
++	uint32_t hsub = 1, vsub = 1;
++	bool wide = false, full = true;
++	if (m2IsBiplanarYUV(fmt, &hsub, &vsub, &wide, &full) && p1 != NULL) {
++		uint32_t cx = (x / hsub < w1) ? (x / hsub) : (w1 - 1);
++		uint32_t cy = (y / vsub < h1) ? (y / vsub) : (h1 - 1);
++		int32_t y8, cb8, cr8;
++		if (wide) {
++			y8 = ((const uint16_t *) (p0 + (size_t) y * bpr0))[x] >> 8;
++			cb8 = ((const uint16_t *) (p1 + (size_t) cy * bpr1))[cx * 2] >> 8;
++			cr8 = ((const uint16_t *) (p1 + (size_t) cy * bpr1))[cx * 2 + 1] >> 8;
++		} else {
++			y8 = p0[(size_t) y * bpr0 + x];
++			cb8 = p1[(size_t) cy * bpr1 + cx * 2];
++			cr8 = p1[(size_t) cy * bpr1 + cx * 2 + 1];
++		}
++		int32_t r8, g8, b8;
++		if (full) {
++			int32_t cb = cb8 - 128, cr = cr8 - 128;
++			r8 = clampS32(y8 + ((359 * cr + 128) >> 8), 0, 255);
++			g8 = clampS32(y8 - ((88 * cb + 183 * cr + 128) >> 8), 0, 255);
++			b8 = clampS32(y8 + ((454 * cb + 128) >> 8), 0, 255);
++		} else {
++			int32_t yy = 298 * (y8 - 16);
++			int32_t cb = cb8 - 128, cr = cr8 - 128;
++			r8 = clampS32((yy + 409 * cr + 128) >> 8, 0, 255);
++			g8 = clampS32((yy - 100 * cb - 208 * cr + 128) >> 8, 0, 255);
++			b8 = clampS32((yy + 516 * cb + 128) >> 8, 0, 255);
++		}
++		out[0] = (uint16_t) (r8 << 8);
++		out[1] = (uint16_t) (g8 << 8);
++		out[2] = (uint16_t) (b8 << 8);
++		out[3] = 65280u;
++		return;
++	}
++
++	const uint8_t * px = p0 + (size_t) y * bpr0;
++	switch (fmt) {
++	case FOURCC('R', 'G', 'B', 'A'): {
++		const uint8_t * s = px + x * 4u;
++		out[0] = (uint16_t) (s[0] << 8);
++		out[1] = (uint16_t) (s[1] << 8);
++		out[2] = (uint16_t) (s[2] << 8);
++		out[3] = (uint16_t) (s[3] << 8);
++		break;
++	}
++	case FOURCC('L', '0', '0', '8'):
++	case FOURCC('A', '0', '0', '8'):
++	case 0x00000008: {
++		uint16_t v = (uint16_t) (px[x] << 8);
++		out[0] = out[1] = out[2] = v;
++		out[3] = (fmt == FOURCC('A', '0', '0', '8')) ? v : 65280u;
++		break;
++	}
++	case FOURCC('L', 'A', '0', '8'): {
++		const uint8_t * s = px + x * 2u;
++		out[0] = (uint16_t) (s[0] << 8);
++		out[1] = (uint16_t) (s[1] << 8);
++		out[2] = 0;
++		out[3] = 65280u;
++		break;
++	}
++	case FOURCC('L', '0', '1', '6'): {
++		uint16_t v = ((const uint16_t *) px)[x];
++		out[0] = out[1] = out[2] = v;
++		out[3] = 65535u;
++		break;
++	}
++	case FOURCC('L', '0', '0', 'h'):
++	case FOURCC('1', 'C', '0', 'h'): {
++		uint16_t v = halfToUnorm16(((const uint16_t *) px)[x]);
++		out[0] = out[1] = out[2] = v;
++		out[3] = 65535u;
++		break;
++	}
++	case FOURCC('R', 'G', 'h', 'A'): {
++		const uint16_t * s = ((const uint16_t *) px) + x * 4u;
++		out[0] = halfToUnorm16(s[0]);
++		out[1] = halfToUnorm16(s[1]);
++		out[2] = halfToUnorm16(s[2]);
++		out[3] = halfToUnorm16(s[3]);
++		break;
++	}
++	default: { /* BGRA */
++		const uint8_t * s = px + x * 4u;
++		out[0] = (uint16_t) (s[2] << 8);
++		out[1] = (uint16_t) (s[1] << 8);
++		out[2] = (uint16_t) (s[0] << 8);
++		out[3] = (uint16_t) (s[3] << 8);
++		break;
++	}
++	}
++}
++
++static void
++m2StoreSinglePlaneRGBA16(uint32_t fmt, uint8_t * p0, uint32_t bpr0, uint32_t x, uint32_t y,
++    const uint16_t rgba[4])
++{
++	uint8_t * px = p0 + (size_t) y * bpr0;
++	switch (fmt) {
++	case FOURCC('R', 'G', 'B', 'A'): {
++		uint8_t * d = px + x * 4u;
++		d[0] = m2RoundedByte(rgba[0]);
++		d[1] = m2RoundedByte(rgba[1]);
++		d[2] = m2RoundedByte(rgba[2]);
++		d[3] = m2RoundedByte(rgba[3]);
++		break;
++	}
++	case FOURCC('L', '0', '0', '8'):
++	case FOURCC('A', '0', '0', '8'):
++	case 0x00000008:
++		px[x] = m2RoundedByte(rgba[0]);
++		break;
++	case FOURCC('L', 'A', '0', '8'): {
++		uint8_t * d = px + x * 2u;
++		d[0] = m2RoundedByte(rgba[0]);
++		d[1] = m2RoundedByte(rgba[1]);
++		break;
++	}
++	case FOURCC('L', '0', '1', '6'):
++		((uint16_t *) px)[x] = rgba[0];
++		break;
++	case FOURCC('L', '0', '0', 'h'):
++	case FOURCC('1', 'C', '0', 'h'):
++		((uint16_t *) px)[x] = unorm16ToHalf(rgba[0]);
++		break;
++	case FOURCC('R', 'G', 'h', 'A'): {
++		uint16_t * d = ((uint16_t *) px) + x * 4u;
++		d[0] = unorm16ToHalf(rgba[0]);
++		d[1] = unorm16ToHalf(rgba[1]);
++		d[2] = unorm16ToHalf(rgba[2]);
++		d[3] = unorm16ToHalf(rgba[3]);
++		break;
++	}
++	default: {
++		uint8_t * d = px + x * 4u;
++		d[0] = m2RoundedByte(rgba[2]);
++		d[1] = m2RoundedByte(rgba[1]);
++		d[2] = m2RoundedByte(rgba[0]);
++		d[3] = m2RoundedByte(rgba[3]);
++		break;
++	}
++	}
++}
++
++/* 420f -> 420v changes code range only. An RGB intermediate clips saturated chroma. */
++template <unsigned Span>
++static bool
++m2VideoRange(const uint8_t *src, uint32_t srcPitch, uint8_t *dst, uint32_t dstPitch,
++    uint32_t width, uint32_t rows, const volatile uint32_t *abortGen, uint32_t startGen)
++{
++	for (uint32_t y = 0; y < rows; y++) {
++		if (m2Aborted(abortGen, startGen)) return false;
++		const uint8_t *in = src + (size_t)y * srcPitch;
++		uint8_t *out = dst + (size_t)y * dstPitch;
++		for (uint32_t x = 0; x < width; x++) {
++			out[x] = (uint8_t)(16u + (Span * in[x] + 127u) / 255u);
++		}
++	}
++	return true;
++}
++
++static IOReturn
++m2ExecuteTransfer(const struct m2scaler_req * req, MiniIOSurface * src, MiniIOSurface * dst,
++    const volatile uint32_t * abortGen, uint32_t startGen)
++{
++	uint32_t sw0 = 0, sh0 = 0, sbpr0 = 0, sbpe0 = 0;
++	uint32_t dw0 = 0, dh0 = 0, dbpr0 = 0, dbpe0 = 0;
++	uint8_t * sp0 = m2PlaneBase(src, 0, &sw0, &sh0, &sbpr0, &sbpe0);
++	uint8_t * dp0 = m2PlaneBase(dst, 0, &dw0, &dh0, &dbpr0, &dbpe0);
++	if (sp0 == NULL || dp0 == NULL) {
++		return kIOReturnBadArgument;
++	}
++	if ((req->flags & kM2FlagZeroFill) != 0) {
++		uint32_t pcount = dst->info.planeCount ? dst->info.planeCount : 1;
++		for (uint32_t p = 0; p < pcount; p++) {
++			uint32_t pw, ph, pbpr, pbpe;
++			uint8_t * base = m2PlaneBase(dst, p, &pw, &ph, &pbpr, &pbpe);
++			if (base != NULL) {
++				bzero(base, (size_t) (ph - 1) * pbpr + (size_t) pw * pbpe);
++			}
++		}
++		return kIOReturnSuccess;
++	}
++
++	uint64_t maxSX = (uint64_t) sw0 << 16;
++	uint64_t maxSY = (uint64_t) sh0 << 16;
++	uint64_t sx16 = req->srcXFixed16 < maxSX ? req->srcXFixed16 : 0;
++	uint64_t sy16 = req->srcYFixed16 < maxSY ? req->srcYFixed16 : 0;
++	uint64_t sw16 = req->srcWFixed16 ? req->srcWFixed16 : (maxSX - sx16);
++	uint64_t sh16 = req->srcHFixed16 ? req->srcHFixed16 : (maxSY - sy16);
++	if (sw16 > maxSX - sx16) sw16 = maxSX - sx16;
++	if (sh16 > maxSY - sy16) sh16 = maxSY - sy16;
++
++	uint32_t dx0 = req->dstX, dy0 = req->dstY;
++	if (dx0 >= dw0 || dy0 >= dh0 || sw16 == 0 || sh16 == 0) {
++		return kIOReturnSuccess;
++	}
++	uint32_t dw = req->dstW ? req->dstW : (dw0 - dx0);
++	uint32_t dh = req->dstH ? req->dstH : (dh0 - dy0);
++	if (dw > dw0 - dx0) dw = dw0 - dx0;
++	if (dh > dh0 - dy0) dh = dh0 - dy0;
++
++	uint32_t sfmt = src->info.pixelFormat, dfmt = dst->info.pixelFormat;
++	uint32_t shsub = 1, svsub = 1, dhsub = 1, dvsub = 1;
++	bool swide = false, sfull = true, dwide = false, dfull = true;
++	bool sbi = m2IsBiplanarYUV(sfmt, &shsub, &svsub, &swide, &sfull);
++	bool dbi = m2IsBiplanarYUV(dfmt, &dhsub, &dvsub, &dwide, &dfull);
++	uint32_t sw1p = 0, sh1p = 0, sbpr1 = 0, sbpe1 = 0;
++	uint32_t dw1p = 0, dh1p = 0, dbpr1 = 0, dbpe1 = 0;
++	uint8_t * sp1 = sbi ? m2PlaneBase(src, 1, &sw1p, &sh1p, &sbpr1, &sbpe1) : NULL;
++	uint8_t * dp1 = dbi ? m2PlaneBase(dst, 1, &dw1p, &dh1p, &dbpr1, &dbpe1) : NULL;
++	if ((sbi && sp1 == NULL) || (dbi && dp1 == NULL)) {
++		return kIOReturnBadArgument;
++	}
++
++	bool nearest = (req->flags & kM2FlagNearestFilter) != 0;
++	uint32_t xform = (uint32_t) (req->flags & 7ULL);
++
++	m2LogTransfer(req, sfmt, sw0, sh0, dfmt, dw0, dh0, dx0, dy0, dw, dh);
++
++	/* Full-frame BGRA writeback. Match the general path's sample positions,
++	 * computing chroma only for the top left pixel in each 2x2 block. */
++	if (sfmt == FOURCC('B', 'G', 'R', 'A') && dfmt == FOURCC('4', '2', '0', 'f') &&
++	    !xform && !dx0 && !dy0 && !sx16 && !sy16 && ((dw | dh) & 1u) == 0 &&
++	    sw16 == maxSX && sh16 == maxSY && sbpe0 == 4 && dbpe0 == 1 && dbpe1 == 2 &&
++	    dw1p >= dw / 2 && dh1p >= dh / 2) {
++		for (uint32_t y = 0; y < dh; y++) {
++			if (m2Aborted(abortGen, startGen)) return kIOReturnAborted;
++			const uint8_t *row = sp0 + ((uint64_t)y * sh0 / dh) * sbpr0;
++			uint8_t *luma = dp0 + (size_t)y * dbpr0;
++			uint8_t *uv = dp1 + (size_t)(y / 2) * dbpr1;
++			for (uint32_t x = 0; x < dw; x++) {
++				const uint8_t *pixel = row + ((uint64_t)x * sw0 / dw) * 4;
++				int b = pixel[0], g = pixel[1], r = pixel[2];
++				luma[x] = (uint8_t)((77 * r + 150 * g + 29 * b + 128) >> 8);
++				if (((x | y) & 1u) == 0) {
++					uv[x] = (uint8_t)clampS32(((-43 * r - 85 * g + 128 * b + 128) >> 8) + 128, 0, 255);
++					uv[x + 1] = (uint8_t)clampS32(((128 * r - 107 * g - 21 * b + 128) >> 8) + 128, 0, 255);
++				}
++			}
++		}
++		return kIOReturnSuccess;
++	}
++
++	if (sfmt == FOURCC('4', '2', '0', 'f') && dfmt == FOURCC('4', '2', '0', 'v') &&
++	    !xform && !dx0 && !dy0 && !sx16 && !sy16 && ((dw | dh) & 1u) == 0 &&
++	    sw16 == ((uint64_t)dw << 16) && sh16 == ((uint64_t)dh << 16) &&
++	    sbpe0 == 1 && dbpe0 == 1 && sbpe1 == 2 && dbpe1 == 2 &&
++	    sw1p >= dw / 2 && dw1p >= dw / 2 && sh1p >= dh / 2 && dh1p >= dh / 2) {
++		return m2VideoRange<219>(sp0, sbpr0, dp0, dbpr0, dw, dh, abortGen, startGen) &&
++		    m2VideoRange<224>(sp1, sbpr1, dp1, dbpr1, dw, dh / 2, abortGen, startGen) ?
++		    kIOReturnSuccess : kIOReturnAborted;
++	}
++
++	/* Fast biplanar YUV -> YUV path (covers 420f/420v/xf20/x420 pyramid, rotation & encoder transfers). */
++	if (sbi && dbi && sfull == dfull) {
++		if (!m2ScalePlane(sp0, sw0, sh0, sbpr0, swide, dp0, dw0, dh0, dbpr0, dwide, 1,
++		    sx16, sy16, sw16, sh16, dx0, dy0, dw, dh, nearest, xform, abortGen, startGen)) {
++			return kIOReturnAborted;
++		}
++		uint32_t cdx0 = dx0 / dhsub, cdy0 = dy0 / dvsub;
++		uint32_t cdw = (dw + dhsub - 1) / dhsub, cdh = (dh + dvsub - 1) / dvsub;
++		if (cdx0 < dw1p && cdy0 < dh1p) {
++			if (cdw > dw1p - cdx0) cdw = dw1p - cdx0;
++			if (cdh > dh1p - cdy0) cdh = dh1p - cdy0;
++			if (!m2ScalePlane(sp1, sw1p, sh1p, sbpr1, swide, dp1, dw1p, dh1p, dbpr1, dwide, 2,
++			    sx16 / shsub, sy16 / svsub, sw16 / shsub, sh16 / svsub,
++			    cdx0, cdy0, cdw, cdh, nearest, xform, abortGen, startGen)) {
++				return kIOReturnAborted;
++			}
++		}
++		return kIOReturnSuccess;
++	}
++
++	/* Fast exact 1:1 copy for identical single-plane formats without rotation. */
++	if (!sbi && !dbi && sfmt == dfmt && sbpe0 == dbpe0 && xform == 0 &&
++	    (req->flags & kM2FlagAlphaOverride) == 0 &&
++	    (sx16 & 0xffffu) == 0 && (sy16 & 0xffffu) == 0 &&
++	    (sw16 >> 16) == dw && (sh16 >> 16) == dh) {
++		uint32_t sx0 = (uint32_t) (sx16 >> 16), sy0 = (uint32_t) (sy16 >> 16);
++		size_t rowBytes = (size_t) dw * dbpe0;
++		for (uint32_t y = 0; y < dh; y++) {
++			bcopy(sp0 + (size_t) (sy0 + y) * sbpr0 + (size_t) sx0 * sbpe0,
++			    dp0 + (size_t) (dy0 + y) * dbpr0 + (size_t) dx0 * dbpe0, rowBytes);
++		}
++		return kIOReturnSuccess;
++	}
++
++	/*
++	 * General path: handles CSC (YUV <-> BGRA/RGBA), half-float, flips, and CW rotations. A format it
++	 * has no texel access for is refused, as the scaler refuses formats it does not support, and the
++	 * caller converts another way; read as BGRA, a one-byte luma plane came out as four narrow copies.
++	 */
++	if (!m2HasTexelAccess(sfmt) || !m2HasTexelAccess(dfmt)) {
++		static uint32_t refused;
++
++		if (refused++ < 16) {
++			IOLog("MiniM2Scaler: %c%c%c%c -> %c%c%c%c refused: no texel access for that format\n",
++			    (char) (sfmt >> 24), (char) (sfmt >> 16), (char) (sfmt >> 8), (char) sfmt,
++			    (char) (dfmt >> 24), (char) (dfmt >> 16), (char) (dfmt >> 8), (char) dfmt);
++		}
++		return kIOReturnUnsupported;
++	}
++	bool rot90 = (xform & kM2FlagRotate90) != 0;
++	bool flipH = (xform & kM2FlagFlipH) != 0;
++	bool flipV = (xform & kM2FlagFlipV) != 0;
++	uint16_t alphaOv = (uint16_t) ((req->alphaOverride & 0xffu) << 8);
++	bool hasAlphaOv = (req->flags & kM2FlagAlphaOverride) != 0;
++
++	for (uint32_t y = 0; y < dh; y++) {
++		if (m2Aborted(abortGen, startGen)) {
++			return kIOReturnAborted;
++		}
++		for (uint32_t x = 0; x < dw; x++) {
++			uint32_t ux = flipH ? (dw - 1 - x) : x;
++			uint32_t uy = flipV ? (dh - 1 - y) : y;
++			uint32_t tx = rot90 ? uy : ux;
++			uint32_t ty = rot90 ? (dw - 1 - ux) : uy;
++			uint32_t denomX = rot90 ? dh : dw;
++			uint32_t denomY = rot90 ? dw : dh;
++			uint64_t fx = sx16 + ((sw16 * tx) / (denomX ? denomX : 1));
++			uint64_t fy = sy16 + ((sh16 * ty) / (denomY ? denomY : 1));
++			uint32_t ix = (uint32_t) (fx >> 16);
++			uint32_t iy = (uint32_t) (fy >> 16);
++			uint16_t rgba[4];
++
++			m2SampleRGBA16(sfmt, sp0, sw0, sh0, sbpr0, sp1, sw1p, sh1p, sbpr1, ix, iy, rgba);
++			if (hasAlphaOv) {
++				rgba[3] = alphaOv;
++			}
++			if (!dbi) {
++				m2StoreSinglePlaneRGBA16(dfmt, dp0, dbpr0, dx0 + x, dy0 + y, rgba);
++			} else {
++				int32_t r8 = m2RoundedByte(rgba[0]);
++				int32_t g8 = m2RoundedByte(rgba[1]);
++				int32_t b8 = m2RoundedByte(rgba[2]);
++				int32_t y8, cb8, cr8;
++				if (dfull) {
++					y8 = clampS32((77 * r8 + 150 * g8 + 29 * b8 + 128) >> 8, 0, 255);
++					cb8 = clampS32(((-43 * r8 - 85 * g8 + 128 * b8 + 128) >> 8) + 128, 0, 255);
++					cr8 = clampS32(((128 * r8 - 107 * g8 - 21 * b8 + 128) >> 8) + 128, 0, 255);
++				} else {
++					y8 = clampS32(((66 * r8 + 129 * g8 + 25 * b8 + 128) >> 8) + 16, 16, 235);
++					cb8 = clampS32(((-38 * r8 - 74 * g8 + 112 * b8 + 128) >> 8) + 128, 16, 240);
++					cr8 = clampS32(((112 * r8 - 94 * g8 - 18 * b8 + 128) >> 8) + 128, 16, 240);
++				}
++				uint32_t ox = dx0 + x, oy = dy0 + y;
++				if (dwide) {
++					((uint16_t *) (dp0 + (size_t) oy * dbpr0))[ox] = (uint16_t) ((y8 << 8) | y8);
++				} else {
++					dp0[(size_t) oy * dbpr0 + ox] = (uint8_t) y8;
++				}
++				if ((ox % dhsub) == 0 && (oy % dvsub) == 0) {
++					uint32_t cx = ox / dhsub, cy = oy / dvsub;
++					if (cx < dw1p && cy < dh1p) {
++						if (dwide) {
++							uint16_t * cptr = (uint16_t *) (dp1 + (size_t) cy * dbpr1);
++							cptr[cx * 2] = (uint16_t) ((cb8 << 8) | cb8);
++							cptr[cx * 2 + 1] = (uint16_t) ((cr8 << 8) | cr8);
++						} else {
++							dp1[(size_t) cy * dbpr1 + cx * 2] = (uint8_t) cb8;
++							dp1[(size_t) cy * dbpr1 + cx * 2 + 1] = (uint8_t) cr8;
++						}
++					}
++				}
++			}
++		}
++	}
++	return kIOReturnSuccess;
++}
++
++static void
++m2ComputeHistogram(const struct m2scaler_req * req, MiniIOSurface * dst, uint32_t outHist[3][128])
++{
++	bzero(outHist, sizeof(uint32_t) * 3 * 128);
++	uint32_t dw0 = 0, dh0 = 0, dbpr0 = 0, dbpe0 = 0;
++	uint8_t * dp0 = m2PlaneBase(dst, 0, &dw0, &dh0, &dbpr0, &dbpe0);
++	if (dp0 == NULL || dw0 == 0 || dh0 == 0) {
++		return;
++	}
++	uint32_t hx0 = req->histOffsetX < dw0 ? req->histOffsetX : 0;
++	uint32_t hy0 = req->histOffsetY < dh0 ? req->histOffsetY : 0;
++	uint32_t hw = req->histWidth ? req->histWidth : (dw0 - hx0);
++	uint32_t hh = req->histHeight ? req->histHeight : (dh0 - hy0);
++	if (hw > dw0 - hx0) hw = dw0 - hx0;
++	if (hh > dh0 - hy0) hh = dh0 - hy0;
++
++	uint32_t dhsub = 1, dvsub = 1;
++	bool dwide = false, dfull = true;
++	bool dbi = m2IsBiplanarYUV(dst->info.pixelFormat, &dhsub, &dvsub, &dwide, &dfull);
++	uint32_t dw1p = 0, dh1p = 0, dbpr1 = 0, dbpe1 = 0;
++	uint8_t * dp1 = dbi ? m2PlaneBase(dst, 1, &dw1p, &dh1p, &dbpr1, &dbpe1) : NULL;
++
++	for (uint32_t y = hy0; y < hy0 + hh; y++) {
++		for (uint32_t x = hx0; x < hx0 + hw; x++) {
++			if (dbi && dp1 != NULL) {
++				uint8_t y8 = dwide ?
++				    (uint8_t) (((const uint16_t *) (dp0 + (size_t) y * dbpr0))[x] >> 8) :
++				    dp0[(size_t) y * dbpr0 + x];
++				uint32_t cx = (x / dhsub < dw1p) ? (x / dhsub) : (dw1p - 1);
++				uint32_t cy = (y / dvsub < dh1p) ? (y / dvsub) : (dh1p - 1);
++				uint8_t cb8, cr8;
++				if (dwide) {
++					const uint16_t * cptr = (const uint16_t *) (dp1 + (size_t) cy * dbpr1);
++					cb8 = (uint8_t) (cptr[cx * 2] >> 8);
++					cr8 = (uint8_t) (cptr[cx * 2 + 1] >> 8);
++				} else {
++					cb8 = dp1[(size_t) cy * dbpr1 + cx * 2];
++					cr8 = dp1[(size_t) cy * dbpr1 + cx * 2 + 1];
++				}
++				outHist[0][y8 >> 1]++;
++				outHist[1][cb8 >> 1]++;
++				outHist[2][cr8 >> 1]++;
++			} else {
++				uint16_t rgba[4];
++				m2SampleRGBA16(dst->info.pixelFormat, dp0, dw0, dh0, dbpr0,
++				    NULL, 0, 0, 0, x, y, rgba);
++				outHist[0][(rgba[0] >> 9) & 0x7fu]++;
++				outHist[1][(rgba[1] >> 9) & 0x7fu]++;
++				outHist[2][(rgba[2] >> 9) & 0x7fu]++;
++			}
++		}
++	}
++}
++
++class AppleM2ScalerCSCDriver : public IOService
++{
++	OSDeclareDefaultStructors(AppleM2ScalerCSCDriver);
++};
++
++OSDefineMetaClassAndStructors(AppleM2ScalerCSCDriver, IOService);
++
++class AppleM2ScalerCSCDriverUserClient : public IOUserClient
++{
++	OSDeclareDefaultStructors(AppleM2ScalerCSCDriverUserClient);
++
++private:
++	task_t          fTask;
++	IOLock *        fLock;
++	mach_port_t     fNotifyPort;
++	bool            fClosed;
++	volatile uint32_t fAbortGen;
++	uint32_t        fLastHist[3][128];
++
++public:
++	virtual bool initWithTask(task_t owningTask, void * securityID, UInt32 type,
++	    OSDictionary * properties) APPLE_KEXT_OVERRIDE;
++	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	virtual void free(void) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn registerNotificationPort(mach_port_t port, UInt32 type,
++	    io_user_reference_t refCon) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments * args,
++	    IOExternalMethodDispatch * dispatch, OSObject * target, void * reference) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AppleM2ScalerCSCDriverUserClient, IOUserClient);
++
++bool
++AppleM2ScalerCSCDriverUserClient::initWithTask(task_t owningTask, void * securityID, UInt32 type,
++    OSDictionary * properties)
++{
++	if (!IOUserClient::initWithTask(owningTask, securityID, type, properties)) {
++		return false;
++	}
++	fTask = owningTask;
++	return true;
++}
++
++bool
++AppleM2ScalerCSCDriverUserClient::start(IOService * provider)
++{
++	if (!IOUserClient::start(provider)) {
++		return false;
++	}
++	fLock = IOLockAlloc();
++	return fLock != NULL;
++}
++
++IOReturn
++AppleM2ScalerCSCDriverUserClient::clientClose(void)
++{
++	if (fLock != NULL) {
++		IOLockLock(fLock);
++		fClosed = true;
++		IOLockUnlock(fLock);
++	}
++	__atomic_add_fetch(&fAbortGen, 1u, __ATOMIC_RELEASE);
++	if (!isInactive()) {
++		terminate();
++	}
++	return kIOReturnSuccess;
++}
++
++void
++AppleM2ScalerCSCDriverUserClient::free(void)
++{
++	if (fNotifyPort != MACH_PORT_NULL) {
++		releaseNotificationPort(fNotifyPort);
++		fNotifyPort = MACH_PORT_NULL;
++	}
++	if (fLock != NULL) {
++		IOLockFree(fLock);
++		fLock = NULL;
++	}
++	IOUserClient::free();
++}
++
++IOReturn
++AppleM2ScalerCSCDriverUserClient::registerNotificationPort(mach_port_t port, UInt32 type,
++    io_user_reference_t refCon __unused)
++{
++	if (type >= 4) {
++		return kIOReturnBadArgument;
++	}
++	IOLockLock(fLock);
++	mach_port_t old = fNotifyPort;
++	fNotifyPort = port;
++	IOLockUnlock(fLock);
++	if (old != MACH_PORT_NULL) {
++		releaseNotificationPort(old);
++	}
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AppleM2ScalerCSCDriverUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments * args,
++    IOExternalMethodDispatch * dispatch __unused, OSObject * target __unused, void * reference __unused)
++{
++	static uint64_t sLoggedSelectors;
++
++	switch (selector) {
++	case kM2MethodAbortTransfers:
++		__atomic_add_fetch(&fAbortGen, 1u, __ATOMIC_RELEASE);
++		return kIOReturnSuccess;
++
++	case kM2MethodCaptureSurface:
++	case kM2MethodAbortCaptures:
++	case kM2MethodSetCustomFilter:
++	case kM2MethodGetTransformEstimation:
++	case kM2MethodSetProperty:
++		return kIOReturnSuccess;
++
++	case kM2MethodGetHistogram: {
++		if (args->structureInput == NULL || args->structureInputSize < sizeof(uint64_t)) {
++			return kIOReturnBadArgument;
++		}
++		uint64_t userHistPtr = *(const uint64_t *) args->structureInput;
++		if (userHistPtr == 0) {
++			return kIOReturnBadArgument;
++		}
++		uint32_t tmpHist[3][128];
++		IOLockLock(fLock);
++		bcopy(fLastHist, tmpHist, sizeof(tmpHist));
++		IOLockUnlock(fLock);
++		return copyout(tmpHist, (user_addr_t) userHistPtr, sizeof(tmpHist)) == 0 ?
++		    kIOReturnSuccess : kIOReturnVMError;
++	}
++
++	case kM2MethodTransformSurface: {
++		if (args->structureInput == NULL || args->structureInputSize < sizeof(struct m2scaler_req)) {
++			return kIOReturnBadArgument;
++		}
++		uint32_t startGen = __atomic_load_n(&fAbortGen, __ATOMIC_ACQUIRE);
++		const struct m2scaler_req * req = (const struct m2scaler_req *) args->structureInput;
++		if (!m2Aborted(&fAbortGen, startGen) && req->srcEventPort != 0 && req->srcEventWait != 0) {
++			(void) MiniIOSurfaceWaitSharedEvent(fTask, req->srcEventPort, req->srcEventWait, 1000);
++		}
++		if (!m2Aborted(&fAbortGen, startGen) && req->dstEventPort != 0 && req->dstEventWait != 0) {
++			(void) MiniIOSurfaceWaitSharedEvent(fTask, req->dstEventPort, req->dstEventWait, 1000);
++		}
++		IOReturn ret = kIOReturnAborted;
++		if (!m2Aborted(&fAbortGen, startGen)) {
++			MiniIOSurface * src = MiniIOSurfaceCopy(req->srcSurfaceID);
++			MiniIOSurface * dst = MiniIOSurfaceCopy(req->dstSurfaceID);
++			if (src == NULL || dst == NULL) {
++				if (src != NULL) MiniIOSurfaceDrop(src);
++				if (dst != NULL) MiniIOSurfaceDrop(dst);
++				return kIOReturnBadArgument;
++			}
++			if (!m2Aborted(&fAbortGen, startGen)) {
++				(void) MiniIOSurfaceDrawn(src, 250);
++			}
++			if (!m2Aborted(&fAbortGen, startGen)) {
++				ret = m2ExecuteTransfer(req, src, dst, &fAbortGen, startGen);
++			}
++			if (ret == kIOReturnSuccess) {
++				if (req->histBinMode != 0) {
++					uint32_t hist[3][128];
++					m2ComputeHistogram(req, dst, hist);
++					IOLockLock(fLock);
++					bcopy(hist, fLastHist, sizeof(fLastHist));
++					IOLockUnlock(fLock);
++				}
++				__atomic_add_fetch(&dst->shared()->seed, 1u, __ATOMIC_RELEASE);
++			}
++			MiniIOSurfaceDrop(src);
++			MiniIOSurfaceDrop(dst);
++		}
++
++		if (req->srcEventPort != 0 && req->srcEventSignal != 0) {
++			(void) MiniIOSurfaceSignalSharedEvent(fTask, req->srcEventPort, req->srcEventSignal);
++		}
++		if (req->dstEventPort != 0 && req->dstEventSignal != 0) {
++			(void) MiniIOSurfaceSignalSharedEvent(fTask, req->dstEventPort, req->dstEventSignal);
++		}
++		if (req->callback != 0 && (req->flags & kM2FlagSkipAsyncCallback) == 0) {
++			OSAsyncReference64 ref;
++			bool shouldSend = false;
++
++			IOLockLock(fLock);
++			if (!fClosed && fNotifyPort != MACH_PORT_NULL) {
++				setAsyncReference64(ref, fNotifyPort, req->callback, req->refcon1, fTask);
++				shouldSend = true;
++			}
++			IOLockUnlock(fLock);
++			if (shouldSend) {
++				io_user_reference_t arg = req->refcon2;
++				IOUserClient::sendAsyncResult64(ref, ret, &arg, 1);
++			}
++		}
++		return ret;
++	}
++
++	default:
++		if (selector < 64 && (sLoggedSelectors & (1ULL << selector)) == 0) {
++			sLoggedSelectors |= 1ULL << selector;
++			IOLog("MiniM2Scaler: selector %u not implemented (in %u/%u out %u/%u)\n",
++			    selector, args->scalarInputCount, args->structureInputSize,
++			    args->scalarOutputCount, args->structureOutputSize);
++		}
++		return kIOReturnUnsupported;
++	}
++}
++
++static void
++setNumber(OSDictionary * dict, const char * key, uint32_t value)
++{
++	OSNumber * num = OSNumber::withNumber(value, 32);
++	if (num != NULL) {
++		dict->setObject(key, num);
++		num->release();
++	}
++}
++
++void
++MiniM2ScalerStart(IOService * provider)
++{
++	AppleM2ScalerCSCDriver * svc = OSTypeAlloc(AppleM2ScalerCSCDriver);
++	OSDictionary * caps = OSDictionary::withCapacity(48);
++
++	if (svc == NULL || caps == NULL || !svc->init() || !svc->attach(provider)) {
++		OSSafeReleaseNULL(svc);
++		OSSafeReleaseNULL(caps);
++		IOLog("MiniM2Scaler: cannot create AppleM2ScalerCSCDriver\n");
++		return;
++	}
++	setNumber(caps, "IOSurfaceAcceleratorScalerVersion", 0x40007);
++	setNumber(caps, "IOSurfaceAcceleratorFilterVerticalTapsCount", 4);
++	setNumber(caps, "IOSurfaceAcceleratorFilterHorizontalTapsCount", 8);
++	setNumber(caps, "IOSurfaceAcceleratorFilterVerticalPhasesCount", 16);
++	setNumber(caps, "IOSurfaceAcceleratorFilterHorizontalPhasesCount", 16);
++	setNumber(caps, "IOSurfaceAcceleratorFilterCoefficientsPrePointBits", 2);
++	setNumber(caps, "IOSurfaceAcceleratorFilterCoefficientsPostPointBits", 14);
++	setNumber(caps, "IOSurfaceAcceleratorCapabilitiesSymmetricScaling", 1);
++	setNumber(caps, "kSurfaceAcceleratorCapabilitiesHistogramValues", 128);
++	setNumber(caps, "IOSurfaceAcceleratorFormatIn2Planes420", 1);
++	setNumber(caps, "IOSurfaceAcceleratorFormatOut2Planes420", 1);
++	setNumber(caps, "IOSurfaceAcceleratorFormatIn2Planes422", 1);
++	setNumber(caps, "IOSurfaceAcceleratorFormatOut2Planes422", 1);
++	setNumber(caps, "IOSurfaceAcceleratorFormatIn2Planes42010", 1);
++	setNumber(caps, "IOSurfaceAcceleratorFormatOut2Planes42010", 1);
++	setNumber(caps, "IOSurfaceAcceleratorFormatIn2Planes42210", 1);
++	setNumber(caps, "IOSurfaceAcceleratorFormatOut2Planes42210", 1);
++	setNumber(caps, "IOSurfaceAcceleratorFormatInRGBA8888", 1);
++	setNumber(caps, "IOSurfaceAcceleratorFormatInLumaOnlyL008", 1);
++	setNumber(caps, "IOSurfaceAcceleratorFormatOutLumaOnlyL008", 1);
++	setNumber(caps, "IOSurfaceAcceleratorFormatInLumaOnlyL016", 1);
++	setNumber(caps, "IOSurfaceAcceleratorFormatOutLumaOnlyL016", 1);
++	setNumber(caps, "IOSurfaceAcceleratorFormatInARGB1555", 0);
++	setNumber(caps, "IOSurfaceAcceleratorCapabilitiesMinSourceWidth", 2);
++	setNumber(caps, "IOSurfaceAcceleratorCapabilitiesMinSourceHeight", 2);
++	setNumber(caps, "IOSurfaceAcceleratorCapabilitiesMaxSourceWidth", 16384);
++	setNumber(caps, "IOSurfaceAcceleratorCapabilitiesMaxSourceHeight", 16384);
++	setNumber(caps, "IOSurfaceAcceleratorCapabilitiesMinDestWidth", 2);
++	setNumber(caps, "IOSurfaceAcceleratorCapabilitiesMinDestHeight", 2);
++	setNumber(caps, "IOSurfaceAcceleratorCapabilitiesMaxDestWidth", 16384);
++	setNumber(caps, "IOSurfaceAcceleratorCapabilitiesMaxDestHeight", 16384);
++	setNumber(caps, "IOSurfaceAcceleratorCapabilitiesMaxHUpscale", 16);
++	setNumber(caps, "IOSurfaceAcceleratorCapabilitiesMaxHDownscale", 16);
++	setNumber(caps, "IOSurfaceAcceleratorCapabilitiesMaxVUpscale", 16);
++	setNumber(caps, "IOSurfaceAcceleratorCapabilitiesMaxVDownscale", 16);
++	setNumber(caps, "IOSurfaceAcceleratorCapabilitiesFractionalDimensions", 1);
++	setNumber(caps, "IOSurfaceAcceleratorCapabilitiesIdentityCSC", 1);
++	setNumber(caps, "IOSurfaceAcceleratorHCUApiVersion", 1);
++	setNumber(caps, "IOSurfaceAcceleratorHDRApiVersion", 1);
++	setNumber(caps, "IOSurfaceAcceleratorASEApiVersion", 1);
++
++	svc->setProperty(kIOUserClientClassKey, "AppleM2ScalerCSCDriverUserClient");
++	svc->setProperty("IOSurfaceAcceleratorCapabilitiesDict", caps);
++	caps->release();
++	svc->registerService();
++	svc->release();
++}
+diff --git a/kernel/patches/0001-build.patch b/kernel/patches/0001-build.patch
+index 4b4ec47..8539b75 100644
+--- a/kernel/patches/0001-build.patch
++++ b/kernel/patches/0001-build.patch
+@@ -80,7 +80,6 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
+  kern_debug.o_INCFLAGS += -I$(SRCROOT)/osfmk
+  
+ diff --git a/bsd/conf/files b/bsd/conf/files
+-index 60d8aa6..9a79136 100644
+ --- a/bsd/conf/files
+ +++ b/bsd/conf/files
+ @@ -108,6 +108,66 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+@@ -208,12 +207,13 @@ diff --git a/iokit/IOKit/IOCircularDataQueueImplementation.h b/iokit/IOKit/IOCir
+ diff --git a/iokit/conf/files b/iokit/conf/files
+ --- a/iokit/conf/files
+ +++ b/iokit/conf/files
+-@@ -80,6 +80,16 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
++@@ -80,6 +80,17 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
+  iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
+  
+  iokit/Kernel/IOPlatformExpert.cpp			optional iokitcpp
+ +iokit/Kernel/GenericARMPE.cpp			optional iokitcpp
+ +iokit/Kernel/MiniIOSurface.cpp			optional iokitcpp
+++iokit/Kernel/MiniM2Scaler.cpp			optional iokitcpp
+ +iokit/Kernel/MiniIOMobileFramebuffer.cpp		optional iokitcpp
+ +iokit/Kernel/BoardGPU.cpp				optional iokitcpp
+ +iokit/Kernel/BoardWLAN.cpp			optional iokitcpp

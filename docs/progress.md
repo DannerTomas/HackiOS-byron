@@ -44,7 +44,7 @@ This document tracks the detailed stage-by-stage bringup notes, hardware measure
 | **5g: DMIC Mic, Dual TFA9866 Speakers & 24 MHz Timebase** | `0010` | Direct LPASS DMIC (`TX2_DEC2`, 2.4 MHz VA clock, cleared `TX2/VA0 ADPT` for -72 dBFS floor, +12 dB gain, `48,000 fps`, `err=0`, `0 reads short`, `ring_overflows=0`); Dual NXP TFA9866 stereo speakers (`0x34`/`0x35` on `i2c13`, `MANSTATE=9`, warm standby `< 1 ms`, `guard.c` HPF + `-8.0 dB` PCM ceiling); **19.2 MHz → 24 MHz Mach timebase scaling** (`hakios_mach_timebase.h` + `locore.s` EL0 `-3/-4` fastpath) fixing iOS 26 `CoreAudio` 42,273 fps clamp → exact `~48,000 fps` (`underruns: 60 → 1`) |
 | **5h: Mesa/AIR Sync, Zero-Copy `'LA08'` & Bounded Scanout Guard** | `0011` | Mesa 26.2.5 `0010` (`cbuf_written`), `0011` (`is_shared` no-shadow), `0019` (`fd_context_all_dirty` + unbound texture slot zeroing), `0021` (`zero_ubo_mem`); `air_metal.c` FB-switch `pipe->flush()` & `u_blitter`/compute state invalidation; `drawable.m` zero-copy `'LA08'` import; `metal_driver.m` full hash + 16 ms refresh on small fallback surfaces; bounded 9 ms `shownUntil` scanout guard (`0` GPU timeouts, sustained `118 fps` direct display) |
 
-### Stage 6 — SM8850 Titan 1080 Camera Bring-up (`0012`)
+### Stage 6 — SM8850 Titan 1080 Camera Bring-up (`0012`, `0013`)
 - **Phase 1 (Hardware-Verified)**:
   - Verified `byron` sensor power rails (RPMh VRM `BOB2` + `PM8010@c` LDOs with SPMI-1 RO telemetry), `cambistmclkcc` 19.2 MHz XO MCLKs, and bit-bang QUPv3 I2C Chip IDs for both D-PHY4 cameras: Front `OV32D40` (`slot 1`, `0x5632 @ 0x300a`) and Rear Ultra-Wide `OV50M40` (`slot 2`, `0x504d @ 0x300b`).
   - Verified Titan 1080 `TPG15 -> CSID0 -> VFE0 (WM 0x17 @ 0x2c00) -> apps_smmu (SID 0x1c00, ctx 79) -> DDR` RAW10 DMA (`frames=3`, 0 SMMU faults).
@@ -61,7 +61,14 @@ This document tracks the detailed stage-by-stage bringup notes, hardware measure
     - Rear `OV50M40` mode 1 (`4096×3072` RAW10 @ 30 fps, `CSIPHY2`): `bd=6/6`, `sof=6`, `279 ms`, `rx_err=0`, `0` SMMU faults, all 3 ring slots `sent=0` (`3,932,160` real words/slot), `ae=1/1`.
     - Front `OV32D40` mode 1 (`3264×2448` RAW10 @ 30 fps, `CSIPHY4`): `bd=6/6`, `sof=6`, `283 ms`, `rx_err=0`, `0` SMMU faults, all 3 ring slots `sent=0` (`2,496,960` real words/slot), `ae=1/1`.
     - Rear `OV50M40` 2nd switch (`rear2`): `bd=4/4`, `sof=4`, `212 ms`, `rx_err=0`, all 3 slots `sent=0`.
-  - **Next**: Interactive iOS `Camera.app` visual/orientation check (`cam8850=6`), then C-PHY 3-trio bring-up for Rear Wide `S5KHP9` (`slot 0`) & Telephoto `IMX882` (`slot 3`).
+  - **Phase 4 — iOS 26.6.2 `Camera.app` Live Preview, Factory V6.1.4 Color & Aspect Ratio (`0013`, Hardware-Verified)**:
+    - **Userland stability (`inject_capture.c` + system image)**: Restored 17 essential Camera / CoreImage / PortraitFilters `.metallib` files in local `system26-prune.apfs`; decoupled `flashlight_done`/`camera_done`; hooked both `BWFigCaptureDeviceVendor` factories; capped `23G90` noise-reduction/fusion scheme `4 → 2 (GNR)` and aligned `CMCapture` compression caps (`0` `cameracaptured` crashes).
+    - **Default rear camera & boot power (`camera_device.c` + `run.c`)**: Added `camera-front = 1` under `/arm-io/isp` in UEFI DT; stopped starting camera workers inside `device_request_streams()` (deferring to `stream_start()` and stopping in `device_relinquish_streams()`), fixing default-front startup and boot-time front-camera waste.
+    - **Factory V6.1.4 color tuning & Bayer fix (`camtuning.py`, `camsensor.py`, `camera_sm8850.c`)**: Added Qualcomm Chromatix **Parameter Parser V6.1.4** (`cc14_ipe_v2` CCM + `lsc502_tfe_v2` 17×13 LSC) extraction to `camtuning.py` (generating local `camera-ov50m40.isp` with 27 CCM / 8 LSC and `camera-ov32d40.isp` with 22 CCM / 8 LSC); fixed `camsensor.py` `parse_v6()` CFA offset from `mw[7]` → `mw[1]` (`BGGR` = `3` across all modes of both sensors), eliminating severe green/purple tint.
+    - **Aspect ratio & `AppleM2ScalerCSCDriver` (`MiniM2Scaler.cpp` + `inject_capture.c`)**: Ported `AppleM2ScalerCSCDriver` into XNU IOKit; hooked `-[BWPixelTransferNode renderSampleBuffer:forInput:]` to resolve live output dimensions (`1200×2608`) from `output.liveFormat/videoFormat/resolvedVideoFormat` and inject aspect-preserving `FinalCropRect` (`0.000, 0.193, 1.000×0.614`), eliminating vertical `1.63×` stretching.
+    - **Preview stall reduction (`camera_sm8850.c`)**: Brought up `csiphy_dphy4_up()` before `CSID0/VFE0` arm; added 2 ms `CSID0+VFE0` soft re-arm on `0x91e04` stalls (replacing 3.5–4.5 s full restarts); wrote `0x3840` (`VTS[23:16]`) and deferred I2C exposure updates off `SOF`; kept `darwin_frames_done` monotonic across soft re-arms.
+    - **Verified on hardware**: Default rear `OV50M40` preview & front `OV32D40` switching work with natural color, accurate aspect ratio, minimal stalls, and `4032×2268` still capture (`80–108 ms`).
+    - **Remaining polish**: Default `2x` zoom on first open, dense colorful grid-pattern noise / sharpness, and C-PHY 3-trio bring-up for Rear Main Wide `S5KHP9` (`1x`) & Telephoto `IMX882` (plus `0.5x` ultra-wide switching).
 
 ## Patch Index (`patches/hakios-pudding/`)
 
@@ -79,3 +86,4 @@ This document tracks the detailed stage-by-stage bringup notes, hardware measure
 | `0010-stage5g-dmic-mic-tfa9866-speakers-24mhz-timebase.patch` | Direct LPASS DMIC, Dual TFA9866 stereo speakers & 24 MHz timebase |
 | `0011-stage5h-display-mesa-metal-sync.patch` | Mesa `0010/0011/0019/0021`, AIR sync, zero-copy `'LA08'` & `shownUntil` guard |
 | `0012-stage6-camera-sm8850.patch` | SM8850 Titan 1080 camera (`OV50M40` + `OV32D40` live RAW10, `/dev/hakios-camera`, `camsensor.py`) |
+| `0013-stage6b-camera-color-aspect-m2scaler.patch` | iOS 26.6.2 `Camera.app` hooks, V6.1.4 CCM/LSC + `BGGR` fix, `AppleM2ScalerCSCDriver`, aspect `FinalCropRect` & stall recovery |

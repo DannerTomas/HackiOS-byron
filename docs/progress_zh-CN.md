@@ -44,7 +44,7 @@
 | **5g：DMIC 麦克风、双 TFA9866 扬声器与 24 MHz 时间基准** | `0010` | 直连 LPASS DMIC（`TX2_DEC2`，2.4 MHz VA 时钟，清零 `TX2/VA0 ADPT` 使静音底噪降至 -72 dBFS，+12 dB 增益，`48,000 fps`，`err=0`，`0 reads short`，`ring_overflows=0`）；双 NXP TFA9866 立体声功放（`i2c13` `0x34`/`0x35`，`MANSTATE=9`，热待机 `< 1 ms`，`guard.c` 高通 + `-8.0 dB` 软件限幅）；**19.2 MHz → 24 MHz Mach 时间基准缩放**（`hakios_mach_timebase.h` + `locore.s` EL0 `-3/-4` 快速路径）修复 iOS 26 `CoreAudio` 被钳位在 `42,273 fps` 的根因，恢复精确 `~48,000 fps`（欠载 `60 → 1`） |
 | **5h：Mesa/AIR 同步、`'LA08'` 零拷贝与有界扫出保护** | `0011` | 合入 Mesa 26.2.5 `0010`（`cbuf_written`）、`0011`（`is_shared` 禁止 shadow）、`0019`（`fd_context_all_dirty` + 尾部空纹理槽位清零）、`0021`（`zero_ubo_mem`）；`air_metal.c` FB 切换 `pipe->flush()` 与 `u_blitter`/compute 状态失效；`drawable.m` 零拷贝支持 `'LA08'`；`metal_driver.m` 小表面全哈希与 16 ms 轮询；9 ms 有界 `shownUntil` 扫出保护（`0` 次 GPU 死等超时，实测持续直显达 `118 fps`） |
 
-### Stage 6 — SM8850 Titan 1080 摄像头适配（`0012`）
+### Stage 6 — SM8850 Titan 1080 摄像头适配（`0012`、`0013`）
 - **Phase 1（实机通过）**：
   - 打通 `byron` 摄像头供电（RPMh VRM `BOB2` + `PM8010@c` LDO + SPMI-1 只读回读）、`cambistmclkcc` 19.2 MHz XO MCLK 及 QUPv3 软件 I2C，实机读出两颗 D-PHY4 传感器 Chip ID：前置 `OV32D40`（`slot 1`，`0x5632 @ 0x300a`）与后置超广角 `OV50M40`（`slot 2`，`0x504d @ 0x300b`）。
   - 打通 Titan 1080 `TPG15 -> CSID0 -> VFE0 (WM 0x17 @ 0x2c00) -> apps_smmu (SID 0x1c00, ctx 79) -> DDR` RAW10 真实 DMA 采集（`frames=3`，0 SMMU 故障）。
@@ -61,7 +61,14 @@
     - 后置 `OV50M40` mode 1（`4096×3072` RAW10 @ 30 fps，`CSIPHY2`）：`bd=6/6`、`sof=6`、`279 ms`、`rx_err=0`、`0` SMMU 故障，3 槽全写满真实像素（`sent=0`，`3,932,160` words/槽），AE 更新与 2 帧生效校验 `ae=1/1`。
     - 前置 `OV32D40` mode 1（`3264×2448` RAW10 @ 30 fps，`CSIPHY4`）：`bd=6/6`、`sof=6`、`283 ms`、`rx_err=0`、`0` SMMU 故障，3 槽全写满真实像素（`sent=0`，`2,496,960` words/槽），AE 校验 `ae=1/1`。
     - 后置 `OV50M40` 二次切回（`rear2`）：`bd=4/4`、`sof=4`、`212 ms`、`rx_err=0`，3 槽全满（`sent=0`）。
-  - **下一步**：实机进入 iOS `Camera.app` 核验取景画面/方向/色彩（已预打包 `byron-ios26-cam-ready.payload`），随后推进 C-PHY 3-trio 后置主摄 `S5KHP9`（`slot 0`）与长焦 `IMX882`（`slot 3`）。
+  - **Phase 4 — iOS 26.6.2 `Camera.app` 实机预览、原厂 V6.1.4 色彩与画面比例闭环（`0013`，实机通过）**：
+    - **用户态稳定性（`inject_capture.c` + 系统镜像）**：在本地 `system26-prune.apfs` 补齐 17 个核心 Camera / CoreImage / PortraitFilters `.metallib`；解耦 `flashlight_done`/`camera_done`；Hook 两个 `BWFigCaptureDeviceVendor` 工厂；将 `23G90` 降噪/融合方案 `4 → 2 (GNR)` 并对齐 `CMCapture` 压缩能力（`cameracaptured` 零崩溃）。
+    - **默认后摄与开机功耗（`camera_device.c` + `run.c`）**：UEFI 设备树 `/arm-io/isp` 新增 `camera-front = 1`；取消在 `device_request_streams()` 中提前启动采集线程（改为在 `stream_start()` 启动、`device_relinquish_streams()` 停止），修复首次打开默认前摄及开机前摄空跑问题。
+    - **原厂 V6.1.4 色彩标定与拜耳相位修复（`camtuning.py`、`camsensor.py`、`camera_sm8850.c`）**：扩展 `camtuning.py` 支持高通 Chromatix **Parameter Parser V6.1.4**（`cc14_ipe_v2` CCM + `lsc502_tfe_v2` 17×13 LSC），本地生成 `camera-ov50m40.isp`（27 组 CCM / 8 组 LSC）与 `camera-ov32d40.isp`（22 组 CCM / 8 组 LSC）；修正 `camsensor.py` `parse_v6()` CFA 偏移 `mw[7] → mw[1]`（两颗传感器所有模式均为 `BGGR = 3`），彻底消除严重偏色。
+    - **画面比例与 `AppleM2ScalerCSCDriver`（`MiniM2Scaler.cpp` + `inject_capture.c`）**：移植 `AppleM2ScalerCSCDriver` 到 XNU IOKit；Hook `-[BWPixelTransferNode renderSampleBuffer:forInput:]` 从 `output.liveFormat/videoFormat/resolvedVideoFormat` 获取真实输出尺寸（`1200×2608`）并注入保比例 `FinalCropRect`（`0.000, 0.193, 1.000×0.614`），彻底解决 `1.63×` 纵向拉伸。
+    - **预览卡顿缓解（`camera_sm8850.c`）**：调整 `darwin_start()` 为先启动 `csiphy_dphy4_up()` 再复位/布防 `CSID0/VFE0`；遇到 `0x91e04` 停帧时执行 2 ms 级 `CSID0+VFE0` 软重布防（替代 3.5–4.5 s 全链路重启）；补写 `0x3840`（`VTS[23:16]`）并避开 `SOF` 写 I2C 曝光；保持软重启期间帧计数单调递增。
+    - **实机验证**：首次打开默认后摄（`OV50M40`），前后摄切换正常，色彩自然、画面无拉伸、卡顿显著减少，`4032×2268` 静图拍照耗时 `80–108 ms`。
+    - **待继续优化**：首次进入默认 `2x` 变焦、颗粒状彩色网格噪点与清晰度、以及 C-PHY 3-trio 后置主摄 `S5KHP9`（`1x`）与长焦 `IMX882`（及 `0.5x` 超广角切换）。
 
 ## 补丁索引（`patches/hakios-pudding/`）
 
@@ -79,3 +86,4 @@
 | `0010-stage5g-dmic-mic-tfa9866-speakers-24mhz-timebase.patch` | 直连 LPASS DMIC、双 TFA9866 立体声扬声器与 24 MHz 时间基准 |
 | `0011-stage5h-display-mesa-metal-sync.patch` | Mesa `0010/0011/0019/0021`、AIR 同步、`'LA08'` 零拷贝与 `shownUntil` 保护 |
 | `0012-stage6-camera-sm8850.patch` | SM8850 Titan 1080 摄像头（`OV50M40` + `OV32D40` 实拍 RAW10、`/dev/hakios-camera`、`camsensor.py`） |
+| `0013-stage6b-camera-color-aspect-m2scaler.patch` | iOS 26.6.2 `Camera.app` Hook、V6.1.4 CCM/LSC 与 `BGGR` 修复、`AppleM2ScalerCSCDriver`、比例 `FinalCropRect` 与防卡顿重布防 |
