@@ -1,0 +1,856 @@
+diff --git a/components/camera/src/camera_device.c b/components/camera/src/camera_device.c
+index 648ec08..ec85abc 100644
+--- a/components/camera/src/camera_device.c
++++ b/components/camera/src/camera_device.c
+@@ -364,6 +364,7 @@ output_info(int width, int height)
+ 	put(o, "MaxScaleFactor", number_f(1));
+ 	put(o, "MinScaleFactor", number_f(1.0 / 32));
+ 	put(o, "OutputWidthAlignmentRequirement", number_i(16));
++	put(o, "GeometricDistortionCorrectionSupported", CFRetain(kCFBooleanTrue));
+ 	return o;
+ }
+ 
+@@ -504,12 +505,13 @@ static const struct camera {
+ 
+ /* the kernel's sensor whose frames a camera shows: the board's; a phone without a secondary sensor gives the back one's */
+ static uint32_t
+-sensor_of(const struct camera *camera, const struct hakios_camera_frame *head)
++sensor_of(const struct camera *camera, const struct hakios_camera_frame *head, bool want_superwide)
+ {
+ 	if (camera->kind == CAM_FRONT && head->darwin_front != HAKIOS_CAMERA_NONE) {
+ 		return head->darwin_front;
+ 	}
+-	if (camera->kind == CAM_SUPERWIDE && head->darwin_superwide != 0) {
++	if ((camera->kind == CAM_SUPERWIDE || (camera->kind == CAM_BACK && want_superwide)) &&
++	    head->darwin_superwide != 0) {
+ 		return (uint32_t)(head->darwin_superwide - 1u);
+ 	}
+ 	return head->darwin_back;
+@@ -525,6 +527,7 @@ struct stream {
+ 	int             format_index;
+ 	double          min_fps, max_fps;
+ 	float           zoom;           /* ZoomFactor: the picture is the middle 1/zoom of the sensor each way */
++	volatile bool   zoom_touched;   /* ZoomFactor written while graph_running */
+ 	const struct camera *camera;
+ 	CFStringRef     port;
+ 	bool            af_now;         /* a focus asked for (AutoFocusNow and the like): a search at the next frame */
+@@ -774,7 +777,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
+ 			return ERR_PARAM;
+ 		}
+ 		s->format_index = (int)i;
+-		say("stream: format %lld", (long long)i);
++		say("stream: %s format %lld", s->camera->name, (long long)i);
+ 		return 0;
+ 	}
+ 	if (key_is(key, "ZoomFactor")) {
+@@ -793,6 +796,9 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
+ 			say("stream: zoom %.2fx", zoom);
+ 		}
+ 		s->zoom = (float)zoom;
++		if (s->graph_running) {
++			s->zoom_touched = true;
++		}
+ 		return 0;
+ 	}
+ 	if (key_is(key, "MinimumFrameRate") || key_is(key, "MaximumFrameRate")) {
+@@ -827,11 +833,36 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
+ 			}
+ 			out = &s->out[k];
+ 			if (configs) {
+-				if (out->config != NULL) {
+-					CFRelease(out->config);
++				CFDictionaryRef old_cfg = out->config;
++				CFDictionaryRef new_cfg = CFGetTypeID(values[i]) == CFDictionaryGetTypeID() ? (CFDictionaryRef)values[i] : NULL;
++				CFTypeRef old_pool = old_cfg != NULL ? CFDictionaryGetValue(old_cfg, CFSTR("BufferPool")) : NULL;
++				CFTypeRef new_pool = new_cfg != NULL ? CFDictionaryGetValue(new_cfg, CFSTR("BufferPool")) : NULL;
++
++				if (new_cfg != NULL && new_pool == NULL && old_pool != NULL) {
++					/* Preserve BufferPool across incremental VideoOutputConfigurations updates (e.g. CropRect/GDC) */
++					CFMutableDictionaryRef merged = CFDictionaryCreateMutableCopy(NULL, 0, new_cfg);
++					if (merged != NULL) {
++						CFDictionarySetValue(merged, CFSTR("BufferPool"), old_pool);
++						out->config = merged;
++					} else {
++						out->config = CFRetain(new_cfg);
++						let_go(out);
++					}
++					if (old_cfg != NULL) {
++						CFRelease(old_cfg);
++					}
++				} else {
++					if (old_pool != new_pool) {
++						let_go(out);
++					}
++					if (old_cfg != NULL) {
++						CFRelease(old_cfg);
++					}
++					out->config = new_cfg != NULL ? CFRetain(new_cfg) : NULL;
++					if (new_pool != NULL) {
++						out->said_shape = false;
++					}
+ 				}
+-				let_go(out);
+-				out->config = CFGetTypeID(values[i]) == CFDictionaryGetTypeID() ? CFRetain(values[i]) : NULL;
+ 			} else if (enabled) {
+ 				int64_t on = 1;
+ 
+@@ -1504,7 +1535,8 @@ worker(void *context)
+ 	uint8_t *buffer = NULL;
+ 	size_t bytes = 0;
+ 	uint32_t tuned_for = ~0u;
+-	bool switched = false;
++	bool switched = false, want_superwide = false, seen_wide_zoom = false;
++	unsigned zoom_below = 0, zoom_above = 0;
+ 	float lux = -1, cct = -1;
+ 	struct af af = { 0 };
+ 	int device = open(HAKIOS_CAMERA_DEVICE, O_RDWR), failures = 0;
+@@ -1534,10 +1566,10 @@ worker(void *context)
+ 				}
+ 				continue;
+ 			}
+-			if (head.sensor != sensor_of(s->camera, &head)) {
++			if (head.sensor != sensor_of(s->camera, &head, want_superwide)) {
+ 				/* another camera's frames (the kernel's last sensor): changed, and the next ones are this one's */
+ 				if (!switched) {
+-					struct hakios_camera_command c = { .command = HAKIOS_CAMERA_SENSOR, .a = sensor_of(s->camera, &head), .b = ~0u };
++					struct hakios_camera_command c = { .command = HAKIOS_CAMERA_SENSOR, .a = sensor_of(s->camera, &head, want_superwide), .b = ~0u };
+ 
+ 					switched = true;
+ 					say("the kernel's frames are camera %u's: to %u, the %s", head.sensor, c.a, s->camera->name);
+@@ -1599,6 +1631,9 @@ worker(void *context)
+ 		if (f->sensor != tuned_for) {
+ 			tuned_for = f->sensor;
+ 			load_tuning(&isp, f);
++			memset(&af, 0, sizeof(af));
++			lux = -1;
++			cct = -1;
+ 		}
+ 		/*
+ 		 * Slowly, a second or so: the colour temperature is guessed from the white balance, the tuning it
+@@ -1608,8 +1643,41 @@ worker(void *context)
+ 		cct = cct < 0 ? colour_temperature(&isp) : cct * 0.97f + colour_temperature(&isp) * 0.03f;
+ 		isp_tune(&isp, lux, cct);
+ 		float req_zoom = s->zoom;
++		if (req_zoom >= 1.95f) {
++			seen_wide_zoom = true;
++		}
++		if (s->camera->kind == CAM_BACK && f->darwin_superwide != 0 && s->graph_running && s->frames > 10) {
++			uint32_t sw_slot = (uint32_t)(f->darwin_superwide - 1u);
++			if (!want_superwide) {
++				zoom_below = ((seen_wide_zoom || (s->zoom_touched && s->frames > 15)) && req_zoom < 1.85f) ? (zoom_below + 1u) : 0u;
++				if (zoom_below >= 3u) {
++					want_superwide = true;
++					zoom_below = 0;
++					zoom_above = 0;
++					switched = false;
++					struct hakios_camera_command sc = { .command = HAKIOS_CAMERA_SENSOR, .a = sw_slot, .b = ~0u };
++					say("0.5x zoom (%.2fx): switching rear camera to ultra-wide sensor %u", req_zoom, sw_slot);
++					(void)write(device, &sc, sizeof(sc));
++				}
++			} else {
++				zoom_above = (req_zoom >= 1.95f) ? (zoom_above + 1u) : 0u;
++				if (zoom_above >= 2u) {
++					want_superwide = false;
++					zoom_below = 0;
++					zoom_above = 0;
++					switched = false;
++					struct hakios_camera_command sc = { .command = HAKIOS_CAMERA_SENSOR, .a = f->darwin_back, .b = ~0u };
++					say("1x+ zoom (%.2fx): switching rear camera back to main wide sensor %u", req_zoom, f->darwin_back);
++					(void)write(device, &sc, sizeof(sc));
++				}
++			}
++		}
+ 		if (s->camera->kind == CAM_BACK) {
+-			isp.zoom = req_zoom > 2.0f ? (req_zoom * 0.5f) : 1.0f;
++			if (f->darwin_superwide != 0 && f->sensor == (uint32_t)(f->darwin_superwide - 1u)) {
++				isp.zoom = req_zoom < 1.0f ? 1.0f : req_zoom;
++			} else {
++				isp.zoom = req_zoom > 2.0f ? (req_zoom * 0.5f) : 1.0f;
++			}
+ 		} else if (s->camera->kind == CAM_FRONT) {
+ 			isp.zoom = req_zoom > 1.35f ? (req_zoom / 1.31f) : 1.0f;
+ 		} else {
+@@ -1789,6 +1857,7 @@ stream_begin(CMBaseObjectRef o, bool graph)
+ 	__atomic_store_n(&s->running, true, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&s->worker_done, false, __ATOMIC_RELEASE);
+ 	s->frames = 0;
++	s->zoom_touched = false;
+ 	say("stream: frames begin (format %d)", s->format_index);
+ 	if (pthread_create(&s->worker, NULL, worker, o) != 0) {
+ 		__atomic_store_n(&s->running, false, __ATOMIC_RELEASE);
+@@ -1812,10 +1881,12 @@ stream_stop_locked(CMBaseObjectRef o)
+ {
+ 	struct stream *s = stream_of(o);
+ 
+-	say("stream: stop (%llu frames, %llu pictures given)", (unsigned long long)s->frames,
++	say("stream: %s stop (%llu frames, %llu pictures given)", s->camera->name, (unsigned long long)s->frames,
+ 	    (unsigned long long)s->out[0].delivered);
+ 	pthread_mutex_lock(&s->lock);
+ 	s->graph_running = false;
++	s->stills_wanted = 0;
++	s->zoom_touched = false;
+ 	for (int i = 0; i < OUTPUTS; i++) {
+ 		let_go(&s->out[i]);
+ 	}
+diff --git a/components/camera/src/camera_isp.h b/components/camera/src/camera_isp.h
+index 60bcea5..833c943 100644
+--- a/components/camera/src/camera_isp.h
++++ b/components/camera/src/camera_isp.h
+@@ -45,8 +45,8 @@ struct isp_lsc {
+  * index, Qualcomm's measure: higher is darker) and within that per range of the light's colour
+  * temperature.
+  */
+-#define TUNE_LIGHTS     6
+-#define TUNE_CCTS       6
++#define TUNE_LIGHTS     12
++#define TUNE_CCTS       12
+ struct isp_tune_set {
+ 	uint32_t        lights;
+ 	struct {
+diff --git a/components/camera/src/inject_camera_app.c b/components/camera/src/inject_camera_app.c
+index bf5f9e6..0950bc8 100644
+--- a/components/camera/src/inject_camera_app.c
++++ b/components/camera/src/inject_camera_app.c
+@@ -216,6 +216,137 @@ hook_layout(void)
+ 	}
+ }
+ 
++
++typedef void (*zc_cfg_cont_fn)(id, SEL, double, id, bool, bool, bool);
++typedef void (*zc_cfg_single_fn)(id, SEL, double, double, double, double, double);
++static zc_cfg_cont_fn orig_zc_cfg_cont;
++static zc_cfg_single_fn orig_zc_cfg_single;
++
++/*
++ * Camera.app on N104 (iPhone 11) launches with BackWideDual (3 zoom points: [1.0, 2.0, 10.0] ->
++ * [0.5x, 1x, 5x]) and falls back to single BackWide (2 zoom points: [1.0, 5.0] -> [1x, 5x]) because
++ * our single-sensor /dev/hakios-camera exposes no SynchronizedStreamsGroup. With only 2 zoom points,
++ * CAMZoomControl enters SingleCameraPlusToggle mode (mode=2, single button) whose tap handler at
++ * minimumZoomFactor invokes -[CAMViewfinderViewController toggleBetweenZoomFactorsForZoomControl:],
++ * switching to BackSuperWide and falling right back to BackWide at 1.0x (0.5x stuck).
++ *
++ * Upgrading BackWide's 2-point [1.0, maxF] -> [1.0, maxD] configuration to 3-point [1.0, 2.0, maxF]
++ * -> [0.5, 1.0, maxD*0.5] keeps CAMZoomControl in continuous Dual-Wide platter mode (mode=0) with
++ * separate 0.5x (factor 1.0 -> OV50M40) and 1x (factor 2.0 -> S5KHP9) buttons and a strictly
++ * monotonic zoom dial with zero device-switch fallbacks.
++ */
++static id
++make_dual_wide_zoom_points(double max_f, double max_d)
++{
++	Class nsm = objc_getClass("NSMutableArray");
++	Class nsn = objc_getClass("NSNumber");
++	Class zp = objc_getClass("CAMZoomPoint");
++	id factors, displays;
++
++	if (nsm == Nil || nsn == Nil || zp == Nil || max_f <= 2.05) {
++		return nil;
++	}
++	factors = ((id (*)(id, SEL, long))objc_msgSend)((id)nsm, sel_registerName("arrayWithCapacity:"), 3);
++	displays = ((id (*)(id, SEL, long))objc_msgSend)((id)nsm, sel_registerName("arrayWithCapacity:"), 3);
++	if (factors == nil || displays == nil) {
++		return nil;
++	}
++	double fv[3] = { 1.0, 2.0, max_f };
++	double dv[3] = { 0.5, 1.0, max_d * 0.5 };
++	for (int i = 0; i < 3; i++) {
++		id fn = ((id (*)(id, SEL, double))objc_msgSend)((id)nsn, sel_registerName("numberWithDouble:"), fv[i]);
++		id dn = ((id (*)(id, SEL, double))objc_msgSend)((id)nsn, sel_registerName("numberWithDouble:"), dv[i]);
++		((void (*)(id, SEL, id))objc_msgSend)(factors, sel_registerName("addObject:"), fn);
++		((void (*)(id, SEL, id))objc_msgSend)(displays, sel_registerName("addObject:"), dn);
++	}
++	return ((id (*)(id, SEL, id, id, id))objc_msgSend)((id)zp,
++	    sel_registerName("zoomPointsWithFactors:displayZoomFactors:customLensGroup:"),
++	    factors, displays, nil);
++}
++
++static void
++hook_zc_cfg_cont(id self, SEL sel, double zf, id pts, bool create_max, bool compact, bool animated)
++{
++	static int told;
++	long n = pts != nil ? ((long (*)(id, SEL))objc_msgSend)(pts, sel_registerName("count")) : 0;
++
++	if (n == 2) {
++		id p0 = ((id (*)(id, SEL, long))objc_msgSend)(pts, sel_registerName("objectAtIndex:"), 0);
++		id p1 = ((id (*)(id, SEL, long))objc_msgSend)(pts, sel_registerName("objectAtIndex:"), 1);
++		double f0 = ((double (*)(id, SEL))objc_msgSend)(p0, sel_registerName("zoomFactor"));
++		double d0 = ((double (*)(id, SEL))objc_msgSend)(p0, sel_registerName("displayZoomFactor"));
++		double f1 = ((double (*)(id, SEL))objc_msgSend)(p1, sel_registerName("zoomFactor"));
++		double d1 = ((double (*)(id, SEL))objc_msgSend)(p1, sel_registerName("displayZoomFactor"));
++
++		if (f0 >= 0.99 && f0 <= 1.01 && fabs(d0 - f0) < 0.05 && f1 >= 2.5) {
++			id new_pts = make_dual_wide_zoom_points(f1, d1);
++			if (new_pts != nil) {
++				if (told < 16) {
++					told++;
++					say("hakios: Camera: CAMZoomControl upgraded 2->3 pts f=[1.00,2.00,%.2f] "
++					    "d=[0.50,1.00,%.2f] zf=%.2f compact=%d\n", f1, d1 * 0.5, zf, compact ? 1 : 0);
++				}
++				orig_zc_cfg_cont(self, sel, zf, new_pts, create_max, false, animated);
++				return;
++			}
++		}
++	}
++	if (n >= 2 && told < 16) {
++		id p0 = ((id (*)(id, SEL, long))objc_msgSend)(pts, sel_registerName("objectAtIndex:"), 0);
++		id pN = ((id (*)(id, SEL, long))objc_msgSend)(pts, sel_registerName("objectAtIndex:"), n - 1);
++		double f0 = ((double (*)(id, SEL))objc_msgSend)(p0, sel_registerName("zoomFactor"));
++		double d0 = ((double (*)(id, SEL))objc_msgSend)(p0, sel_registerName("displayZoomFactor"));
++		double fN = ((double (*)(id, SEL))objc_msgSend)(pN, sel_registerName("zoomFactor"));
++		double dN = ((double (*)(id, SEL))objc_msgSend)(pN, sel_registerName("displayZoomFactor"));
++		told++;
++		say("hakios: Camera: CAMZoomControl native (%ld pts) f=[%.2f..%.2f] d=[%.2f..%.2f] zf=%.2f\n",
++		    n, f0, fN, d0, dN, zf);
++	}
++	orig_zc_cfg_cont(self, sel, zf, pts, create_max, compact, animated);
++}
++
++static void
++hook_zc_cfg_single(id self, SEL sel, double zf, double min_f, double disp_min, double max_f, double disp_max)
++{
++	static int told;
++
++	if (orig_zc_cfg_cont != NULL && min_f >= 0.99 && min_f <= 1.01 && fabs(disp_min - min_f) < 0.05 && max_f >= 2.5) {
++		id new_pts = make_dual_wide_zoom_points(max_f, disp_max);
++		if (new_pts != nil) {
++			if (told < 16) {
++				told++;
++				say("hakios: Camera: CAMZoomControl single+toggle -> 3-pt platter f=[1.00,2.00,%.2f] "
++				    "d=[0.50,1.00,%.2f] zf=%.2f\n", max_f, disp_max * 0.5, zf);
++			}
++			orig_zc_cfg_cont(self,
++			    sel_registerName("configureForContinuousZoomWithZoomFactor:zoomPoints:createButtonForMaxZoomFactor:compactPlatterLayout:animated:"),
++			    zf, new_pts, false, false, false);
++			return;
++		}
++	}
++	orig_zc_cfg_single(self, sel, zf, min_f, disp_min, max_f, disp_max);
++}
++
++static void
++hook_zoom_display(void)
++{
++	Class zc = objc_getClass("CAMZoomControl");
++	if (zc != Nil) {
++		SEL s_cont = sel_registerName("configureForContinuousZoomWithZoomFactor:zoomPoints:createButtonForMaxZoomFactor:compactPlatterLayout:animated:");
++		SEL s_single = sel_registerName("configureForSingleCameraPlusToggleWithZoomFactor:minimumZoomFactor:displayMinimumZoomFactor:maximumZoomFactor:displayMaximumZoomFactor:");
++		Method mc = class_getInstanceMethod(zc, s_cont);
++		Method ms = class_getInstanceMethod(zc, s_single);
++		if (mc != NULL) {
++			orig_zc_cfg_cont = (zc_cfg_cont_fn)method_setImplementation(mc, (IMP)hook_zc_cfg_cont);
++			say("hakios: Camera: hooked -[CAMZoomControl configureForContinuousZoom...:]\n");
++		}
++		if (ms != NULL) {
++			orig_zc_cfg_single = (zc_cfg_single_fn)method_setImplementation(ms, (IMP)hook_zc_cfg_single);
++			say("hakios: Camera: hooked -[CAMZoomControl configureForSingleCameraPlusToggle...:]\n");
++		}
++	}
++}
++
+ __attribute__((constructor))
+ static void
+ camera_app_init(void)
+@@ -237,5 +368,6 @@ camera_app_init(void)
+ 	original_set_bounds = (void (*)(id, SEL, rect))method_setImplementation(bounds, (IMP)set_bounds);
+ 	original_set_frame = (void (*)(id, SEL, rect))method_setImplementation(frame, (IMP)set_frame);
+ 	hook_layout();
++	hook_zoom_display();
+ 	say("hakios: Camera: a sublayer of the preview layer without a size takes the preview's\n");
+ }
+diff --git a/components/camera/src/inject_capture.c b/components/camera/src/inject_capture.c
+index da69124..7d5ac11 100644
+--- a/components/camera/src/inject_capture.c
++++ b/components/camera/src/inject_capture.c
+@@ -535,9 +535,35 @@ gnr_render(id self, __unused SEL selector, void *sample_buffer, __unused id inpu
+ 	}
+ }
+ 
++/*
++ * Unified bracketing (BWUBNode) uses Apple's NRF Metal tile-shader coordinator, which is unavailable here
++ * (coordinator setup fails with -16808). Pass the captured still buffer straight through to the encoder.
++ */
++static void
++ub_still_render(id self, __unused SEL selector, void *sample_buffer, __unused id input)
++{
++	static bool said;
++	id output = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("output"));
++
++	if (!said) {
++		said = true;
++		say("hakios: cameracaptured: BWUBNode still pass-through active\n");
++	}
++	if (output != nil && sample_buffer != NULL) {
++		((void (*)(id, SEL, void *))objc_msgSend)(output, sel_registerName("emitSampleBuffer:"), sample_buffer);
++	}
++}
++
++static BOOL
++no_still_feature(__unused id self, __unused SEL selector)
++{
++	return NO;
++}
++
+ /* No sample buffer at all (the silent audio source's) is not passed on: nodes take it into arrays and abort */
+ typedef void (*emit_fn)(id, SEL, void *);
+ static emit_fn original_emit;
++static emit_fn original_emit_err;
+ 
+ static void
+ emit_sample_buffer(id self, SEL selector, void *sample_buffer)
+@@ -547,6 +573,30 @@ emit_sample_buffer(id self, SEL selector, void *sample_buffer)
+ 	}
+ }
+ 
++static void
++emit_node_error(id self, SEL selector, void *node_error)
++{
++	static bool ub_said;
++	static unsigned err_traces;
++	if (node_error != NULL) {
++		id node = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("node"));
++		const char *cname = node ? object_getClassName(node) : "nil";
++		int code = ((int (*)(id, SEL))objc_msgSend)((id)node_error, sel_registerName("errorCode"));
++		if (strcmp(cname, "BWUBNode") == 0 && code == -16808) {
++			if (!ub_said) {
++				ub_said = true;
++				say("hakios: cameracaptured: swallowing BWUBNode coordinator err=%d (pass-through)\n", code);
++			}
++			return;
++		}
++		if (err_traces < 12) {
++			err_traces++;
++			say("hakios: cameracaptured: node-error #%u node=%s err=%d\n", err_traces, cname, code);
++		}
++	}
++	original_emit_err(self, selector, node_error);
++}
++
+ /* The portrait filters' prewarming: nobody takes a portrait here */
+ static void
+ no_prewarm(__unused id self, __unused SEL selector, __unused unsigned version, __unused BOOL styles)
+@@ -646,7 +696,29 @@ camera_init(void)
+ 	replace("FigCaptureSourceVideoFormat", "usesPacked10BitFirmwareStillImageOutputPixelFormat", "B@:",
+ 	    (IMP)no_packed_stills, NULL);
+ 	replace("FigCaptureSourceVideoFormat", "isHDRSupported", "B@:", (IMP)no_hdr, NULL);
++	replace("FigCaptureSourceVideoFormat", "isDeferredPhotoProcessingSupported", "B@:", (IMP)no_still_feature, NULL);
++	replace("FigCaptureSourceVideoFormat", "isZeroShutterLagSupported", "B@:", (IMP)no_still_feature, NULL);
++	replace("FigCaptureSourceVideoFormat", "isIrisSupported", "B@:", (IMP)no_still_feature, NULL);
++	replace("FigCaptureSourceVideoFormat", "isDeepFusionSupported", "B@:", (IMP)no_still_feature, NULL);
++	replace("FigCaptureSourceVideoFormat", "isDigitalFlashSupported", "B@:", (IMP)no_still_feature, NULL);
++	replace("FigCaptureSourceVideoFormat", "isStillImageStabilizationSupported", "B@:", (IMP)no_still_feature, NULL);
++	/*
++	 * Disable hardware GDC (no ISP GDC warper here): N104 sets geometricDistortionCorrection=true on
++	 * PortTypeBackSuperWide, which otherwise rejects stream configuration (-12780) or dual-output Video.
++	 */
++	replace("FigCaptureSourceConfiguration", "geometricDistortionCorrectionEnabled", "B@:", (IMP)no_still_feature, NULL);
++	replace("BWMultiStreamCameraSourceNodeConfiguration", "geometricDistortionCorrectionOnPreviewOutputEnabled", "B@:",
++	    (IMP)no_still_feature, NULL);
++	replace("BWMultiStreamCameraSourceNodeConfiguration", "geometricDistortionCorrectionOnVideoCaptureOutputEnabled", "B@:",
++	    (IMP)no_still_feature, NULL);
++	replace("BWMultiStreamCameraSourceNodeConfiguration", "geometricDistortionCorrectionOnStillImageOutputEnabled", "B@:",
++	    (IMP)no_still_feature, NULL);
++	replace("BWMultiStreamCameraSourceNodeConfiguration", "geometricDistortionCorrectionSupported", "B@:",
++	    (IMP)no_still_feature, NULL);
+ 	replace("BWGNRNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)gnr_render, NULL);
++	if (objc_getClass("BWUBNode") != NULL) {
++		replace("BWUBNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)ub_still_render, NULL);
++	}
+ 	/*
+ 	 * The preview stitcher joins the wide camera's preview with the ultra wide's (the frame's outside); there is
+ 	 * one camera here, and its Core Image kernels (BWPreviewStitcherNodeCoreImageArchive's, compiled anew by
+@@ -658,6 +730,9 @@ camera_init(void)
+ 	if (replace("BWNodeOutput", "emitSampleBuffer:", "v@:^{}", (IMP)emit_sample_buffer, &was)) {
+ 		original_emit = (emit_fn)was;
+ 	}
++	if (replace("BWNodeOutput", "emitNodeError:", "v@:@", (IMP)emit_node_error, &was)) {
++		original_emit_err = (emit_fn)was;
++	}
+ 	replace_class_method("BWCoreImageFilterRenderer", "prewarmPortraitFilterVersion:semanticStyleFilters:", "v@:IB",
+ 	    (IMP)no_prewarm, NULL);
+ 	preview_path();
+@@ -682,8 +757,13 @@ static crop_mode_fn original_set_crop_mode;
+  * Preview Scaler instead.
+  */
+ typedef void (*rotation_fn)(id, SEL, int);
++typedef void (*flip_fn)(id, SEL, bool);
+ static rotation_fn original_stitcher_rotation;
++static flip_fn original_stitcher_flip_h;
++static flip_fn original_stitcher_flip_v;
+ static int stitcher_rotation = -1;
++static bool stitcher_flip_h;
++static bool stitcher_flip_v;
+ 
+ static void
+ stitcher_set_rotation(id self, SEL sel, int degrees)
+@@ -692,6 +772,20 @@ stitcher_set_rotation(id self, SEL sel, int degrees)
+ 	original_stitcher_rotation(self, sel, degrees);
+ }
+ 
++static void
++stitcher_set_flip_h(id self, SEL sel, bool flip)
++{
++	stitcher_flip_h = flip;
++	original_stitcher_flip_h(self, sel, flip);
++}
++
++static void
++stitcher_set_flip_v(id self, SEL sel, bool flip)
++{
++	stitcher_flip_v = flip;
++	original_stitcher_flip_v(self, sel, flip);
++}
++
+ typedef void (*ptn_render_fn)(id, SEL, void *, id);
+ static ptn_render_fn original_ptn_render;
+ static id preview_scalers[32];
+@@ -905,12 +999,23 @@ set_crop_mode(id self, SEL sel, int mode)
+ 	original_set_crop_mode(self, sel, effective_mode);
+ 	if (mode == 1) {
+ 		SEL rotate = sel_registerName("setRotationDegrees:");
++		SEL flip_h = sel_registerName("setFlipHorizontal:");
++		SEL flip_v = sel_registerName("setFlipVertical:");
+ 		int degrees = stitcher_rotation >= 0 ? stitcher_rotation : 90;
++		bool fh = stitcher_rotation >= 0 ? stitcher_flip_h : false;
++		bool fv = stitcher_rotation >= 0 ? stitcher_flip_v : false;
+ 
+ 		if (class_respondsToSelector(object_getClass(self), rotate)) {
+ 			((void (*)(id, SEL, int))objc_msgSend)(self, rotate, degrees);
+-			say("hakios: cameracaptured: the Preview Scaler turns the camera's buffer by %d degrees (the stitcher's, which is "
+-			    "passed by%s)\n", degrees, stitcher_rotation >= 0 ? "" : "; none given yet: 90");
++			if (class_respondsToSelector(object_getClass(self), flip_h)) {
++				((void (*)(id, SEL, bool))objc_msgSend)(self, flip_h, fh);
++			}
++			if (class_respondsToSelector(object_getClass(self), flip_v)) {
++				((void (*)(id, SEL, bool))objc_msgSend)(self, flip_v, fv);
++			}
++			say("hakios: cameracaptured: the Preview Scaler turns the camera's buffer by %d degrees (flipH=%d flipV=%d, "
++			    "the stitcher's, which is passed by%s)\n", degrees, fh ? 1 : 0, fv ? 1 : 0,
++			    stitcher_rotation >= 0 ? "" : "; none given yet: 90");
+ 		} else {
+ 			say("hakios: cameracaptured: the Preview Scaler has no setRotationDegrees: the preview stays unturned\n");
+ 		}
+@@ -920,11 +1025,17 @@ set_crop_mode(id self, SEL sel, int mode)
+ static void
+ preview_path(void)
+ {
+-	IMP crop, rotation, render;
++	IMP crop, rotation, fliph, flipv, render;
+ 
+ 	if (replace("BWPreviewStitcherNode", "setRotationDegrees:", "v@:i", (IMP)stitcher_set_rotation, &rotation)) {
+ 		original_stitcher_rotation = (rotation_fn)rotation;
+ 	}
++	if (replace("BWPreviewStitcherNode", "setFlipHorizontal:", "v@:B", (IMP)stitcher_set_flip_h, &fliph)) {
++		original_stitcher_flip_h = (flip_fn)fliph;
++	}
++	if (replace("BWPreviewStitcherNode", "setFlipVertical:", "v@:B", (IMP)stitcher_set_flip_v, &flipv)) {
++		original_stitcher_flip_v = (flip_fn)flipv;
++	}
+ 
+ 	if (replace("BWPixelTransferNode", "setCropMode:", "v@:i", (IMP)set_crop_mode, &crop)) {
+ 		original_set_crop_mode = (crop_mode_fn)crop;
+diff --git a/drivers/board/camera_sm8850.c b/drivers/board/camera_sm8850.c
+index d5165eb..4e67dc2 100644
+--- a/drivers/board/camera_sm8850.c
++++ b/drivers/board/camera_sm8850.c
+@@ -69,7 +69,7 @@ static uint32_t cam8850_slot = 0u;              /* default: cam-sensor0 (Rear Wi
+ static uint32_t cam8850_return;
+ static uint32_t cam8850_step;
+ static uint32_t cam8850_mode_arg = ~0u;
+-static uint32_t cam8850_flip_mask;
++static uint32_t cam8850_flip_mask = (1u << 1);  /* slot 1 (front OV32D40): roll=270 in DT vs rear roll=90 */
+ static bool cam8850_broken;
+ static bool cam8850_leaving;
+ static uint8_t active_csiphy_idx = 0xffu;
+@@ -255,7 +255,7 @@ cam8850_sensor_table(void)
+ /* ---- Hardware Handles & Runtime State -------------------------------------------------------------- */
+ 
+ static vm_offset_t gcc_base, bist_base, camcc_base;
+-static vm_offset_t tpg_base, csid_base, vfe_base;
++static vm_offset_t tpg_base, csid_base, vfe_base, camnoc_rt_base;
+ static vm_offset_t rsc_base, smmu_base, smmu_second, smmu_context;
+ static const struct cmd_db_header *cmd_db_base;
+ 
+@@ -445,6 +445,9 @@ map_tpg_blocks(void)
+ 	if (vfe_base == 0) {
+ 		vfe_base = ml_io_map(CAM8850_VFE0_PHYS, CAM8850_VFE0_SIZE);
+ 	}
++	if (camnoc_rt_base == 0) {
++		camnoc_rt_base = ml_io_map(CAM8850_CAMNOC_RT_PHYS, CAM8850_CAMNOC_RT_SIZE);
++	}
+ 	return tpg_base != 0 && csid_base != 0 && vfe_base != 0;
+ }
+ 
+@@ -1925,7 +1928,7 @@ camcc_tpg_clocks_up(void)
+ 		}
+ 	}
+ 	if (!camcc_pll_enable(CAM8850_CAMCC_PLL0_OFF, 0x0000003eu, 0x8000u, 0x840fu, "camcc_pll0", &camcc_pll0_on) ||
+-	    !camcc_pll_enable(CAM8850_CAMCC_PLL3_OFF, 0x00000041u, 0xa000u, 0x040fu, "camcc_pll3", &camcc_pll3_on)) {
++	    !camcc_pll_enable(CAM8850_CAMCC_PLL3_OFF, 0x0000004au, 0x9555u, 0x040fu, "camcc_pll3", &camcc_pll3_on)) {
+ 		return false;
+ 	}
+ 	for (unsigned i = 0; i < sizeof(camcc_full_rcgs) / sizeof(camcc_full_rcgs[0]); i++) {
+@@ -1950,6 +1953,18 @@ camcc_tpg_clocks_up(void)
+ 			cam8850_wait_ms(1u);
+ 		}
+ 	}
++	/* Program CAMNOC_RT RT0 (TFE_DS16_FULL_RDI_RAW_PDAF) QoS priorities 4..6 from camera.ko
++	 * cam1080_cpas100_camnoc_info_rt so 6.74 Gbps S5KHP9 RDI0 is not starved by DPU/GPU DDR traffic */
++	if (camnoc_rt_base != 0) {
++		wr(camnoc_rt_base + 0x2c30u, 0x66655554u); /* priority_lut_low */
++		wr(camnoc_rt_base + 0x2c34u, 0x66666666u); /* priority_lut_high */
++		wr(camnoc_rt_base + 0x2c38u, 0x00001e40u); /* urgency/danger/safe */
++		wr(camnoc_rt_base + 0x2c40u, 0xffffff00u); /* danger_lut */
++		wr(camnoc_rt_base + 0x2c48u, 0x0000000fu); /* safe_lut */
++		wr(camnoc_rt_base + 0x2c28u, 0x00000001u); /* qosgen_mainctl enable */
++		say("cam8850: CAMNOC_RT RT0 QoS programmed (lut=%#x/%#x ctl=%#x)\n",
++		    rd(camnoc_rt_base + 0x2c30u), rd(camnoc_rt_base + 0x2c34u), rd(camnoc_rt_base + 0x2c28u));
++	}
+ 	camcc_clocks_on = true;
+ 	say("cam8850: Titan 1080 full clocks ON (csid=%#x vfe0=%#x rt_axi=%#x)\n",
+ 	    rd(camcc_base + CAM8850_CAMCC_CSID_CBCR),
+@@ -2285,6 +2300,9 @@ sensor_i2c_apply_table(const struct cam8850_sensor_desc *s, const struct cam8850
+ 
+ 	if (!cam_i2c_take(&b)) { return 0; }
+ 	for (uint32_t i = 0; i < n; i++) {
++		if (i != 0u && (i & 0x3fu) == 0u) {
++			cam8850_wait_ms(1u);
++		}
+ 		if (e[i].operation != 0u) {
+ 			continue;
+ 		}
+@@ -3083,7 +3101,7 @@ static volatile bool darwin_open, darwin_streaming, darwin_wanted, darwin_sensor
+ #define CAM8850_OPEN_CHAN ((void *)(uintptr_t)&darwin_open)
+ static uint64_t darwin_last_read, darwin_given, darwin_frames_done, darwin_writes_late;
+ static uint32_t darwin_readers;
+-static struct { uint32_t lines, gain, frame_lines; bool pending; } darwin_ask;
++static struct { uint32_t lines, gain, frame_lines; bool pending; uint32_t focus; bool focus_pending; } darwin_ask;
+ static struct { uint32_t lines, gain, frame_lines; uint64_t from; } darwin_now, darwin_next;
+ static uint32_t darwin_longest_lines;
+ static volatile uint32_t darwin_switch_to;      /* 1 + slot; 0 = none */
+@@ -3100,6 +3118,132 @@ cam8850_now_ms(void)
+ 	return ns / NSEC_PER_MSEC;
+ }
+ 
++
++/* ---- AK7316 Hall VCM Actuator (S5KHP9 Rear Wide, qcom,actuator0 on CCI0 master 1) ------------------ */
++static uint8_t ak7316_addr7;
++static uint32_t ak7316_pos = HAKIOS_CAMERA_NO_FOCUS;
++
++static bool
++ak7316_read8_locked(const struct cam_i2c_bus *b, uint8_t addr7, uint8_t reg, uint8_t *val)
++{
++	cam_i2c_start(b);
++	if (!cam_i2c_write(b, (uint8_t)(addr7 << 1)) || !cam_i2c_write(b, reg)) {
++		cam_i2c_stop(b);
++		return false;
++	}
++	cam_i2c_start(b);
++	if (!cam_i2c_write(b, (uint8_t)((addr7 << 1) | 1u))) {
++		cam_i2c_stop(b);
++		return false;
++	}
++	*val = cam_i2c_read(b, false);
++	cam_i2c_stop(b);
++	return true;
++}
++
++static bool
++ak7316_write8_locked(const struct cam_i2c_bus *b, uint8_t addr7, uint8_t reg, uint8_t val)
++{
++	cam_i2c_start(b);
++	if (!cam_i2c_write(b, (uint8_t)(addr7 << 1)) ||
++	    !cam_i2c_write(b, reg) ||
++	    !cam_i2c_write(b, val)) {
++		cam_i2c_stop(b);
++		return false;
++	}
++	cam_i2c_stop(b);
++	return true;
++}
++
++static bool
++ak7316_write_pos_locked(const struct cam_i2c_bus *b, uint8_t addr7, uint32_t pos)
++{
++	uint16_t raw = (uint16_t)((pos > 1023u ? 1023u : pos) << 6);
++	cam_i2c_start(b);
++	if (!cam_i2c_write(b, (uint8_t)(addr7 << 1)) ||
++	    !cam_i2c_write(b, 0x00u) ||
++	    !cam_i2c_write(b, (uint8_t)(raw >> 8)) ||
++	    !cam_i2c_write(b, (uint8_t)(raw & 0xffu))) {
++		cam_i2c_stop(b);
++		return false;
++	}
++	cam_i2c_stop(b);
++	return true;
++}
++
++static void
++ak7316_up(const struct cam8850_sensor_desc *s)
++{
++	static const uint8_t cands[] = { 0x0cu, 0x0du, 0x0eu, 0x1cu, 0x18u };
++	struct cam_i2c_bus b = { .sda = s->sda_gpio, .scl = s->scl_gpio, .slow = true };
++
++	ak7316_addr7 = 0u;
++	ak7316_pos = HAKIOS_CAMERA_NO_FOCUS;
++	if (s == NULL || s->slot != CAM8850_DARWIN_BACK_SLOT) {
++		return;
++	}
++	if (!cam_i2c_take(&b)) {
++		return;
++	}
++	for (unsigned i = 0; i < sizeof(cands); i++) {
++		uint8_t cid = 0, mode = 0;
++		if (ak7316_read8_locked(&b, cands[i], 0x03u, &cid) &&
++		    ak7316_read8_locked(&b, cands[i], 0x02u, &mode)) {
++			ak7316_addr7 = cands[i];
++			/* Wake from Standby (0x40) -> Active (0x00), then set mid-infinity DAC 384 */
++			bool wok = ak7316_write8_locked(&b, ak7316_addr7, 0x02u, 0x00u);
++			cam8850_wait_ms(2u);
++			bool pok = wok && ak7316_write_pos_locked(&b, ak7316_addr7, 384u);
++			uint8_t mode_rb = 0xffu, p0 = 0, p1 = 0;
++			(void)ak7316_read8_locked(&b, ak7316_addr7, 0x02u, &mode_rb);
++			(void)ak7316_read8_locked(&b, ak7316_addr7, 0x00u, &p0);
++			(void)ak7316_read8_locked(&b, ak7316_addr7, 0x01u, &p1);
++			if (pok) {
++				ak7316_pos = 384u;
++			}
++			say("cam8850: AK7316 VCM @ 7b %#04x id=%#04x mode=%#04x->%#04x pos=384 (rb=%02x%02x) %s\n",
++			    ak7316_addr7, cid, mode, mode_rb, p0, p1, pok ? "ACTIVE" : "WRITE_FAIL");
++			break;
++		}
++	}
++	if (ak7316_addr7 == 0u) {
++		say("cam8850: AK7316 VCM not found on CCI0 (0x0c/0x0d/0x0e/0x1c/0x18)\n");
++	}
++	cam_i2c_give_back(&b);
++}
++
++static void
++ak7316_move(const struct cam8850_sensor_desc *s, uint32_t pos)
++{
++	if (s == NULL || ak7316_addr7 == 0u || ak7316_pos == HAKIOS_CAMERA_NO_FOCUS) {
++		return;
++	}
++	if (pos > 1023u) pos = 1023u;
++	if (pos == ak7316_pos) return;
++	struct cam_i2c_bus b = { .sda = s->sda_gpio, .scl = s->scl_gpio, .slow = true };
++	if (!cam_i2c_take(&b)) {
++		return;
++	}
++	if (ak7316_write_pos_locked(&b, ak7316_addr7, pos)) {
++		ak7316_pos = pos;
++	}
++	cam_i2c_give_back(&b);
++}
++
++static void
++ak7316_down(const struct cam8850_sensor_desc *s)
++{
++	if (s != NULL && ak7316_addr7 != 0u) {
++		struct cam_i2c_bus b = { .sda = s->sda_gpio, .scl = s->scl_gpio, .slow = true };
++		if (cam_i2c_take(&b)) {
++			(void)ak7316_write8_locked(&b, ak7316_addr7, 0x02u, 0x40u); /* Standby */
++			cam_i2c_give_back(&b);
++		}
++	}
++	ak7316_addr7 = 0u;
++	ak7316_pos = HAKIOS_CAMERA_NO_FOCUS;
++}
++
+ static const char *
+ cam8850_tab_for_slot(uint32_t slot, uint32_t *default_mode, uint32_t *bayer_out, uint32_t *black_out)
+ {
+@@ -3117,7 +3261,7 @@ cam8850_tab_for_slot(uint32_t slot, uint32_t *default_mode, uint32_t *bayer_out,
+ 	}
+ 	if (slot == CAM8850_DARWIN_BACK_SLOT) {
+ 		if (default_mode) *default_mode = 1u;   /* S5KHP9: 4080x3072@30fps 3-trio EPD C-PHY */
+-		if (bayer_out) *bayer_out = 3u;         /* BGGR per V6.1.4 sensormodule mw[1]=0 */
++		if (bayer_out) *bayer_out = 2u;         /* GBRG verified live: p0~=p3=G, p2=R, p1=B (fixes R<->B swap) */
+ 		if (black_out) *black_out = 64u;
+ 		return "camera-s5khp9.tab";
+ 	}
+@@ -3452,6 +3596,7 @@ darwin_stop(const char *why)
+ 		csiphy_dphy4_down(darwin_sensor_desc->csiphy_idx);
+ 	}
+ 	smmu_ife_down();
++	ak7316_down(darwin_sensor_desc);
+ 	sensor_power_down_rollback();
+ 	cam8850_wait_ms(10u); /* let shared BOB2/LDO rails settle cleanly before next sensor power-up */
+ 	darwin_ring_free();
+@@ -3661,6 +3806,7 @@ darwin_start(bool fill_sentinels)
+ 		return false;
+ 	}
+ 
++	ak7316_up(s);
+ 	darwin_now.lines = darwin_next.lines = lines;
+ 	darwin_now.gain = darwin_next.gain = gain;
+ 	darwin_now.frame_lines = darwin_next.frame_lines = frame_lines;
+@@ -3779,11 +3925,18 @@ darwin_session(void)
+ 			}
+ 		}
+ 		bool ask = (bd & CAM8850_CSID_BUF_DONE_VC0) != 0u && (rdi & CAM8850_RDI0_IRQ_SOF) == 0u && darwin_ask.pending;
+-		uint32_t lines = darwin_ask.lines, gain = darwin_ask.gain, fl = darwin_ask.frame_lines;
++		bool ask_focus = (bd & CAM8850_CSID_BUF_DONE_VC0) != 0u && (rdi & CAM8850_RDI0_IRQ_SOF) == 0u && darwin_ask.focus_pending;
++		uint32_t lines = darwin_ask.lines, gain = darwin_ask.gain, fl = darwin_ask.frame_lines, fpos = darwin_ask.focus;
+ 		if (ask) {
+ 			darwin_ask.pending = false;
+ 		}
++		if (ask_focus) {
++			darwin_ask.focus_pending = false;
++		}
+ 		lck_mtx_unlock(&cam8850_darwin_lock);
++		if (ask_focus) {
++			ak7316_move(darwin_sensor_desc, fpos);
++		}
+ 
+ 		if (bd & CAM8850_CSID_BUF_DONE_VC0) {
+ 			wakeup(&darwin_frames_done);
+@@ -3929,7 +4082,7 @@ cam8850_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+ 	f.frame_lines_max = CAM8850_FRAME_LINES_MAX;
+ 	f.margin = CAM8850_EXPOSURE_MARGIN;
+ 	f.sensor = darwin_sensor_slot;
+-	f.focus = HAKIOS_CAMERA_NO_FOCUS;
++	f.focus = ak7316_pos;
+ 	strlcpy(f.chip, darwin_sensor_desc->chip, sizeof(f.chip));
+ 	f.upside_down = (uint8_t)((cam8850_flip_mask >> darwin_sensor_slot) & 1u);
+ 	f.darwin_back = CAM8850_DARWIN_BACK_SLOT;
+@@ -3980,7 +4133,11 @@ cam8850_dev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+ 		return ENOSPC;
+ 	}
+ 	if (c.command == HAKIOS_CAMERA_FOCUS) {
+-		return 0;       /* fixed-focus OV50M40 ultra-wide & OV32D40 front */
++		lck_mtx_lock(&cam8850_darwin_lock);
++		darwin_ask.focus = c.a;
++		darwin_ask.focus_pending = true;
++		lck_mtx_unlock(&cam8850_darwin_lock);
++		return 0;
+ 	}
+ 	if (c.command == HAKIOS_CAMERA_SENSOR) {
+ 		if (cam8850_tab_for_slot(c.a, NULL, NULL, NULL) == NULL) {
+diff --git a/drivers/iokit/MiniM2Scaler.cpp b/drivers/iokit/MiniM2Scaler.cpp
+index 809fe50..7d684ae 100644
+--- a/drivers/iokit/MiniM2Scaler.cpp
++++ b/drivers/iokit/MiniM2Scaler.cpp
+@@ -49,8 +49,8 @@ enum {
+ };
+ 
+ enum {
+-	kM2FlagFlipH             = 1ULL << 0,
+-	kM2FlagFlipV             = 1ULL << 1,
++	kM2FlagFlipV             = 1ULL << 0, /* VideoToolbox 0x190603e60: bit 0 = FlipVertical */
++	kM2FlagFlipH             = 1ULL << 1, /* VideoToolbox 0x190603e68: bit 1 = FlipHorizontal */
+ 	kM2FlagRotate90          = 1ULL << 2, /* kIOSurfaceAcceleratorSymmetricTransformKey: CW 90° */
+ 	kM2FlagNearestFilter     = 1ULL << 7,
+ 	kM2FlagSkipAsyncCallback = 1ULL << 10,
+diff --git a/include/board/camera_sm8850.h b/include/board/camera_sm8850.h
+index cb0863a..4e039d3 100644
+--- a/include/board/camera_sm8850.h
++++ b/include/board/camera_sm8850.h
+@@ -373,6 +373,8 @@ pm8010_ldo_encode_vset(uint16_t mv, uint8_t *vset_lb, uint8_t *vset_ub)
+ #define CAM8850_CSID0_SIZE                  0x00006000UL
+ #define CAM8850_VFE0_PHYS                   0x09151000UL    /* qcom,ife0@9151000 (qcom,mc_tfe1080) */
+ #define CAM8850_VFE0_SIZE                   0x00004000UL
++#define CAM8850_CAMNOC_RT_PHYS          0x09405000ULL   /* cam_camnoc_rt (byron_live.dts cam-cpas@900B000) */
++#define CAM8850_CAMNOC_RT_SIZE          0x10000ULL
+ 
+ #define CAM8850_CAMCC_PLL0_OFF              0x00000u        /* 1200 MHz: csid/cphy_rx/camnoc/ahb */
+ #define CAM8850_CAMCC_PLL3_OFF              0x03000u        /* 720.56 MHz: tfe_0 */

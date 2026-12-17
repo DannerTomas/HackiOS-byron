@@ -251,7 +251,7 @@ Verified locally in QEMU (`ramfb`, 0 crashes, FIPSPOST 23/23, `backboardd` +
        `CPU_SUSPEND(0x4)` retention (`560 µs` / `686 µs` residency) and TSENS v2
        blocks (`tsens1@c22a000` 12 sensors, `tsens3@c22c000` 4 sensors,
        `tsens5@c22e000` 11 GPU + 1 DDR) match `scmi_perf.c` 100%.
-    2. **MPIDR CPU-to-Domain & TSENS Mapping Bug (`patches/hakios-pudding/0001-scmi-perf-mpidr-topology.patch`)**:
+    2. **MPIDR CPU-to-Domain & TSENS Mapping Bug (`patches/hakios/0001-scmi-perf-mpidr-topology.patch`)**:
        `scmi_perf.c` hardcoded `dom_first={0,6}, dom_cnt={6,2}` (`c < 6` = little,
        `c >= 6` = big), whereas `xnuloader` (`run.c`) orders logical CPUs as boot
        core `cpu 0` (`MPIDR 0x000`, Oryon-M), then prime cores `cpu 1..2`
@@ -273,7 +273,7 @@ Verified locally in QEMU (`ramfb`, 0 crashes, FIPSPOST 23/23, `backboardd` +
     - **Bluetooth (`bt_uart.c` + `bluetool`)**: Verified all 7 WCN786x regulators,
       `bt_en` (`0x98c`), `sw-ctrl` (GPIO 18), `rf-clock` (`C1A_E0`), and `hsuart0`
       (`0x1994000`) match live DT 100%. Added arm64e `/hakios/bin/bluetool` build
-      to `root26-darwin.sh` (`patches/hakios-pudding/0002-ios26-linux-build-and-bluetool.patch`)
+      to `root26-darwin.sh` (`patches/hakios/0002-ios26-linux-build-and-bluetool.patch`)
       and staged local `gngbtfw20.{mbn,tlv}` + `gngbtnv20.*` into `root26-darwin.apfs`.
     - **ADSP + Real Battery (`adsp.c` + `BoardBattery.cpp`)**: Verified dual-image
       SM8850 PAS regions (`0xa1380000` 512 KB DTB PAS `0x24` + `0xa1400000` 85.5 MB
