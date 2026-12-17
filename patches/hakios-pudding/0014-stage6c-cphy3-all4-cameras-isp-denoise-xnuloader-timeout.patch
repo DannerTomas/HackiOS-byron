@@ -1,0 +1,1636 @@
+diff --git a/arch/arm64/boot/src/othercore.c b/arch/arm64/boot/src/othercore.c
+index 3096134..2396f33 100644
+--- a/arch/arm64/boot/src/othercore.c
++++ b/arch/arm64/boot/src/othercore.c
+@@ -340,7 +340,7 @@ static int wdt_armed;
+  * A loader the host can no longer reach (its USB wedged, or the loader itself stuck) lets the
+  * watchdog reset the phone, which then comes back up in Android on its own.
+  */
+-#define HOST_SILENCE_SECONDS    180
++#define HOST_SILENCE_SECONDS    3600
+ static uint64_t host_last_cmd;
+ 
+ /*
+diff --git a/arch/arm64/boot/src/run.c b/arch/arm64/boot/src/run.c
+index dce361d..829b7cd 100644
+--- a/arch/arm64/boot/src/run.c
++++ b/arch/arm64/boot/src/run.c
+@@ -735,6 +735,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 		if (kernel_mpidr != this_mpidr) {
+ 			int64_t status = run_on_other_cpu(kernel_mpidr, entry_va + slide, ba_pa, kernel_live, slide, kernel_budget);
+ 
++			host_last_cmd = READ_SYSREG(CNTVCT_EL0);
+ 			wdt_set_ms(WDT_BITE_MS);
+ 			if (status != 0) {
+ 				/* a kernel that hung may have left its own transfer list in the controller */
+@@ -766,6 +767,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	}
+ 
+ 	/* --- the kernel came back ------------------------------------------- */
++	host_last_cmd = READ_SYSREG(CNTVCT_EL0);
+ 	wdt_set_ms(WDT_BITE_MS);
+ 	hc_take_back("the kernel came back");   /* before anything here touches the storage */
+ 	if (hc_known) {
+diff --git a/components/camera/src/camera_device.c b/components/camera/src/camera_device.c
+index 260d0c0..648ec08 100644
+--- a/components/camera/src/camera_device.c
++++ b/components/camera/src/camera_device.c
+@@ -116,6 +116,7 @@ static CMBaseClassID (*device_class_id)(void);
+ static CMBaseClassID (*stream_class_id)(void);
+ static CFStringRef port_back;           /* kFigCapturePortType_BackFacingCamera */
+ static CFStringRef port_front;          /* kFigCapturePortType_FrontFacingCamera */
++static CFStringRef port_superwide;      /* kFigCapturePortType_BackFacingSuperWideCamera */
+ 
+ /*
+  * The frames' metadata: what H10ISP's stream attaches to every frame (a dictionary under
+@@ -163,6 +164,8 @@ find_functions(void)
+ 	port_back = port != NULL ? *port : NULL;
+ 	port = dlsym(RTLD_DEFAULT, "kFigCapturePortType_FrontFacingCamera");
+ 	port_front = port != NULL ? *port : NULL;
++	port = dlsym(RTLD_DEFAULT, "kFigCapturePortType_BackFacingSuperWideCamera");
++	port_superwide = (port != NULL && *port != NULL) ? *port : CFSTR("PortTypeBackSuperWide");
+ 	port = dlsym(RTLD_DEFAULT, "kFigCaptureSampleBufferAttachmentKey_MetadataDictionary");
+ 	md_attachment = port != NULL ? *port : NULL;
+ 	for (int i = 0; i < MD_KEYS; i++) {
+@@ -458,8 +461,10 @@ static const char *const output_names[OUTPUTS] = { "PrimaryScaler", "SecondarySc
+  * start with its own sensor's (see worker()).
+  */
+ 
++enum cam_kind { CAM_BACK = 0, CAM_FRONT = 1, CAM_SUPERWIDE = 2 };
++
+ static const struct camera {
+-	bool            front;          /* the front camera (else the back one) */
++	enum cam_kind   kind;           /* back wide (1x), front, or back ultra-wide (0.5x) */
+ 	const char      *name, *unique_id;
+ 	double          focal_length, f_number, pixel_size, fov;
+ 	struct fmt      formats[FORMATS];       /* those there are (width 0 after the last) */
+@@ -471,32 +476,43 @@ static const struct camera {
+ 	 * Preview Scaler's picture 16x16 and every transfer -21774 (a dark preview).
+ 	 */
+ 	uint32_t        module_sensor_id;
+-} cameras[2] = {
++} cameras[3] = {
+ #ifdef HAKIOS_IOS27
+ 	/*
+ 	 * Darwin 26/27: the identity is an iPhone 11 (iPhone12,1), so the formats are N104's, from
+ 	 * CMCapture.framework/N104/AVCaptureSession.plist: "Photo", "Video-FullSensor-FES-30" (1080p and 720p at
+ 	 * 30 and the High preset), "Video-60" (back) or "Video-30" (front: UHD). None of D22's would match.
+ 	 */
+-	{ false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.25, 1.8, 1.4, 68.0,
++	{ CAM_BACK, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.25, 1.8, 1.4, 68.0,
+ 	  { { 4224, 3168, 60, true, 0, 0, 4032, 3024 }, { 4224, 3168, 30, true, 2304, 1728, 4224, 2376 },
+ 	    { 4224, 2384, 60, true, 0, 0, 4224, 2376 } }, 0x0503 },       /* N104's DefaultSensorIDs */
+-	{ true, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.71, 2.2, 1.0, 70.0,
++	{ CAM_FRONT, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.71, 2.2, 1.0, 70.0,
+ 	  { { 4032, 3024, 30, true, 0, 0, 4032, 3024 }, { 4032, 3024, 30, true, 2112, 1584, 4032, 2268 },
+ 	    { 4032, 2272, 30, true, 0, 0, 4032, 2268 } }, 0x0514 },
++	{ CAM_SUPERWIDE, "Back Ultra Wide Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:5", 1.54, 2.4, 1.0, 120.0,
++	  { { 4224, 3024, 30, true, 0, 0, 4032, 3024 }, { 4224, 3024, 30, true, 2304, 1648, 4224, 2376 },
++	    { 4224, 2384, 60, true, 0, 0, 4224, 2376 } }, 0x0372 },
+ #else
+-	{ false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.0, 1.8, 1.22, 65.0,
++	{ CAM_BACK, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.0, 1.8, 1.22, 65.0,
+ 	  { { 4032, 3024, 30 }, { 4224, 2376, 60 } } },        /* "Photo", "Video-60" */
+-	{ true, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.87, 2.2, 1.0, 70.0,
++	{ CAM_FRONT, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.87, 2.2, 1.0, 70.0,
+ 	  { { 3088, 2320, 30 }, { 3840, 2160, 30 } } },        /* "Photo", "Video-30" */
++	{ CAM_SUPERWIDE, "Back Ultra Wide Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:5", 1.54, 2.4, 1.0, 120.0,
++	  { { 4032, 3024, 30 }, { 4224, 2376, 60 } } },
+ #endif
+ };
+ 
+-/* the kernel's sensor whose frames a camera shows: the board's; a phone with no front camera gives the back one's */
++/* the kernel's sensor whose frames a camera shows: the board's; a phone without a secondary sensor gives the back one's */
+ static uint32_t
+ sensor_of(const struct camera *camera, const struct hakios_camera_frame *head)
+ {
+-	return camera->front && head->darwin_front != HAKIOS_CAMERA_NONE ? head->darwin_front : head->darwin_back;
++	if (camera->kind == CAM_FRONT && head->darwin_front != HAKIOS_CAMERA_NONE) {
++		return head->darwin_front;
++	}
++	if (camera->kind == CAM_SUPERWIDE && head->darwin_superwide != 0) {
++		return (uint32_t)(head->darwin_superwide - 1u);
++	}
++	return head->darwin_back;
+ }
+ 
+ struct stream {
+@@ -564,7 +580,7 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
+ 		 * (a fixed focus) on the front one.
+ 		 */
+ 		put(info, "ModuleLensID", number_i(1));
+-		put(info, "ModuleActuatorID", number_i(port_front != NULL && CFEqual(s->port, port_front) ? 0 : 1));
++		put(info, "ModuleActuatorID", number_i(s->camera->kind == CAM_BACK ? 1 : 0));
+ 		put(info, "ModuleIntegratorID", number_i(1));
+ 		value = info;
+ 	} else if (key_is(key, "UniqueID") || key_is(key, "ModelID")) {
+@@ -1029,7 +1045,7 @@ md_put(CFMutableDictionaryRef m, int key, CFTypeRef value)
+ 
+ /* the frame's metadata, as H10ISP's stream gives them (see md_names) */
+ static CFDictionaryRef
+-frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *st, CFStringRef port)
++frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *st, CFStringRef port, float reported_zoom)
+ {
+ 	CFMutableDictionaryRef m;
+ 	double exposure = f->exposure_lines * (double)f->line_ns / 1e9, analog = f->gain_unity ? (double)f->gain / f->gain_unity : 1;
+@@ -1063,7 +1079,7 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
+ 	 * (-[BWMultiStreamCameraSourceNode _ispAppliedZoomFactorFromSampleBufferMetadataDictionary:outputIndex:])
+ 	 * and would make up the rest of what was asked for itself; without it, a zoomed preview stood still.
+ 	 */
+-	md_put(m, MD_ZOOM, number_f(isp->zoom));
++	md_put(m, MD_ZOOM, number_f(reported_zoom));
+ 	return m;
+ }
+ 
+@@ -1591,7 +1607,14 @@ worker(void *context)
+ 		lux = lux < 0 ? lux_index(&isp, f) : lux * 0.9f + lux_index(&isp, f) * 0.1f;
+ 		cct = cct < 0 ? colour_temperature(&isp) : cct * 0.97f + colour_temperature(&isp) * 0.03f;
+ 		isp_tune(&isp, lux, cct);
+-		isp.zoom = s->zoom;
++		float req_zoom = s->zoom;
++		if (s->camera->kind == CAM_BACK) {
++			isp.zoom = req_zoom > 2.0f ? (req_zoom * 0.5f) : 1.0f;
++		} else if (s->camera->kind == CAM_FRONT) {
++			isp.zoom = req_zoom > 1.35f ? (req_zoom / 1.31f) : 1.0f;
++		} else {
++			isp.zoom = req_zoom;
++		}
+ 		isp.turned = f->upside_down;
+ 		if (isp_ae(&isp, f, &st, &c)) {
+ 			(void)write(device, &c, sizeof(c));
+@@ -1606,7 +1629,7 @@ worker(void *context)
+ 		af_frame(device, &af, f, raw, s->af_window, s->af_locked);
+ 		s->frames++;
+ 
+-		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, s->port);
++		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, s->port, req_zoom);
+ 
+ 		/*
+ 		 * Only once the graph has started the stream. Its PixelBufferHandler blocks hand the buffer
+@@ -1653,10 +1676,39 @@ worker(void *context)
+ 		if (metadata != NULL) {
+ 			CFRelease(metadata);
+ 		}
+-		if (s->frames == 1 || s->frames % 300 == 0) {
+-			say("frame %llu: exposure %.1f ms, gain %.1fx, digital %.2fx, green %.0f above black; white balance R %.2f "
+-			    "B %.2f, lux index %.0f, about %.0f K", f->sequence, f->exposure_lines * (double)f->line_ns / 1e6,
+-			    (double)f->gain / f->gain_unity, isp.digital, st.mean[1], isp.wb[0], isp.wb[2], lux, cct);
++		if (s->frames == 1 || s->frames == 30 || s->frames % 300 == 0) {
++			say("frame %llu: exposure %.1f ms, gain %.1fx, digital %.2fx, zoom %.2f->%.2f, green %.0f above black; wb R %.2f "
++			    "B %.2f, lux %.0f, %.0f K", f->sequence, f->exposure_lines * (double)f->line_ns / 1e6,
++			    (double)f->gain / f->gain_unity, isp.digital, req_zoom, isp.zoom, st.mean[1], isp.wb[0], isp.wb[2], lux, cct);
++			if (s->frames == 30 && f->width >= 128 && f->height >= 128) {
++				double sum[4] = { 0, 0, 0, 0 }, sq[4] = { 0, 0, 0, 0 };
++				uint32_t cx0 = (f->width / 4) & ~1u, cy0 = (f->height / 4) & ~1u, cnt = 0;
++				for (uint32_t dy = 0; dy < 32; dy++) {
++					const uint8_t *r0 = raw + (size_t)(cy0 + dy) * 2 * f->stride;
++					const uint8_t *r1 = r0 + f->stride;
++					for (uint32_t dx = 0; dx < 32; dx++) {
++						uint32_t cx = cx0 + dx;
++						const uint8_t *g0 = r0 + (size_t)(cx >> 1) * 5;
++						const uint8_t *g1 = r1 + (size_t)(cx >> 1) * 5;
++						unsigned o = (cx & 1u) * 2u;
++						int p0 = (g0[o] << 2) | ((g0[4] >> (o * 2)) & 3);
++						int p1 = (g0[o + 1] << 2) | ((g0[4] >> (o * 2 + 2)) & 3);
++						int p2 = (g1[o] << 2) | ((g1[4] >> (o * 2)) & 3);
++						int p3 = (g1[o + 1] << 2) | ((g1[4] >> (o * 2 + 2)) & 3);
++						int pv[4] = { p0, p1, p2, p3 };
++						for (int k = 0; k < 4; k++) { sum[k] += pv[k]; sq[k] += (double)pv[k] * pv[k]; }
++						cnt++;
++					}
++				}
++				double m[4], sd[4];
++				for (int k = 0; k < 4; k++) {
++					m[k] = sum[k] / cnt;
++					double v = sq[k] / cnt - m[k] * m[k];
++					sd[k] = v > 0 ? sqrt(v) : 0;
++				}
++				say("diag %s bayer=%u raw10 mean=(%.1f,%.1f,%.1f,%.1f) std=(%.1f,%.1f,%.1f,%.1f)",
++				    s->camera->name, f->bayer, m[0], m[1], m[2], m[3], sd[0], sd[1], sd[2], sd[3]);
++			}
+ 		}
+ 	}
+ 	free(buffer);
+@@ -1678,7 +1730,7 @@ worker(void *context)
+  * takes a moment to settle and the exposure longer), the second only when the graph starts the
+  * stream itself (`graph` true, the FigCaptureStream start method).
+  */
+-static CMBaseObjectRef all_streams[2];  /* the device's, back and front */
++static CMBaseObjectRef all_streams[3];  /* the device's: back wide, front, back ultra-wide */
+ /*
+  * The starts and stops of both streams, one at a time, each whole: they come from the capture graph's threads,
+  * the device's RequestStreams and the streams' finalizing, and a start stops the other stream's frames. Two at
+@@ -1721,7 +1773,7 @@ stream_begin(CMBaseObjectRef o, bool graph)
+ 		return ERR_NOT_AVAILABLE;
+ 	}
+ 	/* one camera at a time: the kernel gives one sensor's frames (the other stream's worker stopped first) */
+-	for (int i = 0; i < 2; i++) {
++	for (int i = 0; i < 3; i++) {
+ 		struct stream *other = all_streams[i] != NULL && all_streams[i] != o ? stream_of(all_streams[i]) : NULL;
+ 
+ 		if (other != NULL && other->worker_started && !__atomic_load_n(&other->worker_done, __ATOMIC_ACQUIRE)) {
+@@ -1856,7 +1908,7 @@ stream_finalize(CMBaseObjectRef o)
+ 	/* (stopped and out of the streams' list in one go: the other stream's next start would look at it after it is freed) */
+ 	pthread_mutex_lock(&run_lock);
+ 	stream_stop_locked(o);
+-	for (int i = 0; i < 2; i++) {
++	for (int i = 0; i < 3; i++) {
+ 		if (all_streams[i] == o) {
+ 			all_streams[i] = NULL;
+ 		}
+@@ -2070,7 +2122,8 @@ OSStatus
+ hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, CMBaseObjectRef *out)
+ {
+ 	static bool found, usable;
+-	CMBaseObjectRef device = NULL, stream[2];
++	CMBaseObjectRef device = NULL, stream[3] = { NULL, NULL, NULL };
++	CFIndex nstreams = 2;
+ 	struct device *d;
+ 
+ 	(void)options;
+@@ -2088,23 +2141,28 @@ hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
+ 		CFRelease(stream[0]);
+ 		return ERR_UNSUPPORTED;
+ 	}
++	if (port_superwide != NULL) {
++		stream[2] = stream_create(allocator, &cameras[2], port_superwide);
++		if (stream[2] != NULL) {
++			nstreams = 3;
++		}
++	}
+ 	if (derived_create(allocator, &device_vtable, device_class_id(), &device) != 0 || device == NULL) {
+-		CFRelease(stream[0]);
+-		CFRelease(stream[1]);
++		for (CFIndex i = 0; i < nstreams; i++) CFRelease(stream[i]);
+ 		say("the device cannot be made");
+ 		return ERR_UNSUPPORTED;
+ 	}
+ 	d = derived_storage(device);
+ 	memset(d, 0, sizeof(*d));
+-	d->streams = CFArrayCreate(NULL, (const void **)stream, 2, &kCFTypeArrayCallBacks);
++	d->streams = CFArrayCreate(NULL, (const void **)stream, nstreams, &kCFTypeArrayCallBacks);
+ 	pthread_mutex_lock(&run_lock);
+ 	all_streams[0] = stream[0];             /* (kept by the device's array) */
+ 	all_streams[1] = stream[1];
++	all_streams[2] = nstreams == 3 ? stream[2] : NULL;
+ 	pthread_mutex_unlock(&run_lock);
+ 	d->supported = supported(device_props, sizeof(device_props) / sizeof(device_props[0]));
+-	CFRelease(stream[0]);
+-	CFRelease(stream[1]);
++	for (CFIndex i = 0; i < nstreams; i++) CFRelease(stream[i]);
+ 	*out = device;
+-	say("the device made: two streams, the back camera and the front one");
++	say("the device made: %ld streams (back wide, front%s)", (long)nstreams, nstreams == 3 ? ", back ultra-wide" : "");
+ 	return 0;
+ }
+diff --git a/components/camera/src/camera_isp.c b/components/camera/src/camera_isp.c
+index cd63a4f..9fa99bd 100644
+--- a/components/camera/src/camera_isp.c
++++ b/components/camera/src/camera_isp.c
+@@ -461,89 +461,219 @@ lsc_at(const struct isp *isp, float u, float v, float g[3])
+ 	}
+ }
+ 
+-/* one line of the picture as 8-bit R, G, B */
+-static void
+-render_line(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint32_t width, uint32_t height,
+-    uint32_t row, uint8_t *rgb)
++/* Gain-adaptive LSC ceiling: preserves R/G and B/G color shading while preventing 6-7x corner noise blowup indoors. */
++static float
++lsc_gain_cap(const struct isp *isp, const struct hakios_camera_frame *f)
+ {
+-	uint32_t x0, y0, cw, ch, cells_w = f->width / 2, cells_h = f->height / 2;
+-	int r, b;
+-	struct pipe p;
++	float analog = f->gain_unity ? (float)f->gain / (float)f->gain_unity : 1.0f;
++	float total = analog * (isp->digital > 0.0f ? isp->digital : 1.0f);
+ 
+-	crop(isp, f, width, height, &x0, &y0, &cw, &ch);
+-	cell_places(f->bayer, &r, &b);
+-	pipe_init(isp, &p);
+-	if (isp->turned) {
+-		row = height - 1 - row;         /* (and each line from its end, below) */
++	if (total <= 2.0f) {
++		return 4.5f;
+ 	}
+-	if (cw < width && ch < height) {
+-		/*
+-		 * Magnified (the zoom): each pixel between the four cells around it. The nearest cell blown up
+-		 * to a square of pixels showed every cell's own colour, its noise and the colours a 2x2 cell
+-		 * gets wrong at an edge, as coloured dots.
+-		 */
+-		float fy = y0 + (row + 0.5f) * ch / height - 0.5f, ty, v_at;
+-		uint32_t cy0 = fy < 0 ? 0 : (uint32_t)fy, cy1;
++	if (total >= 12.0f) {
++		return 2.2f;
++	}
++	return 4.5f - (total - 2.0f) * (2.3f / 10.0f);
++}
+ 
+-		cy0 = cy0 > cells_h - 1 ? cells_h - 1 : cy0;
+-		cy1 = cy0 + 1 > cells_h - 1 ? cells_h - 1 : cy0 + 1;
+-		ty = fy < (float)cy0 ? 0 : fy - cy0;
+-		v_at = cells_h > 1 ? (float)cy0 / (cells_h - 1) : 0;
+-		const uint8_t *t0 = raw + (size_t)cy0 * 2 * f->stride, *t1 = raw + (size_t)cy1 * 2 * f->stride;
+-		float gains[3] = { 1, 1, 1 };
++struct cell_cache {
++	uint32_t first_cell, last_cell, span;
++	int32_t  cy[2];
++	float   *rgb[2];
++	float   *raw_row;
++	float    lsc_cap;
++};
+ 
+-		for (uint32_t x = 0; x < width; x++) {
+-			float fx = x0 + (x + 0.5f) * cw / width - 0.5f, tx, c[3] = { 0, 0, 0 };
+-			uint32_t cx0 = fx < 0 ? 0 : (uint32_t)fx, cx1;
+-
+-			cx0 = cx0 > cells_w - 1 ? cells_w - 1 : cx0;
+-			cx1 = cx0 + 1 > cells_w - 1 ? cells_w - 1 : cx0 + 1;
+-			tx = fx < (float)cx0 ? 0 : fx - cx0;
+-			for (int k = 0; k < 4; k++) {
+-				int v[4];
+-				float w = (k & 1 ? tx : 1 - tx) * (k & 2 ? ty : 1 - ty);
+-
+-				cell(k & 2 ? t1 : t0, f->stride, k & 1 ? cx1 : cx0, v);
+-				c[0] += w * v[r];
+-				c[2] += w * v[b];
+-				for (int j = 0; j < 4; j++) {
+-					c[1] += j != r && j != b ? w * v[j] * 0.5f : 0;
+-				}
+-			}
+-			if (isp->lsc.on) {
+-				lsc_at(isp, cells_w > 1 ? (float)cx0 / (cells_w - 1) : 0, v_at, gains);
++static bool
++cell_cache_init(struct cell_cache *cc, const struct isp *isp, const struct hakios_camera_frame *f,
++    uint32_t x0, uint32_t cw)
++{
++	uint32_t cells_w = f->width / 2;
++
++	cc->first_cell = x0 > 0 ? x0 - 1 : 0;
++	cc->last_cell = x0 + cw + 1 < cells_w ? x0 + cw + 1 : cells_w - 1;
++	cc->span = cc->last_cell - cc->first_cell + 1;
++	cc->cy[0] = cc->cy[1] = -1;
++	cc->lsc_cap = lsc_gain_cap(isp, f);
++	cc->rgb[0] = malloc((size_t)cc->span * 3 * sizeof(float));
++	cc->rgb[1] = malloc((size_t)cc->span * 3 * sizeof(float));
++	cc->raw_row = malloc((size_t)cc->span * 3 * sizeof(float));
++	if (cc->rgb[0] == NULL || cc->rgb[1] == NULL || cc->raw_row == NULL) {
++		free(cc->rgb[0]);
++		free(cc->rgb[1]);
++		free(cc->raw_row);
++		cc->rgb[0] = cc->rgb[1] = cc->raw_row = NULL;
++		return false;
++	}
++	return true;
++}
++
++static void
++cell_cache_free(struct cell_cache *cc)
++{
++	free(cc->rgb[0]);
++	free(cc->rgb[1]);
++	free(cc->raw_row);
++	cc->rgb[0] = cc->rgb[1] = cc->raw_row = NULL;
++}
++
++static void
++fill_cell_row(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
++    uint32_t cy, int r, int b, struct cell_cache *cc, float *out)
++{
++	uint32_t cells_w = f->width / 2, cells_h = f->height / 2;
++	const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
++	float lsc_row[3][LSC_W];
++	float *tmp = cc->raw_row;
++	uint32_t n = cc->span;
++
++	if (isp->lsc.on) {
++		float gy = cells_h > 1 ? (float)cy / (cells_h - 1) * (LSC_H - 1) : 0.0f;
++		int y = (int)gy;
++
++		if (y > LSC_H - 2) {
++			y = LSC_H - 2;
++		}
++		float fy = gy - y;
++
++		for (int c = 0; c < 3; c++) {
++			for (int x = 0; x < LSC_W; x++) {
++				lsc_row[c][x] = isp->lsc.gain[c][y][x] * (1.0f - fy) + isp->lsc.gain[c][y + 1][x] * fy;
+ 			}
+-			pixel(isp, &p, c[0] * gains[0], c[1] * gains[1], c[2] * gains[2], rgb + 3 * (isp->turned ? width - 1 - x : x));
+ 		}
+-		return;
+ 	}
+-	uint32_t cy = y0 + (uint32_t)((uint64_t)row * ch / height);
+-	const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
+-	uint64_t step = ((uint64_t)cw << 16) / width, at = (uint64_t)x0 << 16;
+-	float v_pos = cells_h > 1 ? (float)cy / (cells_h - 1) : 0, gains[3] = { 1, 1, 1 };
+ 
+-	for (uint32_t x = 0; x < width; x++, at += step) {
+-		uint32_t cx = (uint32_t)(at >> 16);
++	/* 1. Unpack Bayer cells (R, avg(Gr,Gb), B) across the visible span */
++	for (uint32_t i = 0; i < n; i++) {
++		uint32_t cx = cc->first_cell + i;
+ 		int v[4], g = 0;
+ 
+ 		cell(top, f->stride, cx, v);
+ 		for (int j = 0; j < 4; j++) {
+-			g += j != r && j != b ? v[j] : 0;
++			g += (j != r && j != b) ? v[j] : 0;
+ 		}
++		tmp[3 * i + 0] = (float)v[r];
++		tmp[3 * i + 1] = (float)g * 0.5f;
++		tmp[3 * i + 2] = (float)v[b];
++	}
++
++	/* 2. Fast 3-tap impulse/hot-pixel clamp BEFORE LSC & CCM so isolated noisy/defect cells do not explode into colored dots */
++	for (uint32_t i = 0; i < n; i++) {
++		uint32_t cx = cc->first_cell + i;
++		float rv = tmp[3 * i + 0], gv = tmp[3 * i + 1], bv = tmp[3 * i + 2];
++
++		if (i > 0 && i + 1 < n) {
++			for (int c = 0; c < 3; c++) {
++				float a = tmp[3 * (i - 1) + c], cur = tmp[3 * i + c], d = tmp[3 * (i + 1) + c];
++				float lo = a < d ? a : d, hi = a > d ? a : d;
++				float margin = 20.0f + 0.25f * (lo + hi);
++
++				if (cur > hi + margin) {
++					cur = (cur > hi + 2.0f * margin) ? 0.5f * (lo + hi) : (hi + margin);
++				} else if (cur + margin < lo) {
++					cur = (cur + 2.0f * margin < lo) ? 0.5f * (lo + hi) : (lo - margin);
++				}
++				if (c == 0) rv = cur;
++				else if (c == 1) gv = cur;
++				else bv = cur;
++			}
++		}
++
+ 		if (isp->lsc.on) {
+-			lsc_at(isp, cells_w > 1 ? (float)cx / (cells_w - 1) : 0, v_pos, gains);
++			float gx = cells_w > 1 ? (float)cx / (cells_w - 1) * (LSC_W - 1) : 0.0f;
++			int x = (int)gx;
++
++			if (x > LSC_W - 2) {
++				x = LSC_W - 2;
++			}
++			float fx = gx - x;
++			float gr = lsc_row[0][x] + (lsc_row[0][x + 1] - lsc_row[0][x]) * fx;
++			float gg = lsc_row[1][x] + (lsc_row[1][x + 1] - lsc_row[1][x]) * fx;
++			float gb = lsc_row[2][x] + (lsc_row[2][x + 1] - lsc_row[2][x]) * fx;
++
++			if (gg > cc->lsc_cap && gg > 0.0f) {
++				float s = cc->lsc_cap / gg;
++
++				gr *= s;
++				gg = cc->lsc_cap;
++				gb *= s;
++			}
++			rv *= gr;
++			gv *= gg;
++			bv *= gb;
+ 		}
+-		pixel(isp, &p, v[r] * gains[0], g * 0.5f * gains[1], v[b] * gains[2], rgb + 3 * (isp->turned ? width - 1 - x : x));
++		out[3 * i + 0] = rv;
++		out[3 * i + 1] = gv;
++		out[3 * i + 2] = bv;
++	}
++}
++
++static const float *
++cell_row_get(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
++    uint32_t cy, int r, int b, struct cell_cache *cc, int32_t keep)
++{
++	if (cc->cy[0] == (int32_t)cy) return cc->rgb[0];
++	if (cc->cy[1] == (int32_t)cy) return cc->rgb[1];
++	int slot = (cc->cy[0] == keep) ? 1 : 0;
++
++	fill_cell_row(isp, f, raw, cy, r, b, cc, cc->rgb[slot]);
++	cc->cy[slot] = (int32_t)cy;
++	return cc->rgb[slot];
++}
++
++/* one line of the picture as 8-bit R, G, B (always bilinear across 2x2 Bayer cells; no nearest-cell skipping) */
++static void
++render_line_cached(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
++    uint32_t width, uint32_t height, uint32_t row, uint32_t x0, uint32_t y0, uint32_t cw, uint32_t ch,
++    int r, int b, const struct pipe *p, struct cell_cache *cc, uint8_t *rgb)
++{
++	uint32_t cells_w = f->width / 2, cells_h = f->height / 2;
++
++	if (isp->turned) {
++		row = height - 1 - row;
++	}
++	float fy = (float)y0 + ((float)row + 0.5f) * (float)ch / (float)height - 0.5f;
++	uint32_t cy0 = fy < 0.0f ? 0u : (uint32_t)fy;
++	if (cy0 > cells_h - 1) cy0 = cells_h - 1;
++	uint32_t cy1 = cy0 + 1 < cells_h ? cy0 + 1 : cy0;
++	float ty = fy < (float)cy0 ? 0.0f : fy - (float)cy0;
++	if (ty > 1.0f) ty = 1.0f;
++
++	const float *row0 = cell_row_get(isp, f, raw, cy0, r, b, cc, (int32_t)cy1);
++	const float *row1 = (cy1 == cy0) ? row0 : cell_row_get(isp, f, raw, cy1, r, b, cc, (int32_t)cy0);
++	float wy0 = 1.0f - ty, wy1 = ty;
++	float x_step = (float)cw / (float)width;
++	float fx_base = (float)x0 + 0.5f * x_step - 0.5f;
++
++	for (uint32_t x = 0; x < width; x++) {
++		float fx = fx_base + (float)x * x_step;
++		uint32_t cx0 = fx < 0.0f ? 0u : (uint32_t)fx;
++		if (cx0 > cells_w - 1) cx0 = cells_w - 1;
++		uint32_t cx1 = cx0 + 1 < cells_w ? cx0 + 1 : cx0;
++		float tx = fx < (float)cx0 ? 0.0f : fx - (float)cx0;
++		if (tx > 1.0f) tx = 1.0f;
++		float wx0 = 1.0f - tx, wx1 = tx;
++
++		uint32_t i0 = cx0 >= cc->first_cell ? (cx0 - cc->first_cell) : 0u;
++		uint32_t i1 = cx1 >= cc->first_cell ? (cx1 - cc->first_cell) : 0u;
++		if (i0 >= cc->span) i0 = cc->span - 1;
++		if (i1 >= cc->span) i1 = cc->span - 1;
++
++		const float *a = row0 + 3 * i0, *b0 = row0 + 3 * i1;
++		const float *c = row1 + 3 * i0, *d = row1 + 3 * i1;
++		float rr = wy0 * (wx0 * a[0] + wx1 * b0[0]) + wy1 * (wx0 * c[0] + wx1 * d[0]);
++		float gg = wy0 * (wx0 * a[1] + wx1 * b0[1]) + wy1 * (wx0 * c[1] + wx1 * d[1]);
++		float bb = wy0 * (wx0 * a[2] + wx1 * b0[2]) + wy1 * (wx0 * c[2] + wx1 * d[2]);
++
++		pixel(isp, p, rr, gg, bb, rgb + 3 * (isp->turned ? width - 1 - x : x));
+ 	}
+ }
+ 
+ /*
+  * Two lines of 8-bit R, G, B as NV12 (BT.601's matrix, which CoreVideo's 420f and 420v and
+  * components/camera/tools/camraw.py take): each pixel's Y (y1 NULL: the second line has none, the picture's last of an
+- * odd height), each 2x2's Cb and Cr from the sum of its four. The coefficients in 1/65536ths, video
+- * range's scaled to its 219 steps of luma (16 to 235) and 224 of chroma (16 to 240); every value
+- * rounded to the nearest step, so that the primaries come back within one step of 0 and 255 (red's and
+- * blue's cannot be exact: no 8-bit Y, Cb, Cr is both).
++ * odd height), each 2x2's Cb and Cr from the sum of its four.
+  */
+ static void
+ nv12_pair(const uint8_t *rgb0, const uint8_t *rgb1, uint32_t width, uint8_t *y0, uint8_t *y1, uint8_t *uv, bool video_range)
+@@ -566,10 +696,6 @@ nv12_pair(const uint8_t *rgb0, const uint8_t *rgb1, uint32_t width, uint8_t *y0,
+ 		int32_t R = rgb0[3 * x] + rgb0[3 * x1] + rgb1[3 * x] + rgb1[3 * x1];
+ 		int32_t G = rgb0[3 * x + 1] + rgb0[3 * x1 + 1] + rgb1[3 * x + 1] + rgb1[3 * x1 + 1];
+ 		int32_t B = rgb0[3 * x + 2] + rgb0[3 * x1 + 2] + rgb1[3 * x + 2] + rgb1[3 * x1 + 2];
+-		/*
+-		 * (the sums are four pixels': 18 bits off, with 128 added and just under half a step to round;
+-		 * a tie goes down, so that chroma's -127.5, a full colour's, comes out 0 as its +127.5 does 255)
+-		 */
+ 		int32_t cb = (k[3] * R + k[4] * G + k[5] * B + (128 << 18) + (1 << 17) - 1) >> 18;
+ 		int32_t cr = (k[6] * R + k[7] * G + k[8] * B + (128 << 18) + (1 << 17) - 1) >> 18;
+ 
+@@ -578,23 +704,110 @@ nv12_pair(const uint8_t *rgb0, const uint8_t *rgb1, uint32_t width, uint8_t *y0,
+ 	}
+ }
+ 
++/*
++ * Fast edge-preserving 3x3 bilateral chroma filter on a stripe of the NV12 UV plane.
++ * Eliminates high-gain colorful speckle noise while leaving luma edges 100% untouched.
++ */
++static void
++nv12_chroma_nr(const uint8_t *y_plane, size_t y_stride, uint8_t *uv_plane, size_t uv_stride,
++    uint32_t width, uint32_t row0, uint32_t row_end, int passes)
++{
++	uint32_t uv_w = width / 2;
++	uint32_t uv_r0 = row0 / 2;
++	uint32_t uv_r1 = (row_end + 1) / 2;
++	uint32_t uv_rows = uv_r1 > uv_r0 ? uv_r1 - uv_r0 : 0;
++
++	if (uv_w < 3 || uv_rows < 3) {
++		return;
++	}
++	uint8_t *tmp = malloc((size_t)uv_rows * (size_t)uv_w * 2);
++	if (tmp == NULL) {
++		return;
++	}
++	for (int pass = 0; pass < passes; pass++) {
++		for (uint32_t r = 0; r < uv_rows; r++) {
++			uint32_t gr = uv_r0 + r;
++			const uint8_t *ur_m = uv_plane + (size_t)gr * uv_stride;
++			const uint8_t *ur_u = uv_plane + (size_t)(r > 0 ? gr - 1 : gr) * uv_stride;
++			const uint8_t *ur_d = uv_plane + (size_t)(r + 1 < uv_rows ? gr + 1 : gr) * uv_stride;
++			const uint8_t *yr_m = y_plane + (size_t)(gr * 2) * y_stride;
++			const uint8_t *yr_u = y_plane + (size_t)((r > 0 ? gr - 1 : gr) * 2) * y_stride;
++			const uint8_t *yr_d = y_plane + (size_t)((r + 1 < uv_rows ? gr + 1 : gr) * 2) * y_stride;
++			uint8_t *dst = tmp + (size_t)r * (size_t)uv_w * 2;
++
++			for (uint32_t x = 0; x < uv_w; x++) {
++				int32_t uc = ur_m[2 * x], vc = ur_m[2 * x + 1];
++				int32_t yc = yr_m[2 * x];
++				int32_t su = uc * 2, sv = vc * 2, sw = 2;
++				uint32_t xl = x > 0 ? x - 1 : 0;
++				uint32_t xr = x + 1 < uv_w ? x + 1 : uv_w - 1;
++				const uint8_t *uros[3] = { ur_u, ur_m, ur_d };
++				const uint8_t *yros[3] = { yr_u, yr_m, yr_d };
++				const uint32_t xs[3] = { xl, x, xr };
++
++				for (int dy = 0; dy < 3; dy++) {
++					for (int dx = 0; dx < 3; dx++) {
++						if (dy == 1 && dx == 1) continue;
++						uint32_t nx = xs[dx];
++						int32_t dyv = (int32_t)yros[dy][2 * nx] - yc;
++						if (dyv < -32 || dyv > 32) continue;
++						int32_t un = uros[dy][2 * nx], vn = uros[dy][2 * nx + 1];
++						int32_t du = un - uc, dv = vn - vc;
++						if (du < 0) du = -du;
++						if (dv < 0) dv = -dv;
++						if (du + dv <= 44) {
++							su += un;
++							sv += vn;
++							sw++;
++						}
++					}
++				}
++				dst[2 * x] = (uint8_t)((su + (sw >> 1)) / sw);
++				dst[2 * x + 1] = (uint8_t)((sv + (sw >> 1)) / sw);
++			}
++		}
++		for (uint32_t r = 0; r < uv_rows; r++) {
++			memcpy(uv_plane + (size_t)(uv_r0 + r) * uv_stride, tmp + (size_t)r * (size_t)uv_w * 2, (size_t)uv_w * 2);
++		}
++	}
++	free(tmp);
++}
++
+ void
+ isp_render_nv12(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
+     uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range)
+ {
+ 	uint8_t line[2][3 * 8192];
++	uint32_t x0, y0, cw, ch;
++	int r, b;
++	struct pipe p;
++	struct cell_cache cc;
+ 
+ 	if (width > 8192) {
+ 		return;
+ 	}
+-	for (uint32_t row = first_row & ~1u; row < end_row && row < height; row += 2) {
++	crop(isp, f, width, height, &x0, &y0, &cw, &ch);
++	cell_places(f->bayer, &r, &b);
++	pipe_init(isp, &p);
++	if (!cell_cache_init(&cc, isp, f, x0, cw)) {
++		return;
++	}
++	uint32_t r0 = first_row & ~1u;
++	uint32_t rend = end_row < height ? end_row : height;
++
++	for (uint32_t row = r0; row < rend; row += 2) {
+ 		bool second = row + 1 < height;
+ 
+-		render_line(isp, f, raw, width, height, row, line[0]);
+-		render_line(isp, f, raw, width, height, second ? row + 1 : row, line[1]);
++		render_line_cached(isp, f, raw, width, height, row, x0, y0, cw, ch, r, b, &p, &cc, line[0]);
++		render_line_cached(isp, f, raw, width, height, second ? row + 1 : row, x0, y0, cw, ch, r, b, &p, &cc, line[1]);
+ 		nv12_pair(line[0], line[1], width, y + (size_t)row * y_stride, second ? y + (size_t)(row + 1) * y_stride : NULL,
+ 		    uv + (size_t)(row / 2) * uv_stride, video_range);
+ 	}
++	cell_cache_free(&cc);
++
++	float analog = f->gain_unity ? (float)f->gain / (float)f->gain_unity : 1.0f;
++	int nr_passes = (analog * isp->digital >= 4.0f) ? 2 : 1;
++	nv12_chroma_nr(y, y_stride, uv, uv_stride, width, r0, rend, nr_passes);
+ }
+ 
+ void
+@@ -602,14 +815,24 @@ isp_render_bgra(const struct isp *isp, const struct hakios_camera_frame *f, cons
+     uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row)
+ {
+ 	uint8_t line[3 * 8192];
++	uint32_t x0, y0, cw, ch;
++	int r, b;
++	struct pipe p;
++	struct cell_cache cc;
+ 
+ 	if (width > 8192) {
+ 		return;
+ 	}
++	crop(isp, f, width, height, &x0, &y0, &cw, &ch);
++	cell_places(f->bayer, &r, &b);
++	pipe_init(isp, &p);
++	if (!cell_cache_init(&cc, isp, f, x0, cw)) {
++		return;
++	}
+ 	for (uint32_t row = first_row; row < end_row && row < height; row++) {
+ 		uint8_t *o = out + (size_t)row * stride;
+ 
+-		render_line(isp, f, raw, width, height, row, line);
++		render_line_cached(isp, f, raw, width, height, row, x0, y0, cw, ch, r, b, &p, &cc, line);
+ 		for (uint32_t x = 0; x < width; x++) {
+ 			o[4 * x] = line[3 * x + 2];
+ 			o[4 * x + 1] = line[3 * x + 1];
+@@ -617,6 +840,7 @@ isp_render_bgra(const struct isp *isp, const struct hakios_camera_frame *f, cons
+ 			o[4 * x + 3] = 255;
+ 		}
+ 	}
++	cell_cache_free(&cc);
+ }
+ 
+ /* ---- every pixel: bilinear demosaic -------------------------------------------------------------------- */
+diff --git a/components/camera/tools/camsensor.py b/components/camera/tools/camsensor.py
+index 14c3418..b3b81dd 100755
+--- a/components/camera/tools/camsensor.py
++++ b/components/camera/tools/camsensor.py
+@@ -108,7 +108,7 @@ def parse_v6(data):
+         dt = struct.unpack_from('<I', sbuf, 12)[0] & 0xff
+         _, x, y, width, height, _ = struct.unpack_from('<6I', sbuf, 13)
+         fps = struct.unpack_from('<d', m, 80)[0]
+-        lanes, settle, cphy = mw[26], mw[33], 0
++        lanes, settle, cphy = mw[26], mw[33], mw[34]
+         opclk, llp, fll = mw[17], mw[13], mw[14]
+         res_sid = mw[39]
+         modes.append((width, height, x, y, lanes, cphy, settle, opclk, llp, fll, int(round(fps * 1000)), dt))
+@@ -211,7 +211,7 @@ def main():
+     for name in ('pwrup', 'pwrdn'):
+         out += name.encode().ljust(8, b'\0') + struct.pack('<I', len(power[name]))
+         for t, v, d in power[name]:
+-            out += struct.pack('<HHBBBBI', t, v // 1000 if t == 0 else v, 0, 0, 0, 0, d * 1000)
++            out += struct.pack('<HHBBBBI', t, v // 1000 if (t == 0 or v > 65535) else v, 0, 0, 0, 0, d * 1000)
+     out += struct.pack('<I', len(tables))
+     for name, writes in tables:
+         out += name.encode().ljust(8, b'\0') + struct.pack('<I', len(writes))
+diff --git a/drivers/board/camera_sm8850.c b/drivers/board/camera_sm8850.c
+index 891af3d..d5165eb 100644
+--- a/drivers/board/camera_sm8850.c
++++ b/drivers/board/camera_sm8850.c
+@@ -65,7 +65,7 @@
+ #include "smmu.h"
+ 
+ static uint32_t cam8850_level;
+-static uint32_t cam8850_slot = 2u;              /* default: cam-sensor2 (Ultra-Wide OV50M40) */
++static uint32_t cam8850_slot = 0u;              /* default: cam-sensor0 (Rear Wide S5KHP9) */
+ static uint32_t cam8850_return;
+ static uint32_t cam8850_step;
+ static uint32_t cam8850_mode_arg = ~0u;
+@@ -174,8 +174,8 @@ static const struct cam8850_sensor_desc cam8850_byron_sensors[4] = {
+ 		.slot = 0, .name = "wide", .chip = "S5KHP9", .module_name = "byron_ofilm_s5khp9_wide_i",
+ 		.i2c_addr_7b = 0x10u, .sda_gpio = 111u, .scl_gpio = 112u, .reset_gpio = 106u,
+ 		.mclk_idx = 5u, .mclk_gpio = 94u, .mclk_hz = 19200000u,
+-		.id_reg = 0x0000u, .id_expected = 0x1b73u, .id_mask = 0xffffu,
+-		.csiphy_idx = 3u, .lanes = 3u, .is_cphy = true, .lane_assign = 0x0210u, .settle = 31u,
++		.id_reg = 0x0000u, .id_expected = 0x1b7bu, .id_mask = 0xffffu,
++		.csiphy_idx = 3u, .lanes = 3u, .is_cphy = true, .lane_assign = 0x0210u, .settle = 34u,
+ 		.pwr_count = 8u,
+ 		.pwr = {
+ 			{ CAM8850_PWR_RPMH_VRM,   "BOB2",    "B2B_E0", 0, 0, 0,    3296, 2704, 3296, 2, 2 },
+@@ -225,10 +225,10 @@ static const struct cam8850_sensor_desc cam8850_byron_sensors[4] = {
+ 	/* Slot 3: Rear Telephoto — Sony IMX882 (CCI0 m0 GPIO 109/110, CSIPHY 1, MCLK3 GPIO 92, RST GPIO 105) */
+ 	{
+ 		.slot = 3, .name = "tele", .chip = "IMX882", .module_name = "byron_semco_imx882_tele_i",
+-		.i2c_addr_7b = 0x1au, .sda_gpio = 109u, .scl_gpio = 110u, .reset_gpio = 105u,
++		.i2c_addr_7b = 0x29u, .sda_gpio = 109u, .scl_gpio = 110u, .reset_gpio = 105u,
+ 		.mclk_idx = 3u, .mclk_gpio = 92u, .mclk_hz = 19200000u,
+-		.id_reg = 0x0016u, .id_expected = 0x0882u, .id_mask = 0xffffu,
+-		.csiphy_idx = 1u, .lanes = 3u, .is_cphy = true, .lane_assign = 0x0210u, .settle = 46u,
++		.id_reg = 0x0016u, .id_expected = 0x8202u, .id_mask = 0xffffu,
++		.csiphy_idx = 1u, .lanes = 3u, .is_cphy = true, .lane_assign = 0x0210u, .settle = 34u,
+ 		.pwr_count = 7u,
+ 		.pwr = {
+ 			{ CAM8850_PWR_RPMH_VRM,   "BOB2",    "B2B_E0",  0, 0, 0,   3296, 2704, 3296, 2, 2 },
+@@ -1199,13 +1199,15 @@ struct cam_i2c_bus {
+ 	unsigned sda, scl;
+ 	uint32_t sda_egpio, scl_egpio;
+ 	uint32_t found_cfg[2], found_io[2];
++	bool slow;
+ };
+ 
+ static inline void
+-cam_i2c_half_bit(void)
++cam_i2c_half_bit_bus(const struct cam_i2c_bus *b)
+ {
+-	spin_us(2);                             /* ~250 kHz Fast-Mode */
++	spin_us((b != NULL && b->slow) ? 4u : 1u);
+ }
++#define cam_i2c_half_bit() cam_i2c_half_bit_bus(b)
+ 
+ static inline void
+ cam_i2c_line(unsigned pin, uint32_t egpio, bool high)
+@@ -1293,6 +1295,7 @@ cam_i2c_read(const struct cam_i2c_bus *b, bool more)
+ static bool
+ cam_i2c_take(struct cam_i2c_bus *b)
+ {
++	b->slow = (b->sda >= 100u);
+ 	b->found_cfg[0] = rd(GPIO_CFG(b->sda));
+ 	b->found_cfg[1] = rd(GPIO_CFG(b->scl));
+ 	b->found_io[0] = rd(GPIO_IO(b->sda));
+@@ -1370,6 +1373,43 @@ sensor_i2c_write8_locked(const struct cam_i2c_bus *b, uint8_t addr7, uint16_t re
+ 	return true;
+ }
+ 
++static bool
++sensor_i2c_write16_locked(const struct cam_i2c_bus *b, uint8_t addr7, uint16_t reg, uint16_t val)
++{
++	cam_i2c_start(b);
++	if (!cam_i2c_write(b, (uint8_t)(addr7 << 1)) ||
++	    !cam_i2c_write(b, (uint8_t)(reg >> 8)) ||
++	    !cam_i2c_write(b, (uint8_t)(reg & 0xffu)) ||
++	    !cam_i2c_write(b, (uint8_t)(val >> 8)) ||
++	    !cam_i2c_write(b, (uint8_t)(val & 0xffu))) {
++		cam_i2c_stop(b);
++		return false;
++	}
++	cam_i2c_stop(b);
++	return true;
++}
++
++static bool
++sensor_i2c_write_burst_locked(const struct cam_i2c_bus *b, uint8_t addr7, uint16_t start_reg,
++    const uint8_t *vals, uint32_t count)
++{
++	cam_i2c_start(b);
++	if (!cam_i2c_write(b, (uint8_t)(addr7 << 1)) ||
++	    !cam_i2c_write(b, (uint8_t)(start_reg >> 8)) ||
++	    !cam_i2c_write(b, (uint8_t)(start_reg & 0xffu))) {
++		cam_i2c_stop(b);
++		return false;
++	}
++	for (uint32_t i = 0; i < count; i++) {
++		if (!cam_i2c_write(b, vals[i])) {
++			cam_i2c_stop(b);
++			return false;
++		}
++	}
++	cam_i2c_stop(b);
++	return true;
++}
++
+ static bool
+ sensor_i2c_read8(const struct cam8850_sensor_desc *s, uint16_t reg, uint8_t *out)
+ {
+@@ -1709,7 +1749,7 @@ static const struct {
+ 	const char *name;
+ } camcc_full_rcgs[] = {
+ 	{ CAM8850_CAMCC_CPHY_RX_CMD_RCGR,       1u,  4u, "cphy_rx" },       /* PLL0_MAIN/2.5 = 480 MHz */
+-	{ CAM8850_CAMCC_CSID_CMD_RCGR,          1u,  4u, "csid" },          /* PLL0_MAIN/2.5 = 480 MHz */
++	{ CAM8850_CAMCC_CSID_CMD_RCGR,          1u,  3u, "csid" },          /* PLL0_MAIN/2   = 600 MHz */
+ 	{ CAM8850_CAMCC_TFE0_CMD_RCGR,          6u,  1u, "tfe_0" },         /* PLL3_EVEN/1   = 360.28 MHz */
+ 	{ CAM8850_CAMCC_CAMNOC_RT_AXI_CMD_RCGR, 1u,  4u, "camnoc_rt_axi" }, /* PLL0_MAIN/2.5 = 480 MHz */
+ 	{ CAM8850_CAMCC_FAST_AHB_CMD_RCGR,      2u,  3u, "fast_ahb" },      /* PLL0_EVEN/2   = 300 MHz */
+@@ -1885,7 +1925,7 @@ camcc_tpg_clocks_up(void)
+ 		}
+ 	}
+ 	if (!camcc_pll_enable(CAM8850_CAMCC_PLL0_OFF, 0x0000003eu, 0x8000u, 0x840fu, "camcc_pll0", &camcc_pll0_on) ||
+-	    !camcc_pll_enable(CAM8850_CAMCC_PLL3_OFF, 0x00000025u, 0x8777u, 0x040fu, "camcc_pll3", &camcc_pll3_on)) {
++	    !camcc_pll_enable(CAM8850_CAMCC_PLL3_OFF, 0x00000041u, 0xa000u, 0x040fu, "camcc_pll3", &camcc_pll3_on)) {
+ 		return false;
+ 	}
+ 	for (unsigned i = 0; i < sizeof(camcc_full_rcgs) / sizeof(camcc_full_rcgs[0]); i++) {
+@@ -2194,7 +2234,7 @@ cam8850_ctab_load(const char *tab_name, struct cam8850_ctab_parsed *out)
+ 		return false;
+ 	}
+ 	h = (const struct cam8850_ctab_head *)buf;
+-	if (memcmp(h->magic, "RWCTAB02", 8) != 0 || h->modes == 0u || h->modes > 16u) {
++	if (memcmp(h->magic, "RWCTAB02", 8) != 0 || h->modes == 0u || h->modes > 64u) {
+ 		say("cam8850: invalid RWCTAB02 header in %s\n", tab_name);
+ 		return false;
+ 	}
+@@ -2248,13 +2288,57 @@ sensor_i2c_apply_table(const struct cam8850_sensor_desc *s, const struct cam8850
+ 		if (e[i].operation != 0u) {
+ 			continue;
+ 		}
+-		if (sensor_i2c_write8_locked(&b, s->i2c_addr_7b, e[i].address, (uint8_t)e[i].data)) {
+-			ok++;
++		if (e[i].data_bytes == 2u) {
++			/* 16-bit big-endian data write (Samsung S5KHP9) */
++			if (sensor_i2c_write16_locked(&b, s->i2c_addr_7b, e[i].address, e[i].data)) {
++				ok++;
++			} else {
++				nacks++;
++			}
++		} else if (e[i].address != 0x0103u && e[i].delay_us == 0u && i + 1u < n &&
++		    e[i + 1u].operation == 0u && e[i + 1u].data_bytes != 2u &&
++		    e[i + 1u].address == (uint16_t)(e[i].address + 1u)) {
++			/* Coalesce contiguous 8-bit register writes into <=32-byte I2C auto-increment bursts */
++			uint8_t burst[32];
++			uint32_t run = 1u;
++			burst[0] = (uint8_t)e[i].data;
++			while (run < 32u && (i + run) < n) {
++				const struct cam8850_ctab_entry *nx = &e[i + run];
++				if (nx->operation != 0u || nx->data_bytes == 2u ||
++				    nx->address != (uint16_t)(e[i].address + run) ||
++				    nx->address == 0x0103u) {
++					break;
++				}
++				burst[run++] = (uint8_t)nx->data;
++				if (nx->delay_us != 0u) {
++					break;
++				}
++			}
++			if (sensor_i2c_write_burst_locked(&b, s->i2c_addr_7b, e[i].address, burst, run)) {
++				ok += run;
++				i += run - 1u;
++			} else {
++				/* Automatic single-byte fallback if any register refuses auto-increment */
++				for (uint32_t k = 0; k < run; k++) {
++					if (sensor_i2c_write8_locked(&b, s->i2c_addr_7b, e[i + k].address, burst[k])) {
++						ok++;
++					} else {
++						nacks++;
++					}
++				}
++				i += run - 1u;
++			}
+ 		} else {
+-			nacks++;
++			if (sensor_i2c_write8_locked(&b, s->i2c_addr_7b, e[i].address, (uint8_t)e[i].data)) {
++				ok++;
++			} else {
++				nacks++;
++			}
+ 		}
+ 		if (e[i].address == 0x0103u && e[i].data != 0u) {
+ 			cam8850_wait_ms(2u);
++		} else if (e[i].address == 0x6014u && e[i].data == 1u) {
++			cam8850_wait_ms(10u);
+ 		} else if (e[i].delay_us >= 1000u) {
+ 			cam8850_wait_ms((e[i].delay_us + 999u) / 1000u);
+ 		} else if (e[i].delay_us != 0u) {
+@@ -2301,7 +2385,7 @@ static const uint8_t csiphy_v240_irq_masks[11] = {
+ 
+ static vm_offset_t csiphy_va[6];
+ static vm_offset_t cpas_top_va;
+-static bool csiphy_timer_cbcr_on, csiphy_clk_cbcr_on, csiphy_running;
++static bool csiphy_timer_cbcr_on, csiphy_clk_cbcr_on, csiphy_running, csiphy_l3i_on;
+ static uint32_t csiphy_timer_cbcr_off, csiphy_clk_cbcr_off;
+ static uint32_t csiphy_timer_rcg_off, csiphy_timer_rcg_cmd0, csiphy_timer_rcg_cfg0;
+ 
+@@ -2479,6 +2563,173 @@ csiphy_dphy4_up(uint8_t idx, uint32_t settle, bool skew_cal)
+ 	return true;
+ }
+ 
++/* SM8850 CSIPHY v2.4.0 3-phase C-PHY per-trio table (exact 24 entries from byron camera.ko csiphy_3ph_v2_4_0_reg) */
++static const struct { uint16_t addr; uint8_t val; uint16_t delay_us; } csiphy_v240_3ph_lane[24] = {
++	{ 0x0094u, 0x0du,   0u },
++	{ 0x00f4u, 0x00u,   0u },
++	{ 0x00f8u, 0x00u,   0u },
++	{ 0x00fcu, 0x00u,   0u },
++	{ 0x00f0u, 0xefu, 211u },
++	{ 0x0004u, 0x00u,   0u },
++	{ 0x00e4u, 0x00u,   0u },
++	{ 0x00e8u, 0x7fu,   0u },
++	{ 0x00ecu, 0x7fu,   0u },
++	{ 0x0018u, 0x3eu,   0u },
++	{ 0x001cu, 0x41u,   0u },
++	{ 0x0020u, 0x41u,   0u },
++	{ 0x0024u, 0x7fu,   0u },
++	{ 0x0028u, 0x00u,   0u },
++	{ 0x002cu, 0x00u,   0u },
++	{ 0x0064u, 0x01u,   0u },
++	{ 0x0044u, 0xb2u,   0u },
++	{ 0x0110u, 0x35u,   0u },
++	{ 0x00bcu, 0xd0u,   0u },
++	{ 0x0054u, 0x00u,   0u },
++	{ 0x0040u, 0x00u,   0u },
++	{ 0x0060u, 0xa8u,   0u },
++	{ 0x0084u, 0x00u,   0u },
++	{ 0x0090u, 0x02u,   0u },
++};
++
++static bool
++csiphy_cphy3_up(uint8_t idx, uint32_t settle, uint64_t opclk_hz)
++{
++	static const uint32_t trio_offs[3] = { 0x200u, 0x600u, 0xa00u };
++	uint32_t timer_rcg, timer_cbcr, phy_cbcr;
++	vm_offset_t phy;
++
++	csiphy_running = false;
++	if (idx > 5u) {
++		return false;
++	}
++	timer_rcg  = 0x20004u + 0x20u * (uint32_t)idx;
++	timer_cbcr = 0x2001cu + 0x20u * (uint32_t)idx;
++	phy_cbcr   = 0x20020u + 0x20u * (uint32_t)idx;
++
++	if (csiphy_va[idx] == 0) {
++		csiphy_va[idx] = ml_io_map(CAM8850_CSIPHY_BASE(idx), CAM8850_CSIPHY_SIZE);
++		if (csiphy_va[idx] == 0) {
++			return false;
++		}
++	}
++	phy = csiphy_va[idx];
++
++	(void)rpmh_vote_arc("mmcx.lvl", 384u, true);
++	if ((idx == 1u || idx == 3u) && !csiphy_l3i_on) {
++		if (rpmh_vrm_rail("L3I_E0", 920u, true)) {
++			csiphy_l3i_on = true;
++			say("cam8850: CSIPHY%u VDD_0P9 (L3I_E0) ON @ 920 mV\n", idx);
++		}
++	}
++	cpas_select_main_over_aon(idx);
++
++	(void)camcc_rcg_try_src(CAM8850_CAMCC_CPHY_RX_CMD_RCGR, 1u, 4u);
++	csiphy_timer_rcg_off = timer_rcg;
++	csiphy_timer_rcg_cmd0 = rd(camcc_base + timer_rcg);
++	csiphy_timer_rcg_cfg0 = rd(camcc_base + timer_rcg + 4u);
++	uint32_t used_sel = 3u;
++	if (!camcc_rcg_try_src(timer_rcg, 3u, 1u)) {
++		used_sel = 1u;
++		if (!camcc_rcg_try_src(timer_rcg, 1u, 5u)) {
++			say("cam8850: CSIPHY%u C-PHY phytimer RCG %#x failed\n", idx, timer_rcg);
++			return false;
++		}
++	}
++	csiphy_timer_cbcr_off = timer_cbcr;
++	csiphy_clk_cbcr_off = phy_cbcr;
++	csiphy_timer_cbcr_on = false;
++	csiphy_clk_cbcr_on = false;
++	if (!cbcr_enable(camcc_base, timer_cbcr, "csiphytimer_clk", &csiphy_timer_cbcr_on) ||
++	    !cbcr_enable(camcc_base, phy_cbcr, "csiphy_clk", &csiphy_clk_cbcr_on)) {
++		say("cam8850: CSIPHY%u C-PHY CBCR failed\n", idx);
++		return false;
++	}
++	say("cam8850: CSIPHY%u C-PHY clks ON (sel=%u timer_cfg=%#x timer=%#x phy=%#x)\n",
++	    idx, used_sel, rd(camcc_base + timer_rcg + 4u), rd(camcc_base + timer_cbcr), rd(camcc_base + phy_cbcr));
++	csiphy_running = true;
++	active_csiphy_idx = idx;
++
++	/* C-PHY symbol rate per trio (Msps): opclk * 10 bits / (3 trios * 16/7 bits/sym) = opclk * 70 / 48 */
++	uint32_t msps = (uint32_t)((opclk_hz * 70ULL) / 48000000ULL);
++	/* Exact byron CSIPHY1/3 compatible="qcom,csiphy-v2.4.0-sh3s" data_rate_settings_2_4_0_sh3s:
++	 *   <= 4.788 Gbps (IMX882 2.000 Gsps): datarate_240_sh3s_eq25 (0x6c=0x07, 0x8c=0x38)
++	 *   >= 6.384 Gbps (S5KHP9 2.956 Gsps = 6.74 Gbps): datarate_240_sh3s_eq14 (0x6c=0x1d, 0x8c=0x30) */
++	bool is_sh3s = (idx == 1u || idx == 3u);
++	bool preamble_en = (msps > 2500u);
++	bool use_eq14 = is_sh3s && (msps > 2100u);
++	uint8_t reg6c = is_sh3s ? (use_eq14 ? 0x1du : 0x07u) : 0x1du;
++	uint8_t reg74 = is_sh3s ? 0x03u : 0x00u;
++	uint8_t reg78 = is_sh3s ? 0x0fu : ((msps > 2050u) ? 0x1cu : 0x26u);
++	uint8_t reg8c = is_sh3s ? (use_eq14 ? 0x30u : 0x38u) : 0x03u;
++
++	/* Exact byron camera.ko CSIPHY v2.4.0 3-trio C-PHY sequence */
++	wr(phy + 0x1014u, 0u);
++	wr(phy + 0x1000u, 1u);
++	spin_us(25);
++	wr(phy + 0x1014u, 0x2au);               /* 3-trio C-PHY lane enable */
++	wr(phy + 0x1084u, 0u);
++	wr(phy + 0x108cu, 0x0eu);               /* C-PHY common mode (csiphy_common_reg_2_4_0 type=32) */
++	spin_us(5);
++	wr(phy + 0x101cu, 0x7au);
++	wr(phy + 0x1018u, 1u);
++
++	for (unsigned t = 0; t < 3u; t++) {
++		uint32_t lo = trio_offs[t];
++		for (unsigned i = 0; i < 24u; i++) {
++			wr(phy + lo + csiphy_v240_3ph_lane[i].addr, csiphy_v240_3ph_lane[i].val);
++			if (csiphy_v240_3ph_lane[i].delay_us != 0u) {
++				spin_us(csiphy_v240_3ph_lane[i].delay_us);
++			}
++		}
++		/* 12-register C-PHY data-rate delta block (sh3s_eq25 for CSIPHY1/3, generic otherwise) */
++		wr(phy + lo + 0x0068u, 0xf1u);
++		wr(phy + lo + 0x006cu, reg6c);
++		wr(phy + lo + 0x0070u, 0x00u);
++		wr(phy + lo + 0x0074u, reg74);
++		wr(phy + lo + 0x0078u, reg78);
++		wr(phy + lo + 0x0088u, 0x00u);
++		wr(phy + lo + 0x008cu, reg8c);
++		wr(phy + lo + 0x0090u, 0x02u);
++		wr(phy + lo + 0x000cu, settle & 0xffu);
++		wr(phy + lo + 0x0008u, (settle >> 8) & 0xffu);
++		wr(phy + lo + 0x0010u, 0x00u);
++		wr(phy + lo + 0x0014u, 0x00u);
++		if (preamble_en) {
++			/* Exact byron camera.ko bist_3ph_arr_2_4_0 (15 entries) for C-PHY > 2.5 Gsps preamble/AEQ */
++			static const struct { uint16_t a; uint8_t v; } pre15[15] = {
++				{ 0x0030u, 0x1cu }, { 0x0034u, 0xfau }, { 0x0038u, 0xd4u },
++				{ 0x003cu, 0x59u }, { 0x0058u, 0x10u }, { 0x00c8u, 0xaau },
++				{ 0x00d0u, 0xaau }, { 0x00d4u, 0x64u }, { 0x00d8u, 0x3eu },
++				{ 0x0048u, 0x00u }, { 0x004cu, 0x07u }, { 0x0050u, 0x00u },
++				{ 0x0044u, 0xb1u }, { 0x005cu, 0x04u }, { 0x0040u, 0x85u },
++			};
++			for (unsigned p = 0; p < 15u; p++) {
++				wr(phy + lo + pre15[p].a, pre15[p].v);
++			}
++		}
++	}
++
++	for (unsigned i = 0; i < 11u; i++) {
++		wr(phy + 0x102cu + i * 4u, csiphy_v240_irq_masks[i]);
++	}
++	for (unsigned i = 0; i < 11u; i++) {
++		wr(phy + 0x1058u + i * 4u, 0xffu);
++	}
++	wr(phy + 0x1028u, 1u);
++	spin_us(2);
++	wr(phy + 0x1028u, 0u);
++	spin_us(100);
++
++	/* Release C-PHY from reset (0x1000 = 0x0e, wait ~3.1 ms per Qualcomm C-PHY CDR settle) */
++	wr(phy + 0x1000u, 0x0eu);
++	cam8850_wait_ms(4u);
++
++	say("cam8850: CSIPHY%u v2.4.0 C-PHY3 UP (settle=%u msps=%u pre=%u eq14=%u r6c=%#x r8c=%#x rst=%#x en=%#x)\n",
++	    idx, settle, msps, preamble_en ? 1u : 0u, use_eq14 ? 1u : 0u, reg6c, reg8c,
++	    rd(phy + 0x1000u), rd(phy + 0x1014u));
++	return true;
++}
++
+ static void
+ csiphy_dphy4_down(uint8_t idx)
+ {
+@@ -2506,6 +2757,10 @@ csiphy_dphy4_down(uint8_t idx)
+ 			csiphy_timer_rcg_off = 0u;
+ 		}
+ 	}
++	if (csiphy_l3i_on) {
++		(void)rpmh_vrm_rail("L3I_E0", 0u, false);
++		csiphy_l3i_on = false;
++	}
+ }
+ 
+ static bool
+@@ -2620,7 +2875,7 @@ run_live_sensor_capture(const struct cam8850_sensor_desc *s, const char *tab_nam
+ 	wr(csid_base + CAM8850_CSID_IRQ_CMD, CAM8850_CSID_IRQ_CMD_CLEAR);
+ 
+ 	/* SM8850 Titan 1080 (CSID1080): CSI2_RX_CFG0 phy_sel is 1-based (csiphy_idx + 1) */
+-	uint32_t rx_cfg0 = (((uint32_t)s->csiphy_idx + 1u) << 20) | ((uint32_t)s->lane_assign << 4) | (s->lanes - 1u);
++	uint32_t rx_cfg0 = (((uint32_t)s->csiphy_idx + 1u) << 20) | (s->is_cphy ? (1u << 24) : 0u) | ((uint32_t)s->lane_assign << 4) | (s->lanes - 1u);
+ 	wr(csid_base + CAM8850_CSID_CSI2_RX_CFG0, rx_cfg0);
+ 	wr(csid_base + CAM8850_CSID_CSI2_RX_CFG1, 0x41u);
+ 	wr(csid_base + 0x134u, 0x00000000u);
+@@ -2787,8 +3042,9 @@ fail_buf:
+ #define CAM8850_GAIN_MAX            0xf80u
+ #define CAM8850_FRAME_LINES_MAX     0xfff0u
+ #define CAM8850_DARWIN_MAX_PIXELS   13000000ULL
+-#define CAM8850_DARWIN_BACK_SLOT    2u              /* Rear Ultra-Wide OV50M40 */
+-#define CAM8850_DARWIN_FRONT_SLOT   1u              /* Front OV32D40 */
++#define CAM8850_DARWIN_BACK_SLOT      0u            /* Rear Wide S5KHP9 (1x, 3-trio EPD C-PHY) */
++#define CAM8850_DARWIN_FRONT_SLOT     1u            /* Front OV32D40 (4-lane D-PHY) */
++#define CAM8850_DARWIN_SUPERWIDE_SLOT 2u            /* Rear Ultra-Wide OV50M40 (0.5x, 4-lane D-PHY) */
+ 
+ enum {
+ 	CAM8850_SLOT_FREE = 0,
+@@ -2853,22 +3109,50 @@ cam8850_tab_for_slot(uint32_t slot, uint32_t *default_mode, uint32_t *bayer_out,
+ 		if (black_out) *black_out = 64u;
+ 		return "camera-ov32d40.tab";
+ 	}
+-	if (slot == CAM8850_DARWIN_BACK_SLOT) {
++	if (slot == CAM8850_DARWIN_SUPERWIDE_SLOT) {
+ 		if (default_mode) *default_mode = 1u;   /* OV50M40: 4096x3072@30fps full FOV */
+ 		if (bayer_out) *bayer_out = 3u;         /* BGGR per V6.1.4 sensormodule mw[1]=0 */
+ 		if (black_out) *black_out = 64u;
+ 		return "camera-ov50m40.tab";
+ 	}
++	if (slot == CAM8850_DARWIN_BACK_SLOT) {
++		if (default_mode) *default_mode = 1u;   /* S5KHP9: 4080x3072@30fps 3-trio EPD C-PHY */
++		if (bayer_out) *bayer_out = 3u;         /* BGGR per V6.1.4 sensormodule mw[1]=0 */
++		if (black_out) *black_out = 64u;
++		return "camera-s5khp9.tab";
++	}
++	if (slot == 3u) {
++		if (default_mode) *default_mode = 1u;   /* IMX882: 4096x3072@30fps 3-trio C-PHY */
++		if (bayer_out) *bayer_out = 3u;         /* BGGR per V6.1.4 sensormodule mw[1]=0 */
++		if (black_out) *black_out = 64u;
++		return "camera-imx882.tab";
++	}
+ 	return NULL;
+ }
+ 
+ static void
+-cam8850_exposure_limits(const struct cam8850_ctab_mode *m, uint32_t *lines, uint32_t *gain, uint32_t *frame_lines)
++cam8850_gain_range(const struct cam8850_sensor_desc *s, uint32_t *unity, uint32_t *gmax)
++{
++	if (s != NULL && s->slot == 0u) {
++		/* Samsung S5KHP9: reg_gain = real_gain * 32 (verified in vendor .so 0x44c4: fcvtzu #5) */
++		*unity = 32u;
++		*gmax = 2048u; /* 64x analog gain */
++		return;
++	}
++	*unity = CAM8850_GAIN_UNITY;
++	*gmax = CAM8850_GAIN_MAX;
++}
++
++static void
++cam8850_exposure_limits(const struct cam8850_sensor_desc *s, const struct cam8850_ctab_mode *m,
++    uint32_t *lines, uint32_t *gain, uint32_t *frame_lines)
+ {
+ 	uint32_t shortest = m->frame_length;
++	uint32_t g_unity = CAM8850_GAIN_UNITY, g_max = CAM8850_GAIN_MAX;
+ 
+-	if (*gain < CAM8850_GAIN_UNITY) *gain = CAM8850_GAIN_UNITY;
+-	if (*gain > CAM8850_GAIN_MAX) *gain = CAM8850_GAIN_MAX;
++	cam8850_gain_range(s, &g_unity, &g_max);
++	if (*gain < g_unity) *gain = g_unity;
++	if (*gain > g_max) *gain = g_max;
+ 	if (*lines < 4u) *lines = 4u;
+ 	if (*lines > CAM8850_FRAME_LINES_MAX - CAM8850_EXPOSURE_MARGIN) {
+ 		*lines = CAM8850_FRAME_LINES_MAX - CAM8850_EXPOSURE_MARGIN;
+@@ -2884,6 +3168,40 @@ cam8850_exposure_limits(const struct cam8850_ctab_mode *m, uint32_t *lines, uint
+ 	}
+ }
+ 
++/* Atomic Samsung S5KHP9 16-bit exposure/gain/VTS write inside sensor group-hold */
++static bool
++cam8850_s5k16_exposure_write(const struct cam8850_sensor_desc *s,
++    const struct cam8850_ctab_entry *holdon, uint32_t holdon_n,
++    const struct cam8850_ctab_entry *holdoff, uint32_t holdoff_n,
++    uint32_t lines, uint32_t gain, uint32_t frame_lines)
++{
++	struct cam_i2c_bus b = { .sda = s->sda_gpio, .scl = s->scl_gpio };
++	bool ok = true;
++
++	if (!cam_i2c_take(&b)) {
++		return false;
++	}
++	for (uint32_t i = 0; ok && i < holdon_n; i++) {
++		if (holdon[i].operation == 0u) {
++			ok = sensor_i2c_write16_locked(&b, s->i2c_addr_7b, holdon[i].address, holdon[i].data);
++		}
++	}
++	ok = ok &&
++	    sensor_i2c_write16_locked(&b, s->i2c_addr_7b, 0x0340u, (uint16_t)frame_lines) &&
++	    sensor_i2c_write16_locked(&b, s->i2c_addr_7b, 0x0202u, (uint16_t)lines) &&
++	    sensor_i2c_write16_locked(&b, s->i2c_addr_7b, 0x0204u, (uint16_t)gain) &&
++	    sensor_i2c_write16_locked(&b, s->i2c_addr_7b, 0x020eu, 0x0100u) &&
++	    sensor_i2c_write16_locked(&b, s->i2c_addr_7b, 0x0702u, 0x0000u) &&
++	    sensor_i2c_write16_locked(&b, s->i2c_addr_7b, 0x0704u, 0x0000u);
++	for (uint32_t i = 0; ok && i < holdoff_n; i++) {
++		if (holdoff[i].operation == 0u) {
++			ok = sensor_i2c_write16_locked(&b, s->i2c_addr_7b, holdoff[i].address, holdoff[i].data);
++		}
++	}
++	cam_i2c_give_back(&b);
++	return ok;
++}
++
+ /* Atomic OmniVision REGS_OV16 exposure/gain/VTS write inside sensor group-hold */
+ static bool
+ cam8850_ov16_exposure_write(const struct cam8850_sensor_desc *s,
+@@ -2920,6 +3238,23 @@ cam8850_ov16_exposure_write(const struct cam8850_sensor_desc *s,
+ 	return ok;
+ }
+ 
++static bool
++cam8850_sensor_exposure_write(const struct cam8850_sensor_desc *s,
++    const struct cam8850_ctab_entry *holdon, uint32_t holdon_n,
++    const struct cam8850_ctab_entry *holdoff, uint32_t holdoff_n,
++    uint32_t lines, uint32_t gain, uint32_t frame_lines)
++{
++	if (s->slot == 0u) {
++		return cam8850_s5k16_exposure_write(s, holdon, holdon_n, holdoff, holdoff_n,
++		    lines, gain, frame_lines);
++	}
++	if (!s->is_cphy) {
++		return cam8850_ov16_exposure_write(s, holdon, holdon_n, holdoff, holdoff_n,
++		    lines, gain, frame_lines);
++	}
++	return true;
++}
++
+ static bool
+ darwin_ring_alloc(uint32_t fbytes)
+ {
+@@ -2978,7 +3313,7 @@ darwin_select(uint32_t slot, uint32_t req_mode)
+ 		return false;
+ 	}
+ 	m = &tab.modes[mode_n];
+-	if (m->cphy != 0u || m->data_type != CAM8850_MIPI_DT_RAW10 ||
++	if (m->data_type != CAM8850_MIPI_DT_RAW10 ||
+ 	    m->width == 0u || m->height == 0u || m->fps_milli == 0u || m->frame_length == 0u ||
+ 	    (uint64_t)m->width * (uint64_t)m->height > CAM8850_DARWIN_MAX_PIXELS) {
+ 		return false;
+@@ -3004,8 +3339,10 @@ darwin_select(uint32_t slot, uint32_t req_mode)
+ 	darwin_off_e = cam8850_ctab_find(&darwin_tab, "off", &darwin_off_n);
+ 
+ 	/* Default initial indoor exposure until Darwin AE takes over */
++	uint32_t g_unity = CAM8850_GAIN_UNITY, g_max = CAM8850_GAIN_MAX;
++	cam8850_gain_range(darwin_sensor_desc, &g_unity, &g_max);
+ 	darwin_ask.lines = m->frame_length - CAM8850_EXPOSURE_MARGIN;
+-	darwin_ask.gain = 4u * CAM8850_GAIN_UNITY;
++	darwin_ask.gain = 4u * g_unity;
+ 	darwin_ask.frame_lines = 0u;
+ 	darwin_ask.pending = false;
+ 
+@@ -3140,10 +3477,12 @@ darwin_csid_vfe_arm(const struct cam8850_sensor_desc *s, uint32_t frame_incr, ui
+ 	wr(csid_base + CAM8850_CSID_TOP_IRQ_CLEAR, 0x9u);
+ 	wr(csid_base + CAM8850_CSID_IRQ_CMD, CAM8850_CSID_IRQ_CMD_CLEAR);
+ 
+-	/* CSID0 1-based phy_sel (csiphy_idx + 1) + ECC correction + RDI0 */
+-	uint32_t rx_cfg0 = (((uint32_t)s->csiphy_idx + 1u) << 20) | ((uint32_t)s->lane_assign << 4) | (s->lanes - 1u);
++	/* CSID0 1-based phy_sel (csiphy_idx + 1) + ECC correction + full-width VC mode (bit 2 = 0x04)
++	 * + EPD mode (bit 8 = 0x100) for S5KHP9 Enhanced Packet Delimiter C-PHY (>2.5 Gsps) */
++	uint32_t rx_cfg0 = (s->is_cphy ? (1u << 24) : 0u) | (((uint32_t)s->csiphy_idx + 1u) << 20) | ((uint32_t)s->lane_assign << 4) | (s->lanes - 1u);
++	uint32_t rx_cfg1 = 0x45u | ((s->is_cphy && s->slot == 0u) ? (1u << 8) : 0u);
+ 	wr(csid_base + CAM8850_CSID_CSI2_RX_CFG0, rx_cfg0);
+-	wr(csid_base + CAM8850_CSID_CSI2_RX_CFG1, 0x41u);
++	wr(csid_base + CAM8850_CSID_CSI2_RX_CFG1, rx_cfg1);
+ 	wr(csid_base + 0x134u, 0x00000000u);
+ 	wr(csid_base + 0x13cu, 0x27fff000u);
+ 	wr(csid_base + 0x1b8u, 0xffffffffu);
+@@ -3254,6 +3593,7 @@ darwin_start(bool fill_sentinels)
+ 		say("cam8850: %s chip_id mismatch (%#x != %#x)\n", s->chip, chip_id, s->id_expected);
+ 		return false;
+ 	}
++	uint64_t t_init = cam8850_now_ms();
+ 	(void)sensor_i2c_apply_table(s, init_e, init_n, &nacks);
+ 	if (nacks != 0u) {
+ 		say("cam8850: %s init table had %u NACKs\n", s->chip, nacks);
+@@ -3264,8 +3604,18 @@ darwin_start(bool fill_sentinels)
+ 		say("cam8850: %s %s table had %u NACKs\n", s->chip, res_name, nacks);
+ 		return false;
+ 	}
++	say("cam8850: %s I2C init+res (%u+%u regs) done in %llu ms\n",
++	    s->chip, init_n, res_n, (unsigned long long)(cam8850_now_ms() - t_init));
++	if (s->slot == 0u) {
++		uint16_t r340 = 0, r306 = 0, r310 = 0, re00 = 0;
++		(void)sensor_i2c_read16(s, 0x0340u, &r340);
++		(void)sensor_i2c_read16(s, 0x0306u, &r306);
++		(void)sensor_i2c_read16(s, 0x0310u, &r310);
++		(void)sensor_i2c_read16(s, 0x0e00u, &re00);
++		say("cam8850: S5KHP9 readback: 0x340=%#x 0x306=%#x 0x310=%#x 0xe00=%#x\n", r340, r306, r310, re00);
++	}
+ 
+-	/* Apply initial exposure/gain/VTS before streamOn */
++	/* Apply initial exposure/gain/VTS before streamOn (OV sensors use REGS_OV16) */
+ 	lck_mtx_lock(&cam8850_darwin_lock);
+ 	for (unsigned i = 0; i < CAM8850_RING_SLOTS; i++) {
+ 		darwin_slots[i].state = CAM8850_SLOT_FREE;
+@@ -3277,8 +3627,8 @@ darwin_start(bool fill_sentinels)
+ 	frame_lines = darwin_ask.frame_lines;
+ 	darwin_ask.pending = false;
+ 	lck_mtx_unlock(&cam8850_darwin_lock);
+-	cam8850_exposure_limits(m, &lines, &gain, &frame_lines);
+-	if (!cam8850_ov16_exposure_write(s, darwin_holdon_e, darwin_holdon_n,
++	cam8850_exposure_limits(s, m, &lines, &gain, &frame_lines);
++	if (!cam8850_sensor_exposure_write(s, darwin_holdon_e, darwin_holdon_n,
+ 	    darwin_holdoff_e, darwin_holdoff_n, lines, gain, frame_lines)) {
+ 		say("cam8850: %s initial exposure write failed\n", s->chip);
+ 		return false;
+@@ -3289,9 +3639,16 @@ darwin_start(bool fill_sentinels)
+ 	}
+ 
+ 	/* Bring up CSIPHY BEFORE CSID0/VFE0 so PHY power-up/auto-skew bursts cannot latch a pre-Frame-1 CSID0 fault */
+-	bool auto_skew = ((uint64_t)m->pixel_clock * 10ULL) > (1500000000ULL * (uint64_t)s->lanes);
+-	if (!csiphy_dphy4_up(s->csiphy_idx, m->settle, auto_skew)) {
+-		return false;
++	uint64_t eff_pclk = (uint64_t)m->pixel_clock;
++	if (s->is_cphy || m->cphy != 0u) {
++		if (!csiphy_cphy3_up(s->csiphy_idx, m->settle, eff_pclk)) {
++			return false;
++		}
++	} else {
++		bool auto_skew = ((uint64_t)m->pixel_clock * 10ULL) > (1500000000ULL * (uint64_t)s->lanes);
++		if (!csiphy_dphy4_up(s->csiphy_idx, m->settle, auto_skew)) {
++			return false;
++		}
+ 	}
+ 	if (!darwin_csid_vfe_arm(s, frame_incr, 0u)) {
+ 		return false;
+@@ -3432,9 +3789,9 @@ darwin_session(void)
+ 			wakeup(&darwin_frames_done);
+ 		}
+ 		if (ask) {
+-			cam8850_exposure_limits(darwin_mode, &lines, &gain, &fl);
++			cam8850_exposure_limits(darwin_sensor_desc, darwin_mode, &lines, &gain, &fl);
+ 			if (lines != darwin_now.lines || gain != darwin_now.gain || fl != darwin_now.frame_lines) {
+-				if (!cam8850_ov16_exposure_write(darwin_sensor_desc,
++				if (!cam8850_sensor_exposure_write(darwin_sensor_desc,
+ 				    darwin_holdon_e, darwin_holdon_n, darwin_holdoff_e, darwin_holdoff_n,
+ 				    lines, gain, fl)) {
+ 					give_up("sensor exposure I2C write failed");
+@@ -3562,9 +3919,11 @@ cam8850_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+ 	f.time = darwin_slots[b].time;
+ 	f.exposure_lines = darwin_slots[b].exposure_lines;
+ 	f.line_ns = darwin_line_ns;
++	uint32_t g_unity = CAM8850_GAIN_UNITY, g_max = CAM8850_GAIN_MAX;
++	cam8850_gain_range(darwin_sensor_desc, &g_unity, &g_max);
+ 	f.gain = darwin_slots[b].gain;
+-	f.gain_unity = CAM8850_GAIN_UNITY;
+-	f.gain_max = CAM8850_GAIN_MAX;
++	f.gain_unity = g_unity;
++	f.gain_max = g_max;
+ 	f.frame_lines = darwin_slots[b].frame_lines;
+ 	f.frame_lines_min = darwin_mode->frame_length;
+ 	f.frame_lines_max = CAM8850_FRAME_LINES_MAX;
+@@ -3575,6 +3934,7 @@ cam8850_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+ 	f.upside_down = (uint8_t)((cam8850_flip_mask >> darwin_sensor_slot) & 1u);
+ 	f.darwin_back = CAM8850_DARWIN_BACK_SLOT;
+ 	f.darwin_front = CAM8850_DARWIN_FRONT_SLOT;
++	f.darwin_superwide = CAM8850_DARWIN_SUPERWIDE_SLOT + 1u;
+ 	lck_mtx_unlock(&cam8850_darwin_lock);
+ 
+ 	error = uiomove((caddr_t)&f, sizeof(f), uio);
+@@ -3712,7 +4072,7 @@ static bool
+ run_darwin_selftest_one(uint32_t slot, uint32_t req_mode, uint32_t target_frames, bool test_ae)
+ {
+ 	int writing = 0, next = 0;
+-	uint32_t seen_rx_err = 0, sof_cnt = 0, bd_cnt = 0;
++	uint32_t seen_rx_err = 0, seen_rx_irq = 0, seen_rdi_irq = 0, sof_cnt = 0, bd_cnt = 0;
+ 	uint32_t slot_hits[CAM8850_RING_SLOTS] = { 0, 0, 0 };
+ 	bool ae_written = false, ae_verified = false;
+ 	uint32_t ae_lines = 0, ae_gain = 0, ae_fl = 0;
+@@ -3731,6 +4091,8 @@ run_darwin_selftest_one(uint32_t slot, uint32_t req_mode, uint32_t target_frames
+ 		uint32_t bd = rd(csid_base + CAM8850_CSID_BUF_DONE_STATUS);
+ 		uint32_t rdi = rd(csid_base + CAM8850_CSID_RDI0_IRQ_STATUS);
+ 		seen_rx_err |= rd(csid_base + 0x1c0u);
++		seen_rx_irq |= rd(csid_base + CAM8850_CSID_CSI2_RX_IRQ_STATUS);
++		seen_rdi_irq |= rdi;
+ 		if (!(bd & CAM8850_CSID_BUF_DONE_VC0) && !(rdi & CAM8850_RDI0_IRQ_SOF)) {
+ 			continue;
+ 		}
+@@ -3756,11 +4118,13 @@ run_darwin_selftest_one(uint32_t slot, uint32_t req_mode, uint32_t target_frames
+ 				slot_hits[writing]++;
+ 			}
+ 			if (test_ae && !ae_written && bd_cnt == 2u) {
++				uint32_t g_unity = CAM8850_GAIN_UNITY, g_max = CAM8850_GAIN_MAX;
++				cam8850_gain_range(darwin_sensor_desc, &g_unity, &g_max);
+ 				ae_lines = darwin_mode->frame_length / 2u;
+-				ae_gain = 2u * CAM8850_GAIN_UNITY;
++				ae_gain = 2u * g_unity;
+ 				ae_fl = 0u;
+-				cam8850_exposure_limits(darwin_mode, &ae_lines, &ae_gain, &ae_fl);
+-				if (cam8850_ov16_exposure_write(darwin_sensor_desc,
++				cam8850_exposure_limits(darwin_sensor_desc, darwin_mode, &ae_lines, &ae_gain, &ae_fl);
++				if (cam8850_sensor_exposure_write(darwin_sensor_desc,
+ 				    darwin_holdon_e, darwin_holdon_n, darwin_holdoff_e, darwin_holdoff_n,
+ 				    ae_lines, ae_gain, ae_fl)) {
+ 					ae_written = true;
+@@ -3784,6 +4148,34 @@ run_darwin_selftest_one(uint32_t slot, uint32_t req_mode, uint32_t target_frames
+ 		}
+ 	}
+ 
++	uint32_t pre_rx = csid_base ? rd(csid_base + CAM8850_CSID_CSI2_RX_IRQ_STATUS) : 0u;
++	uint32_t pre_rdi = csid_base ? rd(csid_base + CAM8850_CSID_RDI0_IRQ_STATUS) : 0u;
++	uint32_t pre_err = csid_base ? rd(csid_base + 0x1c0u) : 0u;
++	uint32_t phy_i0 = 0, phy_i1 = 0, phy_i2 = 0, phy_i3 = 0;
++	if (darwin_sensor_desc != NULL && darwin_sensor_desc->csiphy_idx < 6u && csiphy_va[darwin_sensor_desc->csiphy_idx] != 0) {
++		vm_offset_t pva = csiphy_va[darwin_sensor_desc->csiphy_idx];
++		phy_i0 = rd(pva + 0x1138u) & 0xffu;
++		phy_i1 = rd(pva + 0x113cu) & 0xffu;
++		phy_i2 = rd(pva + 0x1140u) & 0xffu;
++		phy_i3 = rd(pva + 0x1144u) & 0xffu;
++	}
++	if (bd_cnt == 0u && darwin_sensor_desc != NULL && darwin_sensor_desc->slot == 0u) {
++		uint8_t fc = 0xeeu, m0100 = 0xeeu;
++		uint16_t cid = 0u;
++		bool ok_fc = sensor_i2c_read8(darwin_sensor_desc, 0x0005u, &fc);
++		bool ok_m  = sensor_i2c_read8(darwin_sensor_desc, 0x0100u, &m0100);
++		bool ok_id = sensor_i2c_read16(darwin_sensor_desc, 0x0000u, &cid);
++		say("cam8850: S5KHP9 post-timeout: fc=%#x 0x100=%#x id=%#x hdr=%#x/%#x/%#x rx_cfg=%#x/%#x phy_ln=%#x/%#x/%#x\n",
++		    fc, m0100, cid,
++		    csid_base ? rd(csid_base + 0x890u) : 0u,
++		    csid_base ? rd(csid_base + 0x894u) : 0u,
++		    csid_base ? rd(csid_base + 0x898u) : 0u,
++		    csid_base ? rd(csid_base + CAM8850_CSID_CSI2_RX_CFG0) : 0u,
++		    csid_base ? rd(csid_base + CAM8850_CSID_CSI2_RX_CFG1) : 0u,
++		    csiphy_va[3] ? rd(csiphy_va[3] + 0x0358u) : 0u,
++		    csiphy_va[3] ? rd(csiphy_va[3] + 0x0758u) : 0u,
++		    csiphy_va[3] ? rd(csiphy_va[3] + 0x0b58u) : 0u);
++	}
+ 	/* Stop sensor + VFE0/CSID0 DMA cleanly BEFORE invalidating & scanning ring memory */
+ 	if (!cam8850_broken && darwin_sensor_on && darwin_sensor_desc != NULL && darwin_off_e != NULL) {
+ 		(void)sensor_i2c_apply_table(darwin_sensor_desc, darwin_off_e, darwin_off_n, NULL);
+@@ -3846,10 +4238,10 @@ run_darwin_selftest_one(uint32_t slot, uint32_t req_mode, uint32_t target_frames
+ 		}
+ 	}
+ 	uint64_t elapsed = cam8850_now_ms() - t0;
+-	say("cam8850: SELFTEST %s SUMMARY bd=%u sof=%u ms=%llu rx_err=%#x fsr=%#x ae=%u/%u all3=%u rx_irq=%#x rdi=%#x\n",
++	say("cam8850: SELFTEST %s SUMMARY bd=%u sof=%u ms=%llu rx_err=%#x/%#x fsr=%#x ae=%u/%u all3=%u rx_irq=%#x/%#x rdi=%#x/%#x phy_irq=%02x/%02x/%02x/%02x\n",
+ 	    darwin_sensor_desc->chip, bd_cnt, sof_cnt, (unsigned long long)elapsed,
+-	    seen_rx_err, smmu_fsr, (unsigned)ae_written, (unsigned)ae_verified, (unsigned)all_slots_ok,
+-	    rd(csid_base + CAM8850_CSID_CSI2_RX_IRQ_STATUS), rd(csid_base + CAM8850_CSID_RDI0_IRQ_STATUS));
++	    seen_rx_err, pre_err, smmu_fsr, (unsigned)ae_written, (unsigned)ae_verified, (unsigned)all_slots_ok,
++	    seen_rx_irq, pre_rx, seen_rdi_irq, pre_rdi, phy_i0, phy_i1, phy_i2, phy_i3);
+ 	darwin_stop("selftest done");
+ 	return (bd_cnt >= target_frames && seen_rx_err == 0u && (smmu_fsr & SMMU_FSR_ALL) == 0u &&
+ 	    all_slots_ok && (!test_ae || ae_verified));
+@@ -3869,6 +4261,19 @@ run_darwin_selftest(void)
+ 		say("cam8850: [cam8850=7 step=2] FINAL RESULT: front=%s\n", ok2 ? "PASS" : "FAIL");
+ 		return;
+ 	}
++	if (cam8850_step == 3u) {
++		bool ok_w = run_darwin_selftest_one(CAM8850_DARWIN_BACK_SLOT, 1u, 6u, true);
++		cam8850_broken = false;
++		bool ok_u = run_darwin_selftest_one(CAM8850_DARWIN_SUPERWIDE_SLOT, 1u, 6u, true);
++		cam8850_broken = false;
++		bool ok_f = run_darwin_selftest_one(CAM8850_DARWIN_FRONT_SLOT, 1u, 6u, true);
++		cam8850_broken = false;
++		bool ok_t = run_darwin_selftest_one(3u, 1u, 6u, false);
++		say("cam8850: [cam8850=7 step=3] 4-SENSOR+AE RESULT: wide=%s ultra=%s front=%s tele=%s => %s\n",
++		    ok_w ? "PASS" : "FAIL", ok_u ? "PASS" : "FAIL", ok_f ? "PASS" : "FAIL", ok_t ? "PASS" : "FAIL",
++		    (ok_w && ok_u && ok_f && ok_t) ? "ALL_PASS" : "SOME_FAIL");
++		return;
++	}
+ 	bool ok1 = run_darwin_selftest_one(CAM8850_DARWIN_BACK_SLOT, 1u, 6u, true);
+ 	cam8850_broken = false;
+ 	bool ok2 = run_darwin_selftest_one(CAM8850_DARWIN_FRONT_SLOT, 1u, 6u, true);
+diff --git a/drivers/iokit/MiniM2Scaler.cpp b/drivers/iokit/MiniM2Scaler.cpp
+index f329d50..809fe50 100644
+--- a/drivers/iokit/MiniM2Scaler.cpp
++++ b/drivers/iokit/MiniM2Scaler.cpp
+@@ -403,6 +403,72 @@ m2ScalePlane(const uint8_t * srcBase, uint32_t srcW, uint32_t srcH, uint32_t src
+ 	uint64_t stepY = sh16 / denomY;
+ 
+ 	if (xform != 0) {
++		if (!nearest && !srcWide && !dstWide && (channels == 1u || channels == 2u)) {
++			for (uint32_t y = 0; y < dh; y++) {
++				if (m2Aborted(abortGen, startGen)) {
++					return false;
++				}
++				uint32_t uy = flipV ? (dh - 1 - y) : y;
++				uint8_t * d = dstBase + (size_t) (dy0 + y) * dstBPR + (size_t) dx0 * channels;
++				if (rot90) {
++					/* CW 90°: tx = uy is constant across the whole output row. */
++					uint64_t fx = sx16 + (uint64_t) uy * stepX;
++					uint32_t x0 = (uint32_t) (fx >> 16);
++					if (x0 >= srcW) x0 = srcW - 1;
++					uint32_t x1 = (x0 + 1 < srcW) ? (x0 + 1) : x0;
++					int32_t wx = (int32_t) ((fx >> 8) & 0xffu);
++					const uint32_t x0c = x0 * channels, x1c = x1 * channels;
++					for (uint32_t x = 0; x < dw; x++) {
++						uint32_t ty = flipH ? x : (dw - 1 - x);
++						uint64_t fy = sy16 + (uint64_t) ty * stepY;
++						uint32_t y0 = (uint32_t) (fy >> 16);
++						if (y0 >= srcH) y0 = srcH - 1;
++						uint32_t y1 = (y0 + 1 < srcH) ? (y0 + 1) : y0;
++						uint32_t wy = (uint32_t) ((fy >> 8) & 0xffu);
++						const uint8_t * r0 = srcBase + (size_t) y0 * srcBPR;
++						const uint8_t * r1 = srcBase + (size_t) y1 * srcBPR;
++						if (channels == 1u) {
++							int32_t a = r0[x0c], b = r0[x1c], c = r1[x0c], e = r1[x1c];
++							uint32_t upper = (uint32_t) (a * 256 + (b - a) * wx);
++							uint32_t lower = (uint32_t) (c * 256 + (e - c) * wx);
++							d[x] = (uint8_t) ((upper * (256u - wy) + lower * wy + 32896u) >> 16);
++						} else {
++							for (uint32_t ch = 0; ch < 2u; ch++) {
++								int32_t a = r0[x0c + ch], b = r0[x1c + ch];
++								int32_t c = r1[x0c + ch], e = r1[x1c + ch];
++								uint32_t upper = (uint32_t) (a * 256 + (b - a) * wx);
++								uint32_t lower = (uint32_t) (c * 256 + (e - c) * wx);
++								d[x * 2u + ch] = (uint8_t) ((upper * (256u - wy) + lower * wy + 32896u) >> 16);
++							}
++						}
++					}
++				} else {
++					uint64_t fy = sy16 + (uint64_t) uy * stepY;
++					uint32_t y0 = (uint32_t) (fy >> 16);
++					if (y0 >= srcH) y0 = srcH - 1;
++					uint32_t y1 = (y0 + 1 < srcH) ? (y0 + 1) : y0;
++					uint32_t wy = (uint32_t) ((fy >> 8) & 0xffu);
++					const uint8_t * r0 = srcBase + (size_t) y0 * srcBPR;
++					const uint8_t * r1 = srcBase + (size_t) y1 * srcBPR;
++					for (uint32_t x = 0; x < dw; x++) {
++						uint32_t ux = flipH ? (dw - 1 - x) : x;
++						uint64_t fx = sx16 + (uint64_t) ux * stepX;
++						uint32_t x0 = (uint32_t) (fx >> 16);
++						if (x0 >= srcW) x0 = srcW - 1;
++						uint32_t x1 = (x0 + 1 < srcW) ? (x0 + 1) : x0;
++						int32_t wx = (int32_t) ((fx >> 8) & 0xffu);
++						for (uint32_t ch = 0; ch < channels; ch++) {
++							int32_t a = r0[x0 * channels + ch], b = r0[x1 * channels + ch];
++							int32_t c = r1[x0 * channels + ch], e = r1[x1 * channels + ch];
++							uint32_t upper = (uint32_t) (a * 256 + (b - a) * wx);
++							uint32_t lower = (uint32_t) (c * 256 + (e - c) * wx);
++							d[x * channels + ch] = (uint8_t) ((upper * (256u - wy) + lower * wy + 32896u) >> 16);
++						}
++					}
++				}
++			}
++			return true;
++		}
+ 		for (uint32_t y = 0; y < dh; y++) {
+ 			if (m2Aborted(abortGen, startGen)) {
+ 				return false;
+diff --git a/include/board/camera.h b/include/board/camera.h
+index e63ea75..7059001 100644
+--- a/include/board/camera.h
++++ b/include/board/camera.h
+@@ -44,7 +44,7 @@ struct hakios_camera_frame {
+ 	uint8_t         upside_down;    /* 1: its pictures are turned half round from the way Darwin has that camera's */
+ 	uint8_t         darwin_back;       /* which sensors are Darwin's back camera ... */
+ 	uint8_t         darwin_front;      /* ... and its front one (HAKIOS_CAMERA_NONE: the phone gives it none) */
+-	uint8_t         unused;
++	uint8_t         darwin_superwide;  /* 0: none; otherwise (sensor slot + 1) for Back Ultra Wide */
+ 	uint32_t        reserved;
+ };
+ 
+diff --git a/include/board/camera_sm8850.h b/include/board/camera_sm8850.h
+index d92c41f..cb0863a 100644
+--- a/include/board/camera_sm8850.h
++++ b/include/board/camera_sm8850.h
+@@ -416,6 +416,12 @@ pm8010_ldo_encode_vset(uint16_t mv, uint8_t *vset_lb, uint8_t *vset_ub)
+ #define CAM8850_CAMCC_CSI4PHYTIMER_CMD_RCGR 0x20084u
+ #define CAM8850_CAMCC_CSI4PHYTIMER_CBCR     0x2009cu
+ #define CAM8850_CAMCC_CSIPHY4_CBCR          0x200a0u
++#define CAM8850_CAMCC_CSI1PHYTIMER_CMD_RCGR 0x20024u
++#define CAM8850_CAMCC_CSI1PHYTIMER_CBCR     0x2003cu
++#define CAM8850_CAMCC_CSIPHY1_CBCR          0x20040u
++#define CAM8850_CAMCC_CSI3PHYTIMER_CMD_RCGR 0x20064u
++#define CAM8850_CAMCC_CSI3PHYTIMER_CBCR     0x2007cu
++#define CAM8850_CAMCC_CSIPHY3_CBCR          0x20080u
+ #define CAM8850_CSIPHY_V240_LANE_EN         0x1014u
+ #define CAM8850_CSIPHY_V240_DPHY4_MASK      ((1u << 0) | (1u << 2) | (1u << 4) | (1u << 6) | (1u << 7))
+ #define CAM8850_CPAS_TOP_PHYS               0x0900b000UL    /* qcom,cam-cpas@900b000 */
+diff --git a/userland/userland/src/board/camera.h b/userland/userland/src/board/camera.h
+index c10c0c6..b7cde19 100644
+--- a/userland/userland/src/board/camera.h
++++ b/userland/userland/src/board/camera.h
+@@ -45,7 +45,7 @@ struct hakios_camera_frame {
+ 	uint8_t         upside_down;    /* 1: its pictures are turned half round from the way Darwin has that camera's */
+ 	uint8_t         darwin_back;       /* which sensors are Darwin's back camera ... */
+ 	uint8_t         darwin_front;      /* ... and its front one (HAKIOS_CAMERA_NONE: the phone gives it none) */
+-	uint8_t         unused;
++	uint8_t         darwin_superwide;  /* 0: none; otherwise (sensor slot + 1) for Back Ultra Wide */
+ 	uint32_t        reserved;
+ };
+ 

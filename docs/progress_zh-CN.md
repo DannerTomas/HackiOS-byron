@@ -44,7 +44,7 @@
 | **5g：DMIC 麦克风、双 TFA9866 扬声器与 24 MHz 时间基准** | `0010` | 直连 LPASS DMIC（`TX2_DEC2`，2.4 MHz VA 时钟，清零 `TX2/VA0 ADPT` 使静音底噪降至 -72 dBFS，+12 dB 增益，`48,000 fps`，`err=0`，`0 reads short`，`ring_overflows=0`）；双 NXP TFA9866 立体声功放（`i2c13` `0x34`/`0x35`，`MANSTATE=9`，热待机 `< 1 ms`，`guard.c` 高通 + `-8.0 dB` 软件限幅）；**19.2 MHz → 24 MHz Mach 时间基准缩放**（`hakios_mach_timebase.h` + `locore.s` EL0 `-3/-4` 快速路径）修复 iOS 26 `CoreAudio` 被钳位在 `42,273 fps` 的根因，恢复精确 `~48,000 fps`（欠载 `60 → 1`） |
 | **5h：Mesa/AIR 同步、`'LA08'` 零拷贝与有界扫出保护** | `0011` | 合入 Mesa 26.2.5 `0010`（`cbuf_written`）、`0011`（`is_shared` 禁止 shadow）、`0019`（`fd_context_all_dirty` + 尾部空纹理槽位清零）、`0021`（`zero_ubo_mem`）；`air_metal.c` FB 切换 `pipe->flush()` 与 `u_blitter`/compute 状态失效；`drawable.m` 零拷贝支持 `'LA08'`；`metal_driver.m` 小表面全哈希与 16 ms 轮询；9 ms 有界 `shownUntil` 扫出保护（`0` 次 GPU 死等超时，实测持续直显达 `118 fps`） |
 
-### Stage 6 — SM8850 Titan 1080 摄像头适配（`0012`、`0013`）
+### Stage 6 — SM8850 Titan 1080 摄像头适配（`0012`、`0013`、`0014`）
 - **Phase 1（实机通过）**：
   - 打通 `byron` 摄像头供电（RPMh VRM `BOB2` + `PM8010@c` LDO + SPMI-1 只读回读）、`cambistmclkcc` 19.2 MHz XO MCLK 及 QUPv3 软件 I2C，实机读出两颗 D-PHY4 传感器 Chip ID：前置 `OV32D40`（`slot 1`，`0x5632 @ 0x300a`）与后置超广角 `OV50M40`（`slot 2`，`0x504d @ 0x300b`）。
   - 打通 Titan 1080 `TPG15 -> CSID0 -> VFE0 (WM 0x17 @ 0x2c00) -> apps_smmu (SID 0x1c00, ctx 79) -> DDR` RAW10 真实 DMA 采集（`frames=3`，0 SMMU 故障）。
@@ -68,7 +68,17 @@
     - **画面比例与 `AppleM2ScalerCSCDriver`（`MiniM2Scaler.cpp` + `inject_capture.c`）**：移植 `AppleM2ScalerCSCDriver` 到 XNU IOKit；Hook `-[BWPixelTransferNode renderSampleBuffer:forInput:]` 从 `output.liveFormat/videoFormat/resolvedVideoFormat` 获取真实输出尺寸（`1200×2608`）并注入保比例 `FinalCropRect`（`0.000, 0.193, 1.000×0.614`），彻底解决 `1.63×` 纵向拉伸。
     - **预览卡顿缓解（`camera_sm8850.c`）**：调整 `darwin_start()` 为先启动 `csiphy_dphy4_up()` 再复位/布防 `CSID0/VFE0`；遇到 `0x91e04` 停帧时执行 2 ms 级 `CSID0+VFE0` 软重布防（替代 3.5–4.5 s 全链路重启）；补写 `0x3840`（`VTS[23:16]`）并避开 `SOF` 写 I2C 曝光；保持软重启期间帧计数单调递增。
     - **实机验证**：首次打开默认后摄（`OV50M40`），前后摄切换正常，色彩自然、画面无拉伸、卡顿显著减少，`4032×2268` 静图拍照耗时 `80–108 ms`。
-    - **待继续优化**：首次进入默认 `2x` 变焦、颗粒状彩色网格噪点与清晰度、以及 C-PHY 3-trio 后置主摄 `S5KHP9`（`1x`）与长焦 `IMX882`（及 `0.5x` 超广角切换）。
+  - **Phase 5 — 四摄全通（EPD C-PHY3 主摄 `S5KHP9` + 长焦 `IMX882`）、去噪清晰度、后置双摄与 `xnuloader` 1 小时超时（`0014`，实机通过）**：
+    - **`xnuloader` 调试超时修复（`othercore.c`、`run.c`）**：将 `HOST_SILENCE_SECONDS` 由 `30 s` 提升至 `3600 s`，并在内核返回 loader 时刷新 `host_last_cmd`，彻底避免拉取日志前自动重启回安卓（已连续 7+ 次冷启动实机验证）。
+    - **画质清晰度与彩色网格噪点消除（`camera_isp.c`、`MiniM2Scaler.cpp`）**：将 `MiniM2Scaler.cpp` 的 `rot90` 缩放由最近邻改为双线性插值；在 `camera_isp.c` 中升级行缓存双线性去马赛克、水平邻域坏点抑制（DPC）、增益自适应 LSC 上限及保边 3×3 双边 NV12 色度降噪（主机 `camera_isp_test` 4/4 通过）。
+    - **~7× I2C 初始化提速与 `camsensor.py` C-PHY 修复（`camera_sm8850.c`、`camsensor.py`）**：实现 400 kHz I2C、连续寄存器突发写与 16-bit 写支持（`OV50M40` `2850 → 403 ms`、`OV32D40` `520 → 80 ms`、`IMX882` `80 ms`、`S5KHP9` `1210 ms`）；修复 `camsensor.py` 的 `cphy = mw[34]` 与 `v > 65535` 电压换算。
+    - **C-PHY 3-trio 双摄突破（后置主摄 `S5KHP9` + 长焦 `IMX882`，实机通过）**：结合 `camera.ko`（`cam_ife_csid_ver2_start`、`data_rate_settings_2_4_0_sh3s`）与 `camcc-canoe.ko` 静态逆向定位全部硬件条件：
+      1. 开启 `CSIPHY1`/`CSIPHY3` 电源 `L3I_E0 @ 920 mV`，并将时钟配置为 `CSID 600 MHz`、`TFE0 (PLL3) 630 MHz`、`cphy_rx_clk_src 480 MHz`。
+      2. 配置 `sh3s` 均衡与前导码（2.956 Gsps `S5KHP9` 使用 `eq14: 0x6c=0x1d, 0x8c=0x30` + `bist_3ph_arr_2_4_0`；2.0 Gsps `IMX882` 使用 `eq25: 0x6c=0x07, 0x8c=0x38`）。
+      3. 在 `CSI2_RX_CFG1` 中启用 bit 2（`0x04` 完整 VC 位宽以区分 PDAF `VC=4`）及 **bit 8（`0x100` EPD 模式）**（`S5KHP9` 设为 `0x145`），彻底消除 `DL0/1/2_EOT_LOST` 与 `UNBOUNDED_FRAME`。
+      4. 实现三星 `S5KHP9` 16-bit group-hold 曝光/增益/VTS 写入（`cam8850_s5k16_exposure_write`，`gain_unity=32`、`gain_max=2048`）。
+    - **4 传感器 + 实时 AE 内核自检（`cam8850=7 step=3`）**：实机达成 **`wide=PASS ultra=PASS front=PASS tele=PASS => ALL_PASS`**（4 颗均 `rx_err=0/0`、`fsr=0x400`、`all3=1`；`S5KHP9` `4080×3072` `stride=5104` `bd=6/6` `ae=1/1`，`OV50M40` `bd=6/6` `ae=1/1`，`OV32D40` `bd=6/6` `ae=1/1`，`IMX882` `4096×3072` `bd=6/6`）。
+    - **后置双摄（`0.5x`/`1x`）与前摄用户态接入（`camera.h`、`camera_sm8850.c`、`camera_device.c`）**：在 120 B 帧头 ABI 中兼容新增 `darwin_superwide`（`slot 2` `OV50M40`），将 `S5KHP9`（`slot 0`）设为默认 `PortTypeBack`（`1x`），新增 `PortTypeBackSuperWide`（`0x0372`，严格对齐 `N104` `Photo @ 30 fps` 与定焦 `ModuleActuatorID=0`），并将默认 `2.0x` 变焦重映射回 `1.0x`；完整 iOS 26 镜像（`66,042,344 B < 66,060,288 B`）已打包就绪，待实机验证三摄界面切换。
 
 ## 补丁索引（`patches/hakios-pudding/`）
 
@@ -87,3 +97,4 @@
 | `0011-stage5h-display-mesa-metal-sync.patch` | Mesa `0010/0011/0019/0021`、AIR 同步、`'LA08'` 零拷贝与 `shownUntil` 保护 |
 | `0012-stage6-camera-sm8850.patch` | SM8850 Titan 1080 摄像头（`OV50M40` + `OV32D40` 实拍 RAW10、`/dev/hakios-camera`、`camsensor.py`） |
 | `0013-stage6b-camera-color-aspect-m2scaler.patch` | iOS 26.6.2 `Camera.app` Hook、V6.1.4 CCM/LSC 与 `BGGR` 修复、`AppleM2ScalerCSCDriver`、比例 `FinalCropRect` 与防卡顿重布防 |
+| `0014-stage6c-cphy3-all4-cameras-isp-denoise-xnuloader-timeout.patch` | 4 颗 SM8850 摄像头全通（EPD C-PHY3 `S5KHP9` + `IMX882`）、7× I2C 提速、后置 `0.5x`/`1x`+前摄、双线性/DPC/色度降噪 ISP 与 `xnuloader` 1 小时超时 |

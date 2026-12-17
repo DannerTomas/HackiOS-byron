@@ -4,7 +4,7 @@
 
 将 **HakiOS / HackiOS**（Apple XNU `12377.121.6` 内核 + iOS `26.6.2` / `23G90` 用户态）移植至 **小米 17 Max**（代号 `byron`，型号 `2605EPN8EC`，高通 SM8850 "Canoe"、Adreno 840v2、1200×2608 120 Hz DSC 屏幕）。
 
-全程采用 **100% 纯内存 `fastboot boot` + `xnuloader`** 运行，**绝不写入手机物理分区**。各阶段详细技术记录、实测指标与 `0001–0013` 补丁索引请见 **[`docs/progress_zh-CN.md`](docs/progress_zh-CN.md)**。
+全程采用 **100% 纯内存 `fastboot boot` + `xnuloader`** 运行，**绝不写入手机物理分区**。各阶段详细技术记录、实测指标与 `0001–0014` 补丁索引请见 **[`docs/progress_zh-CN.md`](docs/progress_zh-CN.md)**。
 
 ## 阶段路线图
 
@@ -13,7 +13,7 @@
 - [x] **Stage 2** — XNU `12377.121.6` 内核、7/7 SMP 核心、Synaptics 触控、按键与 RTC
 - [x] **Stage 3 & 4** — Adreno 840v2 GPU、iOS `26.6.2`（`23G90`）桌面与硬件 Metal / Liquid Glass
 - [x] **Stage 5a–5h** — 背光、震动、ADSP、Wi-Fi 7、蓝牙 A2DP、控制中心、VM、5G 数据、120 Hz 直显、电量、麦克风与双扬声器
-- [ ] **Stage 6** — SM8850 Titan 1080 摄像头（iOS 相机 App 实机前后摄预览、原厂 V6.1.4 色彩与画面比例已通；清晰度/默认变焦优化与 C-PHY 主摄/长焦待续）与 ADSP/SSC 传感器
+- [ ] **Stage 6** — SM8850 Titan 1080 摄像头（4 颗全传感器实机采图全通，含 2.956 Gsps EPD C-PHY3 主摄 `S5KHP9` 与 2.0 Gsps C-PHY3 长焦 `IMX882`；已接 `1x`/`0.5x`/前摄、7× I2C 提速与去网格噪点双线性 ISP）与 ADSP/SSC 传感器
 
 ## 硬件工作情况
 
@@ -38,7 +38,7 @@
 | **5G/LTE 蜂窝** | SM8850 MPSS + IPA v5.5 | 🟡 部分 | 5G/LTE 上网、状态栏与设置 UI 已通；VoLTE 通话与热点待续 |
 | **蓝牙** | WCN7861 "Brahma"（UART） | 🟡 部分 | 扫描、AirPods Pro 配对与 A2DP 播放已通；远距断连（`0x8`）暂缓 |
 | **UFS 存储** | 512 GB UFS 4.1 | 🟡 只读 | UEFI 已打通；iOS 全程驻留 RAM（零分区写入） |
-| **摄像头** | SM8850 Titan 1080（`OV50M40` / `OV32D40` D-PHY4；`S5KHP9` / `IMX882` C-PHY） | 🟡 部分 | iOS 相机 App 已实机打通默认后摄（`OV50M40`）与前摄（`OV32D40`）实时预览、前后切换、原厂 V6.1.4 色彩（`BGGR`）、正常比例（`AppleM2ScalerCSCDriver` + `FinalCropRect`）与 `4032×2268` 拍照；默认 `2x` 变焦、颗粒噪点/清晰度及 C-PHY `1x`/`0.5x`/长焦待续 |
+| **摄像头** | SM8850 Titan 1080（`S5KHP9` / `IMX882` C-PHY3；`OV50M40` / `OV32D40` D-PHY4） | 🟡 部分 | 4 颗传感器均实机打通零误码采图（`4-SENSOR+AE ALL_PASS`）；已接通后置主摄 `1x`（`S5KHP9`）+ 超广角 `0.5x`（`OV50M40`）+ 前摄（`OV32D40`）、7× I2C 提速与双线性/DPC/色度降噪 ISP；iOS 26 实机三摄切换与长焦/AF 待实测 |
 | **传感器** | ADSP / SSC 传感器 | 🔴 未启用 | `sensors=0` |
 
 > 详细技术进度与补丁清单：**[`docs/progress_zh-CN.md`](docs/progress_zh-CN.md)** · 硬件参数：**[`docs/hardware-byron.md`](docs/hardware-byron.md)**
@@ -55,7 +55,7 @@
 │   ├── hardware-byron.md      脱敏硬件参数与内存布局
 │   └── porting-plan.md        WSL 构建指南与路线图
 ├── patches/
-│   └── hakios-pudding/        按阶段整理的干净补丁（0001–0013，不含闭源固件）
+│   └── hakios-pudding/        按阶段整理的干净补丁（0001–0014，不含闭源固件）
 ├── scripts/
 │   ├── check-privacy.py       提交前隐私检查脚本
 │   └── install-hooks.sh       安装本地 pre-commit 钩子
@@ -78,7 +78,7 @@ python3 scripts/check-privacy.py
 
 1. 在 WSL2 Ubuntu 24.04 中准备 `clang-20`、`lld`、`nasm`、`dtc` 与 `theos`（`iPhoneOS16.5.sdk`）。
 2. 运行 `tools/patch_byron_dxe.py` 处理本地 DXE，基于 `device/uefi/byron` 编译 `RELEASE` 版 UEFI 并用 `tools/pack_byron_boot.py` 打包 `byron-usb-hakios-release.img`。
-3. 将 `patches/hakios-pudding/0001..0013` 应用到 `hakios-pudding`，使用 `TOOLCHAIN=llvm` 编译 XNU `12377.121.6`，经 `xnuloader` 纯内存启动（`fastboot boot` → `oem ramdisk` → `stage` → `oem run`）。
+3. 将 `patches/hakios-pudding/0001..0014` 应用到 `hakios-pudding`，使用 `TOOLCHAIN=llvm` 编译 XNU `12377.121.6`，经 `xnuloader` 纯内存启动（`fastboot boot` → `oem ramdisk` → `stage` → `oem run`）。
 
 完整命令详见 [`docs/porting-plan.md`](docs/porting-plan.md)。
 
